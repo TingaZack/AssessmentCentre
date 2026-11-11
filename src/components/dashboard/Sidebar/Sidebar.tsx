@@ -368,11 +368,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ role, currentNav, setCurrentNa
             case 'learner':
                 return [
                     { id: 'dashboard', label: 'My Classes', icon: LayoutDashboard, path: '/portal' },
-                    // { id: 'learning_units', label: 'Content Hub', icon: BookOpen, path: '/portal' },
+                    { id: 'learning_units', label: 'Content Hub', icon: BookOpen, path: '/portal' },
                     { id: 'attendance', label: 'Attendance Log', icon: CalendarCheck, path: '/portal' },
                     { id: 'coaching', label: 'Coaching & Support', icon: MessageSquare, path: '/portal' },
                     { id: 'community', label: 'Cohort Community', icon: MessagesSquare, path: '/portal' },
-                    // 🚀 ADDED: Link to the AI Mock Interview Studio
+                    // Link to the AI Mock Interview Studio
                     { id: 'interviews', label: 'Interview Studio', icon: MonitorPlay, path: '/portal' },
                     { id: 'certificates', label: 'My Certificates', icon: Award, path: '/portal' },
                     { id: 'profile', label: 'My Profile', icon: User, path: '/portal' },

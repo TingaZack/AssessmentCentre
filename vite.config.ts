@@ -7,14 +7,13 @@ export default defineConfig({
   plugins: [
     react(),
     {
-      name: "scoped-coep",
+      name: "global-coep-coop",
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
-          // Only apply COOP/COEP headers to the isolated sandbox page
-          if (req.url && req.url.includes("sandbox.html")) {
-            res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-            res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-          }
+          // Apply Cross-Origin headers globally so WebContainers (SharedArrayBuffer)
+          // can boot anywhere in the app, including the main Assessment Player.
+          res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+          res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
           next();
         });
       },
@@ -26,6 +25,13 @@ export default defineConfig({
         main: resolve(__dirname, "index.html"),
         sandbox: resolve(__dirname, "sandbox.html"),
       },
+    },
+  },
+  // Ensure the preview server also applies these headers if you use `vite preview`
+  preview: {
+    headers: {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
     },
   },
 });

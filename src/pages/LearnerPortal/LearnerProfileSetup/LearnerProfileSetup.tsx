@@ -534,18 +534,48 @@ export const LearnerProfileSetup: React.FC = () => {
     const handleSubmit = async () => {
         if (!user?.uid) return;
 
+        // 1. Validate Mandatory Documents
         const missingRequired = docsList.filter(d => d.isRequired && !d.file && !d.url);
         if (missingRequired.length > 0) {
             toast.warning(`Please upload all required documents: ${missingRequired.map(d => d.name).join(', ')}`);
             return;
         }
 
-        if (!formData.popiaConsent) {
-            toast.warning('You must accept the POPIA consent to continue.');
+        // 2. Validate Mandatory Demographics (Step 1)
+        if (!formData.learnerTitle) {
+            toast.warning('Please select a Title in Step 1.');
+            return;
+        }
+        if (!formData.equityCode) {
+            toast.warning('Please select an Equity Group in Step 1.');
+            return;
+        }
+        if (!formData.genderCode) {
+            toast.warning('Please select a Gender in Step 1.');
+            return;
+        }
+        if (!formData.homeLanguageCode) {
+            toast.warning('Please select a Home Language in Step 1.');
+            return;
+        }
+
+        // 3. Validate Mandatory Location Data (Step 2)
+        if (!formData.provinceCode) {
+            toast.warning('Please search and confirm your Province in Step 2.');
             return;
         }
         if (!formData.statssaAreaCode) {
-            toast.warning('You must select a STATS-SA Area Code.');
+            toast.warning('Please select a STATS-SA Area Code in Step 2.');
+            return;
+        }
+        if (!formData.localMunicipality) {
+            toast.warning('Your Local Municipality could not be resolved. Please try selecting the Area Code again.');
+            return;
+        }
+
+        // 4. Validate POPIA Consent
+        if (!formData.popiaConsent) {
+            toast.warning('You must accept the POPIA consent to continue.');
             return;
         }
 
@@ -625,7 +655,7 @@ export const LearnerProfileSetup: React.FC = () => {
                 highestQualification: formData.highestQualification,
                 skills: savedSkills,
                 skillsHistory: generatedSkillsHistory,
-                profileCompleted: true,
+                profileCompleted: true, // Set to true only after validation passed
                 updatedAt: new Date().toISOString(),
 
                 uploadedDocuments: finalUploadedDocs,
@@ -648,7 +678,7 @@ export const LearnerProfileSetup: React.FC = () => {
                     flcStatementOfResultNumber: formData.flcStatementOfResultNumber,
 
                     statssaAreaCode: formData.statssaAreaCode,
-                    statsaaAreaCode: formData.statssaAreaCode,
+                    statsaaAreaCode: formData.statssaAreaCode, // Maintain legacy property support
                     localMunicipality: formData.localMunicipality || statssaMatch?.local_municipality || statssaMatch?.area || '',
                     districtOrMetro: formData.districtOrMetro || statssaMatch?.district_municipality || statssaMatch?.district || '',
 
@@ -773,14 +803,14 @@ export const LearnerProfileSetup: React.FC = () => {
                         <div className="lfm-header" style={{ background: 'var(--mlab-midnight)', color: 'white', borderBottom: '3px solid var(--mlab-green)' }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                 <ShieldCheck size={18} color="#4ade80" />
-                                <h2 className="lfm-header__title" style={{ color: 'white' }}>CodeTribe Code of Conduct &amp; POPIA Policy</h2>
+                                <h2 className="lfm-header__title" style={{ color: 'white' }}>CodeTribe Code of Conduct & POPIA Policy</h2>
                             </div>
                             <button className="lfm-close-btn" type="button" onClick={() => setIsCocModalOpen(false)} style={{ color: 'white' }}><X size={20} /></button>
                         </div>
 
                         <div className="lfm-body" style={{ flex: 1, overflowY: 'auto', padding: '16px', fontSize: '0.88rem', lineHeight: 1.6, color: '#334155' }}>
                             <div style={{ padding: '12px 16px', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '6px', marginBottom: '16px' }}>
-                                <strong style={{ color: '#166534', display: 'block', marginBottom: '4px' }}>QCTO &amp; Institutional Governance Acknowledgment</strong>
+                                <strong style={{ color: '#166534', display: 'block', marginBottom: '4px' }}>QCTO & Institutional Governance Acknowledgment</strong>
                                 Please review the mLab CodeTribe Academy rules, computer network restrictions, academic standards, and data protection terms below before consenting.
                             </div>
 
@@ -794,7 +824,7 @@ export const LearnerProfileSetup: React.FC = () => {
                         <div className="lfm-footer" style={{ borderTop: '1px solid #cbd5e1', padding: '16px 24px', background: '#f8fafc', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                             <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setIsCocModalOpen(false)}>Close Reader</button>
                             <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleAcceptCocInModal} style={{ background: '#16a34a', color: 'white', border: 'none', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                                <CheckCircle size={15} /> I Have Read &amp; Agree To Terms
+                                <CheckCircle size={15} /> I Have Read & Agree To Terms
                             </button>
                         </div>
                     </div>
@@ -844,16 +874,16 @@ export const LearnerProfileSetup: React.FC = () => {
                             </div>
 
                             <div className="lp-grid">
-                                <FormSelect label="Title" value={formData.learnerTitle || ""} options={QCTO_TITLES} onChange={v => handleChange('learnerTitle', v)} isSearchable={false} />
+                                <FormSelect label="Title *" value={formData.learnerTitle || ""} options={QCTO_TITLES} onChange={v => handleChange('learnerTitle', v)} isSearchable={false} />
                                 <FG label="Middle Name"><input className="lp-input" value={formData.learnerMiddleName || ''} onChange={e => handleChange('learnerMiddleName', e.target.value)} /></FG>
 
                                 <FG label="ID / Passport Number"><input className="lp-input" value={formData.idNumber || ''} onChange={e => handleChange('idNumber', e.target.value)} /></FG>
                                 <FormSelect label="Alternative ID Type" value={formData.alternativeIdType || "533"} options={QCTO_ALT_ID_TYPE} onChange={v => handleChange('alternativeIdType', v)} isSearchable={false} />
                                 <FG label="Contact Number"><input className="lp-input" type="tel" value={formData.phone || ''} onChange={e => handleChange('phone', e.target.value)} /></FG>
 
-                                <FormSelect label="Gender" value={formData.genderCode || ""} options={QCTO_GENDER} onChange={v => handleChange('genderCode', v)} isSearchable={false} />
-                                <FormSelect label="Equity Group" value={formData.equityCode || ""} options={QCTO_EQUITY} onChange={v => handleChange('equityCode', v)} isSearchable={false} />
-                                <FormSelect label="Home Language" value={formData.homeLanguageCode || ""} options={QCTO_LANGUAGES} onChange={v => handleChange('homeLanguageCode', v)} />
+                                <FormSelect label="Gender *" value={formData.genderCode || ""} options={QCTO_GENDER} onChange={v => handleChange('genderCode', v)} isSearchable={false} />
+                                <FormSelect label="Equity Group *" value={formData.equityCode || ""} options={QCTO_EQUITY} onChange={v => handleChange('equityCode', v)} isSearchable={false} />
+                                <FormSelect label="Home Language *" value={formData.homeLanguageCode || ""} options={QCTO_LANGUAGES} onChange={v => handleChange('homeLanguageCode', v)} />
 
                                 <FormSelect label="Citizenship Status" value={formData.citizenStatusCode || ""} options={QCTO_CITIZEN_STATUS} onChange={v => handleChange('citizenStatusCode', v)} isSearchable={false} />
                                 <FormSelect label="Nationality" value={formData.nationalityCode || ""} options={QCTO_NATIONALITY} onChange={v => handleChange('nationalityCode', v)} />
@@ -901,7 +931,7 @@ export const LearnerProfileSetup: React.FC = () => {
                                     <input className="lp-input" readOnly value={formData.city || ''} style={{ backgroundColor: '#f1f5f9', color: '#64748b', cursor: 'not-allowed' }} placeholder="Use Maps search above..." />
                                 </FG>
                                 <div className="lp-fg">
-                                    <label className="lp-fg-label">Province (Auto-filled)</label>
+                                    <label className="lp-fg-label">Province (Auto-filled) *</label>
                                     <select className="lp-input lp-select" disabled value={formData.provinceCode || ""} style={{ backgroundColor: '#f1f5f9', color: '#64748b', cursor: 'not-allowed', opacity: 1 }}>
                                         <option value="">Use Maps search above...</option>
                                         {QCTO_PROVINCES.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
@@ -1028,7 +1058,7 @@ export const LearnerProfileSetup: React.FC = () => {
                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.5rem' }}>
                                         <label htmlFor="popia-consent" style={{ fontWeight: 600, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', margin: 0 }}>
                                             <ShieldCheck size={18} color={formData.popiaConsent ? "#16a34a" : "#64748b"} />
-                                            POPIA Consent &amp; Terms of Service
+                                            POPIA Consent & Terms of Service
                                         </label>
                                         <button
                                             type="button"

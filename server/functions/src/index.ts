@@ -9782,140 +9782,122 @@ export const verifyStudentCard = onCall(
     const db = admin.firestore();
 
     console.log(`[VERIFY-CARD] Cleaning incoming code...`);
-    const decodedCode = decodeURIComponent(code);
+    const decodedCode = decodeURIComponent(code).trim();
 
-    // DECRYPT THE CODE FIRST
+    // DECRYPT THE CODE FIRST IF ENCRYPTED
     console.log(`[VERIFY-CARD] Routing to Decryption Engine...`);
     const decryptedString = decryptId(decodedCode, key);
 
-    // If decryption works, use it. Otherwise, assume they scanned an old plain-text QR code.
-    const finalString = decryptedString || decodedCode;
-    console.log(
-      `[VERIFY-CARD] Resolution Strategy: ${decryptedString ? "SECURE_DECRYPTED" : "PLAIN_TEXT_FALLBACK"}`,
+    const rawString = decryptedString || decodedCode;
+    const strippedString = rawString.replace(/[\s-]/g, "").trim();
+
+    // Search variants (both raw with dashes and stripped without dashes)
+    const searchVariants = Array.from(
+      new Set([
+        rawString,
+        rawString.toUpperCase(),
+        strippedString,
+        strippedString.toUpperCase(),
+      ]),
     );
 
-    const targetId = finalString.replace(/[\s-]/g, "").trim();
-    const upperTargetId = targetId.toUpperCase();
-    console.log(
-      `[VERIFY-CARD] Target query string prepared. Length: ${targetId.length}`,
-    );
+    const searchFields = [
+      "verificationCode",
+      "verification_code",
+      "studentNumber",
+      "student_number",
+      "studentId",
+      "idNumber",
+      "code",
+    ];
 
     try {
-      const learnersRef = db.collection("learners");
+      let matchedDocData: any = null;
+      let matchedDocId: string = "";
+      let matchedCollection: string = "";
 
-      console.log(
-        `[VERIFY-CARD] [DB Query 1] Searching learners collection by idNumber...`,
-      );
-      let learnerSnap = await learnersRef
-        .where("idNumber", "==", targetId)
-        .get();
+      const collectionsToSearch = [
+        "enrollments",
+        "learners",
+        "users",
+        "ad_hoc_certificates",
+      ];
 
-      if (learnerSnap.empty) {
-        console.log(
-          `[VERIFY-CARD] [DB Query 2] Not found. Falling back to verificationCode (exact match)...`,
-        );
-        learnerSnap = await learnersRef
-          .where("verificationCode", "==", targetId)
-          .get();
-      }
-      if (learnerSnap.empty) {
-        console.log(
-          `[VERIFY-CARD] [DB Query 3] Not found. Falling back to verificationCode (uppercase match)...`,
-        );
-        learnerSnap = await learnersRef
-          .where("verificationCode", "==", upperTargetId)
-          .get();
-      }
+      // 1. Search across collections and candidate fields
+      for (const collName of collectionsToSearch) {
+        const collRef = db.collection(collName);
 
-      if (learnerSnap.empty) {
-        console.warn(
-          `[VERIFY-CARD] Failure: Learner not found in database matching Target ID.`,
-        );
-        return { status: "invalid" };
-      }
-
-      const learnerId = learnerSnap.docs[0].id;
-      const learnerData = learnerSnap.docs[0].data();
-      console.log(
-        `[VERIFY-CARD] Success: Learner located. Learner UID: ${learnerId}`,
-      );
-
-      console.log(`[VERIFY-CARD] Fetching enrollments for Learner UID...`);
-      const enrollSnap = await db
-        .collection("enrollments")
-        .where("learnerId", "==", learnerId)
-        .get();
-
-      if (enrollSnap.empty) {
-        console.warn(
-          `[VERIFY-CARD] Failure: Learner found, but NO enrollments exist for this user.`,
-        );
-        return { status: "invalid" };
-      }
-
-      const enrollmentsList = enrollSnap.docs.map((d) => d.data());
-      console.log(
-        `[VERIFY-CARD] Found ${enrollmentsList.length} enrollment(s). Evaluating active status...`,
-      );
-
-      const activeEnrollment =
-        enrollmentsList.find((e) => e.status === "active") ||
-        enrollmentsList[0];
-      console.log(
-        `[VERIFY-CARD] Selected Enrollment Status: ${activeEnrollment.status}`,
-      );
-
-      // ─── RESOLVE DYNAMIC METADATA (Cohort & Campus) ───
-      let safeEndDate = activeEnrollment.endDate || null;
-      let cohortName = activeEnrollment.cohortName || "CodeTribe Academy";
-      let campusName =
-        activeEnrollment.campusName ||
-        activeEnrollment.location ||
-        "Unassigned Campus";
-
-      // Fetch Global Settings to get the Campuses Array
-      let globalCampuses: any[] = [];
-      try {
-        const settingsSnap = await db
-          .collection("system_settings")
-          .doc("global")
-          .get();
-        if (settingsSnap.exists) {
-          globalCampuses = settingsSnap.data()?.campuses || [];
-        }
-      } catch (err) {
-        console.error("[VERIFY-CARD] Failed to fetch global settings:", err);
-      }
-
-      // Fetch true Cohort Name, Date, and resolve Campus against Global Settings
-      if (activeEnrollment.cohortId) {
-        try {
-          const cohortSnap = await db
-            .collection("cohorts")
-            .doc(activeEnrollment.cohortId)
-            .get();
-          if (cohortSnap.exists) {
-            const cohortData = cohortSnap.data();
-            if (!safeEndDate && cohortData?.endDate)
-              safeEndDate = cohortData.endDate;
-            if (cohortData?.name) cohortName = cohortData.name;
-
-            // Mirroring the Mobile App: Find the matched campus using the cohort's campusId
-            if (cohortData?.campusId) {
-              const matchedCampus = globalCampuses.find(
-                (c: any) => c.id === cohortData.campusId,
+        for (const variant of searchVariants) {
+          for (const field of searchFields) {
+            const snap = await collRef.where(field, "==", variant).get();
+            if (!snap.empty) {
+              matchedDocData = snap.docs[0].data();
+              matchedDocId = snap.docs[0].id;
+              matchedCollection = collName;
+              console.log(
+                `[VERIFY-CARD] Matched in "${collName}" via field "${field}" == "${variant}"`,
               );
-              if (matchedCampus && matchedCampus.name) {
-                campusName = matchedCampus.name;
-              }
+              break;
             }
           }
-        } catch (err) {
-          console.error("[VERIFY-CARD] Failed to fetch cohort:", err);
+          if (matchedDocData) break;
         }
+
+        // Direct Document ID Lookup
+        if (!matchedDocData) {
+          for (const variant of searchVariants) {
+            const directSnap = await collRef.doc(variant).get();
+            if (directSnap.exists) {
+              matchedDocData = directSnap.data();
+              matchedDocId = directSnap.id;
+              matchedCollection = collName;
+              console.log(
+                `[VERIFY-CARD] Matched in "${collName}" by Doc ID: "${variant}"`,
+              );
+              break;
+            }
+          }
+        }
+
+        if (matchedDocData) break;
       }
 
-      // Safely parse the date for the frontend
+      if (!matchedDocData) {
+        console.warn(
+          `[VERIFY-CARD] Failure: Code "${rawString}" not found in any collection.`,
+        );
+        return { status: "invalid" };
+      }
+
+      console.log(
+        `[VERIFY-CARD] Successfully resolved record from collection: "${matchedCollection}" (Doc ID: "${matchedDocId}")`,
+      );
+
+      // 2. Resolve Learner / Enrollment Metadata
+      let safeEndDate =
+        matchedDocData.endDate || matchedDocData.validThru || null;
+      let cohortName =
+        matchedDocData.cohortName ||
+        matchedDocData.programme ||
+        matchedDocData.courseName ||
+        "CodeTribe Academy";
+      let campusName =
+        matchedDocData.campusName || matchedDocData.location || "mLab Campus";
+
+      const studentName =
+        matchedDocData.fullName ||
+        matchedDocData.name ||
+        matchedDocData.learnerName ||
+        matchedDocData.recipientName ||
+        "CodeTribe Participant";
+
+      const displayStudentId =
+        matchedDocData.studentNumber ||
+        matchedDocData.verificationCode ||
+        matchedDocData.idNumber ||
+        matchedDocId;
+
+      // 3. Expiration Check
       if (safeEndDate && typeof safeEndDate.toDate === "function") {
         safeEndDate = safeEndDate.toDate().toISOString();
       } else if (safeEndDate && safeEndDate.seconds) {
@@ -9924,38 +9906,22 @@ export const verifyStudentCard = onCall(
         safeEndDate = new Date(safeEndDate).toISOString();
       }
 
-      console.log(`[VERIFY-CARD] Evaluating expiration date...`);
       const isPastDate = safeEndDate
         ? new Date(safeEndDate).getTime() < Date.now()
         : false;
-      const isExpired = isPastDate || activeEnrollment.status !== "active";
-      console.log(
-        `[VERIFY-CARD] Expiration check result - isExpired: ${isExpired}`,
-      );
+      const isExpired =
+        isPastDate ||
+        matchedDocData.status === "inactive" ||
+        matchedDocData.status === "expired";
 
-      console.log(`[VERIFY-CARD] Reconstructing visual Display ID...`);
-      const uidPart = learnerId.slice(-4).toUpperCase();
-      const idPart = String(learnerData.idNumber || "").slice(-4);
-      const generatedStudentId = learnerData.idNumber
-        ? `${uidPart}CT${idPart}`
-        : activeEnrollment.verificationCode || "PENDING";
-
-      console.log(
-        `[VERIFY-CARD] Generating final payload. Final Status: ${isExpired ? "expired" : "valid"}`,
-      );
-
-      // Return ONLY the public-safe data payload
       return {
         status: isExpired ? "expired" : "valid",
         studentData: {
-          name:
-            learnerData.fullName ||
-            activeEnrollment.learnerName ||
-            "Unknown Learner",
+          name: studentName,
           cohort: cohortName,
           campus: campusName,
           validThru: safeEndDate,
-          studentNumber: generatedStudentId,
+          studentNumber: displayStudentId,
         },
       };
     } catch (error) {
