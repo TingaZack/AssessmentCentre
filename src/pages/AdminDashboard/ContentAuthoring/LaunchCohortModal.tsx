@@ -24,8 +24,11 @@ export interface ExtendedCohortRun extends CohortRun {
     description?: string;
     themeColor?: string;
     illustrationType?: string;
+    isApplicationWindowEnabled?: boolean;
     applicationStartDate?: string;
     applicationEndDate?: string;
+    startDate?: string;
+    endDate?: string;
     level?: string;
     cohortIds?: string[]; // Formally defined to eliminate TS(2551)
     isCertificateAwarded?: boolean;
@@ -44,6 +47,18 @@ export interface ExtendedCohortRun extends CohortRun {
     credits?: number;
     framework?: 'qcto' | 'secam';
 }
+
+export interface CohortOption {
+    id: string;
+    name: string;
+    startDate?: string;
+    endDate?: string;
+}
+
+const normalizeInputDate = (val?: string): string => {
+    if (!val) return '';
+    return String(val).trim().replace(/\//g, '-').slice(0, 10);
+};
 
 export const THEME_COLOR_OPTIONS = [
     { hex: '#0284c7', label: 'Ocean Blue' },
@@ -76,6 +91,7 @@ export interface CohortRunSettingsData {
     description: string;
     themeColor: string;
     illustrationType: string;
+    isApplicationWindowEnabled: boolean;
     applicationStartDate: string;
     applicationEndDate: string;
     level: string;
@@ -152,7 +168,7 @@ export const CohortRunSettingsForm: React.FC<CohortRunSettingsFormProps> = ({
             {/* RUN IDENTITY & RICH TEXT DESCRIPTION */}
             <div style={{ background: '#ffffff', border: '1px solid var(--mlab-border)', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                 <div className="lfm-section-hdr" style={{ margin: 0, paddingBottom: '6px' }}>
-                    <Layout size={14} /> Cohort Run Identity &amp; Overview
+                    <Layout size={14} /> Cohort Run Identity & Overview
                 </div>
 
                 <div className="lfm-fg lfm-fg--full">
@@ -211,7 +227,7 @@ export const CohortRunSettingsForm: React.FC<CohortRunSettingsFormProps> = ({
             {/* CURRICULAR METADATA: OUTCOMES, PREREQUISITES, TARGET AUDIENCE, MATERIAL INCLUDED & TAGS */}
             <div style={{ background: '#ffffff', border: '1px solid var(--mlab-border)', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                 <div className="lfm-section-hdr" style={{ margin: 0, paddingBottom: '6px' }}>
-                    <BookOpen size={14} /> Outcomes, Prerequisites, Audience &amp; Material Included
+                    <BookOpen size={14} /> Outcomes, Prerequisites, Audience & Material Included
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
@@ -277,7 +293,7 @@ export const CohortRunSettingsForm: React.FC<CohortRunSettingsFormProps> = ({
                 <div>
                     <Tooltip content="Keywords used for course search indexing and catalog filtering." placement="top">
                         <label style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--mlab-grey)', textTransform: 'uppercase', fontFamily: 'var(--font-heading)', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '4px' }}>
-                            <Tag size={13} /> Batch Tags &amp; Keywords
+                            <Tag size={13} /> Batch Tags & Keywords
                         </label>
                     </Tooltip>
                     <TagSelector
@@ -290,7 +306,7 @@ export const CohortRunSettingsForm: React.FC<CohortRunSettingsFormProps> = ({
             {/* THEME & GRAPHIC OVERRIDE */}
             <div style={{ background: '#ffffff', border: '1px solid var(--mlab-border)', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                 <div className="lfm-section-hdr" style={{ margin: 0, paddingBottom: '6px' }}>
-                    <Palette size={14} /> Batch Theme &amp; Visual Branding Override
+                    <Palette size={14} /> Batch Theme & Visual Branding Override
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '1rem', alignItems: 'center' }}>
@@ -367,38 +383,66 @@ export const CohortRunSettingsForm: React.FC<CohortRunSettingsFormProps> = ({
 
             {/* APPLICATION / INTAKE DATES */}
             <div style={{ background: '#ffffff', border: '1px solid var(--mlab-border)', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                <div className="lfm-section-hdr" style={{ margin: 0, paddingBottom: '6px' }}>
-                    <Send size={14} /> Application &amp; Intake Window
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--mlab-border)', paddingBottom: '8px' }}>
+                    <div className="lfm-section-hdr" style={{ margin: 0, paddingBottom: 0, border: 'none' }}>
+                        <Send size={14} /> Application & Intake Window
+                    </div>
+
+                    <Tooltip content="Check if learners must apply within specific dates; uncheck if learners are assigned directly." placement="top">
+                        <label style={{ fontSize: '0.74rem', display: 'inline-flex', alignItems: 'center', gap: '8px', cursor: 'pointer', color: 'var(--mlab-blue)', fontWeight: 700, fontFamily: 'var(--font-heading)' }}>
+                            <input
+                                type="checkbox"
+                                checked={data.isApplicationWindowEnabled}
+                                onChange={e => {
+                                    const enabled = e.target.checked;
+                                    onChange('isApplicationWindowEnabled', enabled);
+                                    if (!enabled) {
+                                        onChange('applicationStartDate', '');
+                                        onChange('applicationEndDate', '');
+                                    }
+                                }}
+                                style={{ accentColor: 'var(--mlab-green)', width: '16px', height: '16px' }}
+                            />
+                            Enable Application Window
+                        </label>
+                    </Tooltip>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-                    <div className="lfm-fg">
-                        <Tooltip content="Date when student applications/registration opens for this run." placement="top">
-                            <label style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--mlab-grey)', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                Applications Open Date
-                            </label>
-                        </Tooltip>
-                        <input
-                            type="date"
-                            className="lfm-input"
-                            value={data.applicationStartDate}
-                            onChange={e => onChange('applicationStartDate', e.target.value)}
-                        />
+                {data.isApplicationWindowEnabled ? (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                        <div className="lfm-fg">
+                            <Tooltip content="Date when student applications/registration opens for this run." placement="top">
+                                <label style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--mlab-grey)', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
+                                    Applications Open Date
+                                </label>
+                            </Tooltip>
+                            <input
+                                type="date"
+                                className="lfm-input"
+                                value={data.applicationStartDate}
+                                onChange={e => onChange('applicationStartDate', e.target.value)}
+                            />
+                        </div>
+                        <div className="lfm-fg">
+                            <Tooltip content="Date when student applications/registration closes for this run." placement="top">
+                                <label style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--mlab-grey)', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
+                                    Applications Close Date
+                                </label>
+                            </Tooltip>
+                            <input
+                                type="date"
+                                className="lfm-input"
+                                value={data.applicationEndDate}
+                                onChange={e => onChange('applicationEndDate', e.target.value)}
+                            />
+                        </div>
                     </div>
-                    <div className="lfm-fg">
-                        <Tooltip content="Date when student applications/registration closes for this run." placement="top">
-                            <label style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--mlab-grey)', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                Applications Close Date
-                            </label>
-                        </Tooltip>
-                        <input
-                            type="date"
-                            className="lfm-input"
-                            value={data.applicationEndDate}
-                            onChange={e => onChange('applicationEndDate', e.target.value)}
-                        />
+                ) : (
+                    <div style={{ fontSize: '0.76rem', color: 'var(--mlab-grey)', background: '#f8fafc', padding: '10px 12px', border: '1px dashed var(--mlab-border)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <Info size={14} color="#64748b" />
+                        <span>Not applicable — learners are assigned directly to this cohort without an external application window.</span>
                     </div>
-                </div>
+                )}
             </div>
 
         </div>
@@ -416,7 +460,7 @@ interface LaunchCohortModalProps {
     containerData?: EnrichedContentContainer;
     containerDefaultAccreditation?: AccreditationConfig;
     units: ExtendedLearningUnit[];
-    cohorts: { id: string; name: string }[];
+    cohorts: CohortOption[];
     onLaunched?: () => void;
 }
 
@@ -454,14 +498,16 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
     const blueprintDefaults: CohortRunSettingsData = useMemo(() => {
         const rawMode = run.certificateIssuerMode || (containerData?.checkpointMetadata?.certificateIssuerMode as string);
         const normalizedMode: 'mlab_internal' | 'external_authority' = rawMode === 'external_authority' ? 'external_authority' : 'mlab_internal';
+        const hasAppDates = Boolean(run.applicationStartDate || run.applicationEndDate);
 
         return {
             runName: run.name || containerTitle || '',
             description: run.description || containerDescription || containerData?.description || (containerData?.checkpointMetadata?.courseDescription as string) || '',
             themeColor: run.themeColor || containerThemeColor || containerData?.themeColor || (containerData?.checkpointMetadata?.themeColor as string) || '#0284c7',
             illustrationType: run.illustrationType || containerIllustrationType || containerData?.illustrationType || (containerData?.checkpointMetadata?.illustrationType as string) || 'code',
-            applicationStartDate: run.applicationStartDate || '',
-            applicationEndDate: run.applicationEndDate || '',
+            isApplicationWindowEnabled: run.isApplicationWindowEnabled ?? hasAppDates,
+            applicationStartDate: normalizeInputDate(run.applicationStartDate),
+            applicationEndDate: normalizeInputDate(run.applicationEndDate),
             level: run.level || containerData?.level || (containerData?.checkpointMetadata?.courseLevel as string) || 'beginner',
             isCertificateAwarded: run.isCertificateAwarded ?? containerData?.isCertificateAwarded ?? (containerData?.checkpointMetadata?.isCertificateAwarded as boolean) ?? true,
             certificateIssuerMode: normalizedMode,
@@ -512,11 +558,14 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
     const seedAccreditation = run.accreditation ?? containerDefaultAccreditation ?? { body: 'qcto' as AccreditationBody };
     const isSeedStandard = STANDARD_ACCREDITATIONS.some(a => a.value === seedAccreditation.body);
 
+    const resolvedInitialStart = normalizeInputDate(run.timeBoundConfig?.startDate || run.startDate);
+    const resolvedInitialEnd = normalizeInputDate(run.timeBoundConfig?.endDate || run.endDate);
+
     const [isTimeBound, setIsTimeBound] = useState<boolean>(run.timeBoundConfig?.isTimeBound ?? true);
-    const [startDate, setStartDate] = useState(run.timeBoundConfig?.startDate || '');
-    const [endDate, setEndDate] = useState(run.timeBoundConfig?.endDate || '');
+    const [startDate, setStartDate] = useState(resolvedInitialStart);
+    const [endDate, setEndDate] = useState(resolvedInitialEnd);
     const [enforceStrictDeadline, setEnforceStrictDeadline] = useState(run.timeBoundConfig?.enforceStrictDeadline ?? true);
-    const [isEditingDates, setIsEditingDates] = useState(!run.timeBoundConfig?.startDate || !run.timeBoundConfig?.endDate);
+    const [isEditingDates, setIsEditingDates] = useState(!resolvedInitialStart || !resolvedInitialEnd);
 
     const [activeTab, setActiveTab] = useState<'branding' | 'targeting' | 'schedule'>('branding');
 
@@ -530,14 +579,18 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
+    // Re-sync schedule dates whenever modal opens or run dates update from the Delivery Timelines Ledger
     useEffect(() => {
-        setStartDate(run.timeBoundConfig?.startDate || '');
-        setEndDate(run.timeBoundConfig?.endDate || '');
+        if (!isOpen) return;
+        const nextStart = normalizeInputDate(run.timeBoundConfig?.startDate || run.startDate);
+        const nextEnd = normalizeInputDate(run.timeBoundConfig?.endDate || run.endDate);
+        setStartDate(nextStart);
+        setEndDate(nextEnd);
         setIsTimeBound(run.timeBoundConfig?.isTimeBound ?? true);
-        if (run.timeBoundConfig?.startDate && run.timeBoundConfig?.endDate) {
-            setIsEditingDates(false);
-        }
-    }, [run.timeBoundConfig]);
+        setEnforceStrictDeadline(run.timeBoundConfig?.enforceStrictDeadline ?? true);
+        setIsEditingDates(!nextStart || !nextEnd);
+        setSelectedCohortIds(run.cohortIds || (run.cohortId ? [run.cohortId] : []));
+    }, [isOpen, run]);
 
     const [accreditationBody, setAccreditationBody] = useState<AccreditationBody>(isSeedStandard ? seedAccreditation.body : 'other');
     const [customAccreditationText, setCustomAccreditationText] = useState(
@@ -548,11 +601,57 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
     const [previewSchedule, setPreviewSchedule] = useState<RunScheduleEntry[] | null>(
         run.generatedSchedule && run.generatedSchedule.length > 0 ? run.generatedSchedule : null
     );
+    const [manualOverrides, setManualOverrides] = useState<Record<string, string>>({});
     const [scheduleError, setScheduleError] = useState<string | null>(null);
     const [launching, setLaunching] = useState(false);
     const [showScheduleDetails, setShowScheduleDetails] = useState(true);
 
     const distinctDueDates = useMemo(() => previewSchedule ? countDistinctDueDates(previewSchedule) : 0, [previewSchedule]);
+
+    // Check if any selected cohort has start/end dates that can be synced
+    const matchedCohortWithDates = useMemo(() => {
+        return cohorts.find(c => selectedCohortIds.includes(c.id) && (c.startDate || c.endDate));
+    }, [cohorts, selectedCohortIds]);
+
+    const handleSyncFromCohort = () => {
+        if (!matchedCohortWithDates) return;
+        const cStart = normalizeInputDate(matchedCohortWithDates.startDate);
+        const cEnd = normalizeInputDate(matchedCohortWithDates.endDate);
+        if (cStart) setStartDate(cStart);
+        if (cEnd) setEndDate(cEnd);
+        if (cStart && cEnd) setIsEditingDates(false);
+        setManualOverrides({});
+        toast.info(`Synced dates from "${matchedCohortWithDates.name}".`);
+    };
+
+    // Auto-calculate pacing schedule whenever Time-Bound mode has valid dates, units, or granularity
+    useEffect(() => {
+        if (!isTimeBound) {
+            setScheduleError(null);
+            return;
+        }
+        if (!startDate || !endDate || units.length === 0) {
+            setPreviewSchedule(null);
+            setScheduleError(null);
+            return;
+        }
+
+        try {
+            const generated = generatePacingSchedule(units, startDate, endDate, granularity);
+            const merged = generated.map(entry =>
+                manualOverrides[entry.unitId]
+                    ? { ...entry, dueDate: manualOverrides[entry.unitId] }
+                    : entry
+            );
+            setPreviewSchedule(merged);
+            setScheduleError(null);
+            setShowScheduleDetails(true);
+        } catch (err: unknown) {
+            setPreviewSchedule(null);
+            const errorMsg = err instanceof Error ? err.message : 'Could not generate a schedule from these dates.';
+            setScheduleError(errorMsg);
+        }
+    }, [isTimeBound, startDate, endDate, granularity, units, manualOverrides]);
 
     const filteredCohortsForModal = useMemo(() => {
         if (!cohortSearchQuery.trim()) return cohorts;
@@ -574,13 +673,14 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
         setSelectedCohortIds(next);
     };
 
-    const handleGeneratePreview = () => {
+    const handleRecalculateSchedule = () => {
+        setManualOverrides({});
         setScheduleError(null);
         try {
             const schedule = generatePacingSchedule(units, startDate, endDate, granularity);
             setPreviewSchedule(schedule);
             setShowScheduleDetails(true);
-            toast.success(`Schedule generated across ${countDistinctDueDates(schedule)} due date(s).`);
+            toast.success(`Schedule recalculated across ${countDistinctDueDates(schedule)} due date(s).`);
         } catch (err: unknown) {
             setPreviewSchedule(null);
             const errorMsg = err instanceof Error ? err.message : 'Could not generate a schedule from these dates.';
@@ -589,8 +689,8 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
     };
 
     const handleOverrideDueDate = (unitId: string, newDueDate: string) => {
-        if (!previewSchedule) return;
-        setPreviewSchedule(prev => prev ? prev.map(entry => entry.unitId === unitId ? { ...entry, dueDate: newDueDate } : entry) : null);
+        if (!newDueDate) return;
+        setManualOverrides(prev => ({ ...prev, [unitId]: newDueDate }));
         toast.info("Manual date override applied.");
     };
 
@@ -604,7 +704,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
             return;
         }
         if (isTimeBound && (!previewSchedule || previewSchedule.length === 0)) {
-            toast.warning("Generate a pacing schedule preview before launching.");
+            toast.warning("Set valid start and end dates to generate the lesson pacing schedule.");
             return;
         }
 
@@ -623,8 +723,8 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                 description: settingsData.description.trim(),
                 themeColor: settingsData.themeColor,
                 illustrationType: settingsData.illustrationType,
-                applicationStartDate: settingsData.applicationStartDate,
-                applicationEndDate: settingsData.applicationEndDate,
+                applicationStartDate: settingsData.isApplicationWindowEnabled ? settingsData.applicationStartDate : '',
+                applicationEndDate: settingsData.isApplicationWindowEnabled ? settingsData.applicationEndDate : '',
                 cohortIds: selectedCohortIds,
                 isTimeBound: isTimeBound,
                 startDate: startDate,
@@ -674,7 +774,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                 <div className="lfm-header" style={{ padding: '1.25rem 1.5rem', background: 'var(--mlab-blue)', borderBottom: '3px solid var(--mlab-green)' }}>
                     <div>
                         <h2 className="lfm-header__title" style={{ fontSize: '1rem', letterSpacing: '0.08em' }}>
-                            <Rocket size={18} color="var(--mlab-green)" /> Finalize &amp; Launch Cohort Run
+                            <Rocket size={18} color="var(--mlab-green)" /> Finalize & Launch Cohort Run
                         </h2>
                         <div style={{ fontSize: '0.75rem', color: 'rgba(255,255,255,0.75)', marginTop: '4px', textTransform: 'none', letterSpacing: 'normal', fontFamily: 'var(--font-body)' }}>
                             Blueprint: {containerTitle} • <strong style={{ color: '#fff' }}>{units.length}</strong> master lesson{units.length === 1 ? '' : 's'}
@@ -702,7 +802,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                 fontFamily: 'var(--font-heading)', textTransform: 'uppercase'
                             }}
                         >
-                            <Palette size={14} /> 1. Identity &amp; Branding
+                            <Palette size={14} /> 1. Identity & Branding
                         </button>
                     </Tooltip>
 
@@ -719,7 +819,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                 fontFamily: 'var(--font-heading)', textTransform: 'uppercase'
                             }}
                         >
-                            <Users size={14} /> 2. Target &amp; Certification
+                            <Users size={14} /> 2. Target & Certification
                         </button>
                     </Tooltip>
 
@@ -736,7 +836,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                 fontFamily: 'var(--font-heading)', textTransform: 'uppercase'
                             }}
                         >
-                            <Calendar size={14} /> 3. Delivery &amp; Schedule
+                            <Calendar size={14} /> 3. Delivery & Schedule
                         </button>
                     </Tooltip>
                 </div>
@@ -869,7 +969,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                 {/* CERTIFICATE ACCREDITATION */}
                                 <div style={{ background: '#ffffff', border: '1px solid var(--mlab-border)', padding: '1rem', display: 'flex', flexDirection: 'column' }}>
                                     <div className="lfm-section-hdr" style={{ marginBottom: '10px', paddingBottom: '6px' }}>
-                                        <Award size={14} /> Certificate Accreditation &amp; Endorsement
+                                        <Award size={14} /> Certificate Accreditation & Endorsement
                                     </div>
                                     <div className="lfm-fg" style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '8px' }}>
                                         <Tooltip content="Select the SETA/QCTO or vendor body endorsing completion." placement="top">
@@ -910,7 +1010,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                         )}
 
                                         <span style={{ fontSize: '0.7rem', color: 'var(--mlab-grey)', marginTop: 'auto', paddingTop: '6px', borderTop: '1px dashed var(--mlab-border)' }}>
-                                            Appears directly on student completion certificates &amp; transcripts.
+                                            Appears directly on student completion certificates & transcripts.
                                         </span>
                                     </div>
                                 </div>
@@ -920,7 +1020,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                             <div style={{ background: '#ffffff', border: '1px solid var(--mlab-border)', borderLeft: '4px solid var(--mlab-blue)', padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                                     <div className="lfm-section-hdr" style={{ margin: 0, paddingBottom: 0, border: 'none' }}>
-                                        <Award size={16} color="var(--mlab-blue)" /> Certificate Distribution &amp; Issuing Strategy
+                                        <Award size={16} color="var(--mlab-blue)" /> Certificate Distribution & Issuing Strategy
                                     </div>
 
                                     <Tooltip content="Enable or disable automated certificate generation upon course completion." placement="top">
@@ -958,7 +1058,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                                         <ShieldCheck size={15} color="#0284c7" /> mLab Auto-Issued Digital Cert
                                                     </div>
                                                     <div style={{ fontSize: '0.72rem', color: '#64748b', lineHeight: 1.4 }}>
-                                                        Instant digital parchment generated via <strong>Certificate Studio</strong> upon 100% completion &amp; competency sign-off.
+                                                        Instant digital parchment generated via <strong>Certificate Studio</strong> upon 100% completion & competency sign-off.
                                                     </div>
                                                 </button>
                                             </Tooltip>
@@ -1102,7 +1202,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                         <div style={{ background: '#ffffff', border: '1px solid var(--mlab-border)', padding: '1.25rem' }}>
 
                             <div className="lfm-section-hdr" style={{ marginBottom: '12px' }}>
-                                <Calendar size={14} /> Delivery Mode &amp; Pacing Strategy
+                                <Calendar size={14} /> Delivery Mode & Pacing Strategy
                             </div>
 
                             <div style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
@@ -1150,15 +1250,28 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                             <label style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--mlab-grey)', textTransform: 'uppercase', fontFamily: 'var(--font-heading)', letterSpacing: '0.08em' }}>
                                                 Batch Schedule Window
                                             </label>
-                                            {!isEditingDates && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setIsEditingDates(true)}
-                                                    style={{ background: 'none', border: 'none', color: 'var(--mlab-blue)', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', padding: 0, textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}
-                                                >
-                                                    <Settings2 size={12} /> Edit Dates
-                                                </button>
-                                            )}
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                                {matchedCohortWithDates && (
+                                                    <Tooltip content={`Copy start/end dates from ${matchedCohortWithDates.name}.`} placement="top">
+                                                        <button
+                                                            type="button"
+                                                            onClick={handleSyncFromCohort}
+                                                            style={{ background: '#f0f9ff', border: '1px solid #7dd3fc', color: '#0284c7', fontSize: '0.66rem', fontWeight: 800, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 8px', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}
+                                                        >
+                                                            <RefreshCw size={11} /> Sync Cohort Dates
+                                                        </button>
+                                                    </Tooltip>
+                                                )}
+                                                {!isEditingDates && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setIsEditingDates(true)}
+                                                        style={{ background: 'none', border: 'none', color: 'var(--mlab-blue)', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', padding: 0, textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}
+                                                    >
+                                                        <Settings2 size={12} /> Edit Dates
+                                                    </button>
+                                                )}
+                                            </div>
                                         </div>
 
                                         {!isEditingDates ? (
@@ -1196,8 +1309,34 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                     </div>
 
                                     <div style={{ borderTop: '1px dashed var(--mlab-border)', paddingTop: '1rem' }}>
-                                        <div className="lfm-section-hdr" style={{ borderBottom: 'none', paddingBottom: 0, marginBottom: '8px' }}>
-                                            <ListChecks size={13} /> Lesson Pacing Schedule
+                                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                                            <div className="lfm-section-hdr" style={{ borderBottom: 'none', paddingBottom: 0, marginBottom: 0 }}>
+                                                <ListChecks size={13} /> Lesson Pacing Schedule
+                                            </div>
+
+                                            <Tooltip content="Reset all manual date overrides and recalculate evenly from start and end dates." placement="top">
+                                                <button
+                                                    type="button"
+                                                    onClick={handleRecalculateSchedule}
+                                                    disabled={!startDate || !endDate || units.length === 0}
+                                                    style={{
+                                                        background: 'transparent',
+                                                        border: '1px solid var(--mlab-border)',
+                                                        color: (!startDate || !endDate) ? 'var(--mlab-grey-lt)' : 'var(--mlab-blue)',
+                                                        padding: '4px 10px',
+                                                        fontSize: '0.68rem',
+                                                        fontFamily: 'var(--font-heading)',
+                                                        textTransform: 'uppercase',
+                                                        fontWeight: 700,
+                                                        cursor: (!startDate || !endDate) ? 'not-allowed' : 'pointer',
+                                                        display: 'inline-flex',
+                                                        alignItems: 'center',
+                                                        gap: '4px'
+                                                    }}
+                                                >
+                                                    <RefreshCw size={11} /> Recalculate Pacing
+                                                </button>
+                                            </Tooltip>
                                         </div>
 
                                         <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
@@ -1234,23 +1373,11 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                             </Tooltip>
                                         </div>
 
-                                        <Tooltip content="Auto-calculate calendar due dates for all units based on the start and end dates." placement="top">
-                                            <button
-                                                type="button"
-                                                onClick={handleGeneratePreview}
-                                                disabled={!startDate || !endDate || units.length === 0}
-                                                style={{
-                                                    width: '100%',
-                                                    background: (!startDate || !endDate) ? 'var(--mlab-border)' : 'var(--mlab-blue-dark)',
-                                                    color: (!startDate || !endDate) ? 'var(--mlab-grey-lt)' : 'white',
-                                                    border: 'none', padding: '10px 14px', fontSize: '0.78rem', fontFamily: 'var(--font-heading)',
-                                                    textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700,
-                                                    cursor: (!startDate || !endDate) ? 'not-allowed' : 'pointer'
-                                                }}
-                                            >
-                                                Generate Schedule Preview
-                                            </button>
-                                        </Tooltip>
+                                        {(!startDate || !endDate) && (
+                                            <div style={{ fontSize: '0.76rem', color: 'var(--mlab-grey)', background: '#f8fafc', padding: '10px 12px', border: '1px dashed var(--mlab-border)' }}>
+                                                Select a <strong>Batch Start Date</strong> and <strong>Batch End Date</strong> above to automatically calculate lesson due dates.
+                                            </div>
+                                        )}
 
                                         {scheduleError && (
                                             <div className="lfm-error-banner" style={{ marginTop: '10px' }}>
@@ -1263,32 +1390,36 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--mlab-green-dark)', fontSize: '0.78rem', fontFamily: 'var(--font-body)', fontWeight: 700 }}>
                                                         <CheckCircle2 size={16} />
-                                                        <span>{previewSchedule.length} lesson(s) mapped across {distinctDueDates} distinct date(s).</span>
+                                                        <span>
+                                                            {previewSchedule.length} lesson(s) mapped across {distinctDueDates} distinct date(s)
+                                                            {Object.keys(manualOverrides).length > 0 ? ` (${Object.keys(manualOverrides).length} custom override)` : ''}.
+                                                        </span>
                                                     </div>
                                                     <button
                                                         type="button"
                                                         onClick={() => setShowScheduleDetails(!showScheduleDetails)}
                                                         style={{ background: 'none', border: 'none', color: 'var(--mlab-blue)', fontSize: '0.7rem', fontWeight: 800, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}
                                                     >
-                                                        <Eye size={12} /> {showScheduleDetails ? 'Hide' : 'Inspect'}
+                                                        <Eye size={12} /> {showScheduleDetails ? 'Hide' : 'Adjust Dates'}
                                                     </button>
                                                 </div>
 
                                                 {showScheduleDetails && (
                                                     <div style={{ marginTop: '10px', borderTop: '1px dashed var(--mlab-green)', paddingTop: '10px' }}>
-                                                        <div style={{ maxHeight: '160px', overflowY: 'auto', background: 'var(--mlab-white)', border: '1px solid var(--mlab-border)' }}>
+                                                        <div style={{ maxHeight: '280px', overflowY: 'auto', background: 'var(--mlab-white)', border: '1px solid var(--mlab-border)' }}>
                                                             <table style={{ width: '100%', fontSize: '0.72rem', borderCollapse: 'collapse', textAlign: 'left', fontFamily: 'var(--font-body)' }}>
                                                                 <thead>
-                                                                    <tr style={{ background: 'var(--mlab-bg)', borderBottom: '1px solid var(--mlab-border)', color: 'var(--mlab-grey)' }}>
+                                                                    <tr style={{ background: 'var(--mlab-bg)', borderBottom: '1px solid var(--mlab-border)', color: 'var(--mlab-grey)', position: 'sticky', top: 0, zIndex: 1 }}>
                                                                         <th style={{ padding: '6px 10px', width: '60%' }}>Lesson Title</th>
-                                                                        <th style={{ padding: '6px 10px', width: '40%' }}>Due Date Override</th>
+                                                                        <th style={{ padding: '6px 10px', width: '40%' }}>Due Date (Adjustable)</th>
                                                                     </tr>
                                                                 </thead>
                                                                 <tbody>
                                                                     {previewSchedule.map((entry, idx) => {
                                                                         const matchedUnit = units.find(u => u.id === entry.unitId) || units[idx];
+                                                                        const isOverridden = Boolean(manualOverrides[entry.unitId]);
                                                                         return (
-                                                                            <tr key={entry.unitId} style={{ borderBottom: '1px solid var(--mlab-border)' }}>
+                                                                            <tr key={entry.unitId} style={{ borderBottom: '1px solid var(--mlab-border)', background: isOverridden ? '#fefce8' : 'transparent' }}>
                                                                                 <td style={{ padding: '6px 10px', fontWeight: 700, color: 'var(--mlab-blue)' }}>
                                                                                     #{matchedUnit?.orderIndex || idx + 1} • {matchedUnit?.title}
                                                                                 </td>
@@ -1297,6 +1428,8 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                                                                                         type="date"
                                                                                         className="lfm-input"
                                                                                         value={entry.dueDate}
+                                                                                        min={startDate || undefined}
+                                                                                        max={endDate || undefined}
                                                                                         onChange={e => handleOverrideDueDate(entry.unitId, e.target.value)}
                                                                                         style={{ padding: '2px 6px', fontSize: '0.72rem', width: '100%' }}
                                                                                     />

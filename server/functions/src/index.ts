@@ -73,6 +73,8 @@ const mapsApiKey = defineSecret("GOOGLE_MAPS_API_KEY");
 
 // const openAISecret = defineSecret("OPENAI_API_KEY");
 
+export { evaluateSecamSubmission } from "./modules/evaluateSecamSubmission";
+
 // ============================================================================
 // REUSABLE MAILGUN EMAIL HELPER
 // ============================================================================
@@ -9765,167 +9767,448 @@ export const encryptStudentId = onCall(
 );
 
 // ─── VERIFICATION & DECRYPTION ───
+// ─── VERIFICATION & DECRYPTION ───
 export const verifyStudentCard = onCall(
-  { secrets: [encryptionKeySecret] },
+  { cors: true, secrets: [encryptionKeySecret] },
   async (request) => {
-    console.log(`[VERIFY-CARD] Initialization started.`);
-    const { code } = request.data;
+    const { code } = request.data || {};
     const key = encryptionKeySecret.value();
 
-    if (!code) {
-      console.error(
-        `[VERIFY-CARD] Aborting: No code provided in request data.`,
-      );
+    if (!code || typeof code !== "string") {
       return { status: "invalid" };
     }
 
     const db = admin.firestore();
+    let decodedCode = decodeURIComponent(code).trim();
 
-    console.log(`[VERIFY-CARD] Cleaning incoming code...`);
-    const decodedCode = decodeURIComponent(code).trim();
+    // Extract trailing token if a full /verify/<code> or /sor/<code> URL was pasted
+    const urlMatch = decodedCode.match(/\/(?:verify|sor)\/([^/?#]+)/i);
+    if (urlMatch?.[1]) {
+      decodedCode = urlMatch[1].trim();
+    }
 
-    // DECRYPT THE CODE FIRST IF ENCRYPTED
-    console.log(`[VERIFY-CARD] Routing to Decryption Engine...`);
-    const decryptedString = decryptId(decodedCode, key);
+    let decryptedString: string | null = null;
+    try {
+      decryptedString = decryptId(decodedCode, key) || null;
+    } catch {
+      decryptedString = null;
+    }
 
-    const rawString = decryptedString || decodedCode;
+    const rawString = (decryptedString || decodedCode).trim();
     const strippedString = rawString.replace(/[\s-]/g, "").trim();
 
-    // Search variants (both raw with dashes and stripped without dashes)
     const searchVariants = Array.from(
       new Set([
         rawString,
         rawString.toUpperCase(),
+        rawString.toLowerCase(),
         strippedString,
         strippedString.toUpperCase(),
       ]),
     );
 
-    const searchFields = [
-      "verificationCode",
-      "verification_code",
-      "studentNumber",
-      "student_number",
-      "studentId",
-      "idNumber",
-      "code",
-    ];
+    // Parses Firestore Timestamps, ISO strings, and SA DD-MM-YYYY strings (from StatementOfResults)
+    const parseFlexibleDate = (val: any): Date | null => {
+      if (!val) return null;
+      try {
+        if (typeof val.toDate === "function") {
+          const d = val.toDate();
+          return isNaN(d.getTime()) ? null : d;
+        }
+        const secs = val.seconds ?? val._seconds;
+        if (typeof secs === "number") {
+          return new Date(secs * 1000);
+        }
+        if (val instanceof Date) {
+          return isNaN(val.getTime()) ? null : val;
+        }
+        if (typeof val === "string") {
+          const trimmed = val.trim();
+          const saMatch = trimmed.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+          if (saMatch) {
+            const [, dd, mm, yyyy] = saMatch;
+            const d = new Date(`${yyyy}-${mm}-${dd}T00:00:00Z`);
+            return isNaN(d.getTime()) ? null : d;
+          }
+          const parsed = new Date(trimmed);
+          return isNaN(parsed.getTime()) ? null : parsed;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    };
+
+    const normalizeIsoDate = (val: any): string | null => {
+      const d = parseFlexibleDate(val);
+      return d ? d.toISOString() : null;
+    };
 
     try {
       let matchedDocData: any = null;
-      let matchedDocId: string = "";
-      let matchedCollection: string = "";
+      let matchedDocId = "";
+      let matchedCollection = "";
+      let matchedEnrollmentData: any = null;
+      let matchedCohortData: any = null;
 
-      const collectionsToSearch = [
-        "enrollments",
-        "learners",
-        "users",
-        "ad_hoc_certificates",
-      ];
+      const parts = rawString
+        .split("-")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const isCompositeBadge = parts.length === 3;
 
-      // 1. Search across collections and candidate fields
-      for (const collName of collectionsToSearch) {
-        const collRef = db.collection(collName);
+      // 1. Parallel exact lookup across certificates, enrollments, and learners
+      if (!isCompositeBadge) {
+        const exactTasks: Array<
+          Promise<{ coll: string; id: string; data: any } | null>
+        > = [];
 
-        for (const variant of searchVariants) {
-          for (const field of searchFields) {
-            const snap = await collRef.where(field, "==", variant).get();
-            if (!snap.empty) {
-              matchedDocData = snap.docs[0].data();
-              matchedDocId = snap.docs[0].id;
-              matchedCollection = collName;
-              console.log(
-                `[VERIFY-CARD] Matched in "${collName}" via field "${field}" == "${variant}"`,
+        for (const collName of [
+          "ad_hoc_certificates",
+          "enrollments",
+          "learners",
+        ]) {
+          const collRef = db.collection(collName);
+
+          for (const variant of searchVariants.slice(0, 3)) {
+            exactTasks.push(
+              collRef
+                .doc(variant)
+                .get()
+                .then((snap) =>
+                  snap.exists
+                    ? { coll: collName, id: snap.id, data: snap.data() }
+                    : null,
+                )
+                .catch(() => null),
+            );
+
+            for (const field of ["verificationCode", "studentNumber", "code"]) {
+              exactTasks.push(
+                collRef
+                  .where(field, "==", variant)
+                  .limit(1)
+                  .get()
+                  .then((snap) =>
+                    !snap.empty
+                      ? {
+                          coll: collName,
+                          id: snap.docs[0].id,
+                          data: snap.docs[0].data(),
+                        }
+                      : null,
+                  )
+                  .catch(() => null),
               );
-              break;
             }
           }
+        }
+
+        const results = await Promise.all(exactTasks);
+        const firstHit = results.find((r) => r !== null);
+        if (firstHit) {
+          matchedDocData = firstHit.data;
+          matchedDocId = firstHit.id;
+          matchedCollection = firstHit.coll;
+        }
+      }
+
+      // 2. Composite badge / SoR code lookup (e.g. "VC2Q-CT-139505")
+      if (!matchedDocData && isCompositeBadge) {
+        const [cohortPrefix, progCode, idSuffix] = parts;
+        const cohortPrefixLower = cohortPrefix.toLowerCase();
+        const progCodeUpper = progCode.toUpperCase();
+
+        const cohortsSnap = await db.collection("cohorts").get();
+        const matchingCohorts = cohortsSnap.docs
+          .filter((c) => c.id.toLowerCase().startsWith(cohortPrefixLower))
+          .map((c) => ({ id: c.id, ...(c.data() as any) }));
+
+        for (const cohort of matchingCohorts) {
+          const cohortProgCode = String(
+            cohort.programmeCode || "",
+          ).toUpperCase();
+          if (cohortProgCode && cohortProgCode !== progCodeUpper) {
+            continue;
+          }
+
+          const [byFieldSnap, byDocPrefixSnap] = await Promise.all([
+            db
+              .collection("enrollments")
+              .where("cohortId", "==", cohort.id)
+              .get(),
+            db
+              .collection("enrollments")
+              .where(
+                admin.firestore.FieldPath.documentId(),
+                ">=",
+                `${cohort.id}_`,
+              )
+              .where(
+                admin.firestore.FieldPath.documentId(),
+                "<=",
+                `${cohort.id}_\uf8ff`,
+              )
+              .get(),
+          ]);
+
+          const enrollMap = new Map<string, any>();
+          for (const d of [...byFieldSnap.docs, ...byDocPrefixSnap.docs]) {
+            enrollMap.set(d.id, { id: d.id, ...d.data() });
+          }
+
+          const cohortEnrollments = Array.from(enrollMap.values()).sort(
+            (a, b) => {
+              if (a.status === "active" && b.status !== "active") return -1;
+              if (b.status === "active" && a.status !== "active") return 1;
+              return 0;
+            },
+          );
+
+          for (const enroll of cohortEnrollments) {
+            const derivedLearnerId = String(
+              enroll.learnerId || enroll.id.split("_").slice(1).join("_") || "",
+            ).trim();
+            if (!derivedLearnerId) continue;
+
+            if (derivedLearnerId.endsWith(idSuffix)) {
+              const learnerDoc = await db
+                .collection("learners")
+                .doc(derivedLearnerId)
+                .get();
+
+              matchedDocData = learnerDoc.exists ? learnerDoc.data() : enroll;
+              matchedDocId = derivedLearnerId;
+              matchedCollection = learnerDoc.exists
+                ? "learners"
+                : "enrollments";
+              matchedEnrollmentData = enroll;
+              matchedCohortData = cohort;
+              break;
+            }
+
+            const learnerDoc = await db
+              .collection("learners")
+              .doc(derivedLearnerId)
+              .get();
+            if (learnerDoc.exists) {
+              const lData = learnerDoc.data() || {};
+              const rawId = String(
+                lData.idNumber || lData.id_number || "",
+              ).trim();
+              let plainId = "";
+              if (rawId) {
+                try {
+                  plainId = (decryptId(rawId, key) || "").trim();
+                } catch {
+                  plainId = "";
+                }
+              }
+
+              if (rawId.endsWith(idSuffix) || plainId.endsWith(idSuffix)) {
+                matchedDocData = lData;
+                matchedDocId = learnerDoc.id;
+                matchedCollection = "learners";
+                matchedEnrollmentData = enroll;
+                matchedCohortData = cohort;
+                break;
+              }
+            }
+          }
+
           if (matchedDocData) break;
         }
-
-        // Direct Document ID Lookup
-        if (!matchedDocData) {
-          for (const variant of searchVariants) {
-            const directSnap = await collRef.doc(variant).get();
-            if (directSnap.exists) {
-              matchedDocData = directSnap.data();
-              matchedDocId = directSnap.id;
-              matchedCollection = collName;
-              console.log(
-                `[VERIFY-CARD] Matched in "${collName}" by Doc ID: "${variant}"`,
-              );
-              break;
-            }
-          }
-        }
-
-        if (matchedDocData) break;
       }
 
       if (!matchedDocData) {
-        console.warn(
-          `[VERIFY-CARD] Failure: Code "${rawString}" not found in any collection.`,
-        );
         return { status: "invalid" };
       }
 
-      console.log(
-        `[VERIFY-CARD] Successfully resolved record from collection: "${matchedCollection}" (Doc ID: "${matchedDocId}")`,
+      // 3. Cross-hydrate learner & cohort metadata when matched directly on "enrollments"
+      if (matchedCollection === "enrollments" && !matchedEnrollmentData) {
+        matchedEnrollmentData = { id: matchedDocId, ...matchedDocData };
+        const derivedLearnerId = String(
+          matchedDocData.learnerId ||
+            matchedDocId.split("_").slice(1).join("_") ||
+            "",
+        ).trim();
+        const derivedCohortId = String(
+          matchedDocData.cohortId || matchedDocId.split("_")[0] || "",
+        ).trim();
+
+        const [learnerSnap, cohortSnap] = await Promise.all([
+          derivedLearnerId
+            ? db.collection("learners").doc(derivedLearnerId).get()
+            : Promise.resolve(null),
+          derivedCohortId
+            ? db.collection("cohorts").doc(derivedCohortId).get()
+            : Promise.resolve(null),
+        ]);
+
+        if (learnerSnap?.exists) {
+          matchedDocData = { ...learnerSnap.data(), ...matchedDocData };
+          matchedDocId = learnerSnap.id;
+        }
+        if (cohortSnap?.exists) {
+          matchedCohortData = { id: cohortSnap.id, ...cohortSnap.data() };
+        }
+      }
+
+      // 4. Resolve metadata & document type (Certificate vs. SoR vs. Student ID)
+      const enrollSrc =
+        matchedEnrollmentData ||
+        (matchedCollection === "enrollments" ? matchedDocData : {});
+      const cohortSrc = matchedCohortData || {};
+
+      const isBlockchainVerified = Boolean(
+        enrollSrc.isBlockchainVerified ||
+        matchedDocData.isBlockchainVerified ||
+        matchedDocData.blockchainStatus === "anchored",
       );
 
-      // 2. Resolve Learner / Enrollment Metadata
-      let safeEndDate =
-        matchedDocData.endDate || matchedDocData.validThru || null;
-      let cohortName =
+      const hasSoRRecord =
+        matchedCollection !== "ad_hoc_certificates" &&
+        Boolean(
+          isBlockchainVerified ||
+          enrollSrc.issueDate ||
+          matchedDocData.issueDate ||
+          enrollSrc.eisaAdmission !== undefined ||
+          matchedDocData.eisaAdmission !== undefined ||
+          (Array.isArray(enrollSrc.knowledgeModules) &&
+            enrollSrc.knowledgeModules.length > 0) ||
+          (Array.isArray(matchedDocData.knowledgeModules) &&
+            matchedDocData.knowledgeModules.length > 0) ||
+          String(
+            enrollSrc.status || matchedDocData.status || "",
+          ).toLowerCase() === "graduated",
+        );
+
+      const rawIssueDate =
+        enrollSrc.issueDate || matchedDocData.issueDate || null;
+      const parsedIssueDate = parseFlexibleDate(rawIssueDate);
+      const isoIssueDate = parsedIssueDate
+        ? parsedIssueDate.toISOString()
+        : null;
+
+      // SoRs remain valid for 2 years from issueDate; Student IDs use cohort/enrollment endDate
+      let safeValidThru = normalizeIsoDate(
+        enrollSrc.endDate ||
+          enrollSrc.validThru ||
+          cohortSrc.endDate ||
+          cohortSrc.completionDate ||
+          matchedDocData.endDate ||
+          matchedDocData.validThru,
+      );
+
+      if (hasSoRRecord && parsedIssueDate) {
+        const twoYearsFromIssue = new Date(parsedIssueDate.getTime());
+        twoYearsFromIssue.setFullYear(twoYearsFromIssue.getFullYear() + 2);
+        safeValidThru = twoYearsFromIssue.toISOString();
+      }
+
+      const cohortName =
+        enrollSrc.qualification?.name ||
+        matchedDocData.qualification?.name ||
+        enrollSrc.cohortName ||
+        cohortSrc.cohortName ||
+        cohortSrc.name ||
+        cohortSrc.title ||
+        enrollSrc.programme ||
+        cohortSrc.programme ||
         matchedDocData.cohortName ||
-        matchedDocData.programme ||
         matchedDocData.courseName ||
         "CodeTribe Academy";
-      let campusName =
-        matchedDocData.campusName || matchedDocData.location || "mLab Campus";
+
+      const campusName =
+        enrollSrc.campusName ||
+        cohortSrc.campusName ||
+        cohortSrc.campus ||
+        cohortSrc.location ||
+        matchedDocData.campusName ||
+        matchedDocData.location ||
+        "mLab Campus";
 
       const studentName =
         matchedDocData.fullName ||
         matchedDocData.name ||
+        matchedDocData.displayName ||
         matchedDocData.learnerName ||
         matchedDocData.recipientName ||
+        enrollSrc.fullName ||
+        enrollSrc.learnerName ||
         "CodeTribe Participant";
 
-      const displayStudentId =
-        matchedDocData.studentNumber ||
-        matchedDocData.verificationCode ||
-        matchedDocData.idNumber ||
-        matchedDocId;
+      const displayStudentId = rawString.includes("-")
+        ? rawString.toUpperCase()
+        : enrollSrc.verificationCode ||
+          enrollSrc.studentNumber ||
+          matchedDocData.verificationCode ||
+          matchedDocData.studentNumber ||
+          matchedDocId;
 
-      // 3. Expiration Check
-      if (safeEndDate && typeof safeEndDate.toDate === "function") {
-        safeEndDate = safeEndDate.toDate().toISOString();
-      } else if (safeEndDate && safeEndDate.seconds) {
-        safeEndDate = new Date(safeEndDate.seconds * 1000).toISOString();
-      } else if (typeof safeEndDate === "string") {
-        safeEndDate = new Date(safeEndDate).toISOString();
-      }
+      const effectiveStatus = String(
+        enrollSrc.status || matchedDocData.status || "active",
+      ).toLowerCase();
 
-      const isPastDate = safeEndDate
-        ? new Date(safeEndDate).getTime() < Date.now()
+      const isGraduatedOrCertified =
+        effectiveStatus === "graduated" ||
+        effectiveStatus === "completed" ||
+        isBlockchainVerified;
+
+      const isPastDate = safeValidThru
+        ? new Date(safeValidThru).getTime() < Date.now()
         : false;
+
       const isExpired =
-        isPastDate ||
-        matchedDocData.status === "inactive" ||
-        matchedDocData.status === "expired";
+        matchedCollection === "ad_hoc_certificates"
+          ? false
+          : hasSoRRecord && isGraduatedOrCertified
+            ? isPastDate // Only expired if 2-year SoR validity window has elapsed
+            : isPastDate ||
+              effectiveStatus === "inactive" ||
+              effectiveStatus === "expired" ||
+              effectiveStatus === "dropped";
+
+      const documentType =
+        matchedCollection === "ad_hoc_certificates"
+          ? matchedDocData.type || "Certificate of Achievement"
+          : hasSoRRecord
+            ? "Official Statement of Results"
+            : isExpired
+              ? "Expired Student Identity Card"
+              : "Active Student ID & Enrollment";
+
+      const eisaAdmission =
+        enrollSrc.eisaAdmission !== undefined
+          ? Boolean(enrollSrc.eisaAdmission)
+          : matchedDocData.eisaAdmission !== undefined
+            ? Boolean(matchedDocData.eisaAdmission)
+            : null;
 
       return {
         status: isExpired ? "expired" : "valid",
         studentData: {
+          id: matchedDocId,
           name: studentName,
           cohort: cohortName,
           campus: campusName,
-          validThru: safeEndDate,
+          issueDate: isoIssueDate,
+          validThru: safeValidThru,
           studentNumber: displayStudentId,
+          verificationCode: displayStudentId,
+          documentType,
+          hasSoR: hasSoRRecord,
+          eisaAdmission,
+          isBlockchainVerified,
+          blockchainFingerprint:
+            enrollSrc.blockchainFingerprint ||
+            matchedDocData.blockchainFingerprint ||
+            null,
+          pdfUrl: enrollSrc.pdfUrl || matchedDocData.pdfUrl || null,
         },
       };
     } catch (error) {
-      console.error("[VERIFY-CARD] CRITICAL BACKEND EXCEPTION:", error);
+      console.error("[VERIFY-CARD] Exception:", error);
       return { status: "invalid" };
     }
   },
@@ -16101,3 +16384,409 @@ export const scanAndFixNycAnomalies = onRequest(async (req, res) => {
     res.status(500).json({ success: false, error: error.message });
   }
 });
+
+// functions/src/pushToDaytonaSandbox.ts
+import { getApps, initializeApp } from "firebase-admin/app";
+import { getFirestore } from "firebase-admin/firestore";
+import { getStorage } from "firebase-admin/storage";
+import { Daytona } from "@daytona/sdk";
+
+if (!getApps().length) {
+  initializeApp();
+}
+
+const db = getFirestore();
+const SNAPSHOT_INLINE_LIMIT = 200_000;
+const BASE64_PREFIX = "__mlab_base64__";
+const MAX_BINARY_BYTES = 8 * 1024 * 1024; // 8 MB per binary file
+const MAX_TOTAL_BINARY_BYTES = 25 * 1024 * 1024; // 25 MB total binary budget
+
+const normalizeRelPath = (rawPath: string): string | null => {
+  const clean =
+    "/" +
+    String(rawPath || "")
+      .replace(/^\/+/, "")
+      .replace(/\/+/g, "/");
+  const segments = clean.split("/").filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) {
+    return null;
+  }
+  return "/" + segments.join("/");
+};
+
+export const pushToDaytonaSandbox = onCall(
+  {
+    secrets: ["DAYTONA_API_KEY"],
+    timeoutSeconds: 180,
+    memory: "1GiB",
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError("unauthenticated", "Sign in required.");
+    }
+
+    const {
+      submissionId,
+      blockId,
+      nestedKey,
+      isNestedCodeData,
+      template,
+      files,
+      binaryRefs,
+      commitMessage,
+    } = request.data as {
+      submissionId: string;
+      blockId: string;
+      nestedKey?: string;
+      isNestedCodeData?: boolean;
+      template: string;
+      files: Record<string, string>;
+      binaryRefs?: Record<string, string>;
+      commitMessage?: string;
+    };
+
+    if (!submissionId || !blockId || !files || typeof files !== "object") {
+      throw new HttpsError(
+        "invalid-argument",
+        "Missing submissionId, blockId, or files.",
+      );
+    }
+
+    const subRef = db.collection("learner_submissions").doc(submissionId);
+    const subSnap = await subRef.get();
+
+    if (!subSnap.exists) {
+      throw new HttpsError("not-found", "Submission record not found.");
+    }
+
+    const subData = subSnap.data()!;
+    const callerUid = request.auth.uid;
+    const isOwner =
+      subData.authUid === callerUid || subData.learnerId === callerUid;
+    const isStaff = ["admin", "facilitator", "assessor", "moderator"].includes(
+      String(request.auth.token?.role || "").toLowerCase(),
+    );
+
+    if (!isOwner && !isStaff) {
+      throw new HttpsError(
+        "permission-denied",
+        "You do not have access to modify this submission.",
+      );
+    }
+
+    const daytona = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
+    const sandboxKey = nestedKey ? `${blockId}_${nestedKey}` : blockId;
+    const existingSandboxId = subData.daytonaSandboxes?.[sandboxKey];
+
+    // 1. Resume existing sandbox or fall back to creating a fresh one
+    let sandbox;
+    if (existingSandboxId) {
+      try {
+        sandbox = await daytona.get(existingSandboxId);
+        await sandbox.start();
+      } catch {
+        sandbox = undefined;
+      }
+    }
+
+    if (!sandbox) {
+      sandbox = await daytona.create({
+        snapshot: "codetribe-fullstack",
+        autoStopInterval: 5, // Stop after 5 mins idle
+        autoArchiveInterval: 60, // Move disk to low-cost archive after 1 hr stopped
+      });
+    }
+
+    // 2. Normalize & batch-upload text files + Storage-backed binary assets
+    const cleanFiles: Record<string, string> = {};
+    const uploadBatch: Array<{ source: Buffer; destination: string }> = [];
+    let totalBinaryBytes = 0;
+
+    for (const [rawPath, content] of Object.entries(files)) {
+      if (typeof content !== "string") continue;
+      const normalizedPath = normalizeRelPath(rawPath);
+      if (!normalizedPath) continue;
+
+      if (content.startsWith(BASE64_PREFIX)) {
+        const buf = Buffer.from(content.slice(BASE64_PREFIX.length), "base64");
+        if (
+          buf.length > MAX_BINARY_BYTES ||
+          totalBinaryBytes + buf.length > MAX_TOTAL_BINARY_BYTES
+        ) {
+          continue;
+        }
+        totalBinaryBytes += buf.length;
+        cleanFiles[normalizedPath] = content;
+        uploadBatch.push({
+          source: buf,
+          destination: `/workspace${normalizedPath}`,
+        });
+      } else {
+        cleanFiles[normalizedPath] = content;
+        uploadBatch.push({
+          source: Buffer.from(content, "utf-8"),
+          destination: `/workspace${normalizedPath}`,
+        });
+      }
+    }
+
+    // 2b. Hydrate offloaded binary assets from Firebase Storage (binaryRefs)
+    if (binaryRefs && typeof binaryRefs === "object") {
+      const bucket = getStorage().bucket();
+      const allowedPrefix = `sandbox_push/${submissionId}/`;
+      const entries = Object.entries(binaryRefs).slice(0, 200);
+
+      for (const [rawPath, storagePath] of entries) {
+        if (typeof storagePath !== "string") continue;
+        const normalizedPath = normalizeRelPath(rawPath);
+        if (!normalizedPath) continue;
+
+        // Security check: only allow reading from this submission's sandbox_push prefix
+        if (
+          !storagePath.startsWith(allowedPrefix) ||
+          storagePath.includes("..")
+        ) {
+          continue;
+        }
+
+        try {
+          const [buf] = await bucket.file(storagePath).download();
+          if (
+            buf.length > MAX_BINARY_BYTES ||
+            totalBinaryBytes + buf.length > MAX_TOTAL_BINARY_BYTES
+          ) {
+            continue;
+          }
+          totalBinaryBytes += buf.length;
+
+          // Keep in cleanFiles so Step 5's snapshot preserves binary assets across reloads
+          cleanFiles[normalizedPath] =
+            `${BASE64_PREFIX}${buf.toString("base64")}`;
+          uploadBatch.push({
+            source: buf,
+            destination: `/workspace${normalizedPath}`,
+          });
+        } catch (err) {
+          console.warn(
+            `[pushToDaytonaSandbox] Failed to download binaryRef ${storagePath}:`,
+            err,
+          );
+        }
+      }
+    }
+
+    // Ensure parent directories exist inside /workspace before batch upload
+    const parentDirs = Array.from(
+      new Set(
+        uploadBatch
+          .map((u) => u.destination.slice(0, u.destination.lastIndexOf("/")))
+          .filter((d) => d && d !== "/workspace"),
+      ),
+    );
+    if (parentDirs.length > 0) {
+      const quotedDirs = parentDirs
+        .map((d) => `'${d.replace(/'/g, "'\\''")}'`)
+        .join(" ");
+      await sandbox.process.executeCommand(
+        `mkdir -p ${quotedDirs}`,
+        "/workspace",
+      );
+    }
+
+    if (uploadBatch.length > 0) {
+      await sandbox.fs.uploadFiles(uploadBatch);
+    }
+
+    // 3. Safely stage & commit changes in Git (preventing shell expansion)
+    const safeCommitMsg = (commitMessage || "Workspace push")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/'/g, "'\\''")
+      .slice(0, 120);
+
+    await sandbox.process.executeCommand(
+      `[ -d .git ] || git init -b main`,
+      "/workspace",
+    );
+    await sandbox.git.add("/workspace", ["."]);
+    const gitRes = await sandbox.process.executeCommand(
+      `git config user.email 'learner@mlab.co.za' && git config user.name 'Learner' && git commit -m '${safeCommitMsg}' || true`,
+      "/workspace",
+    );
+
+    // 4. Execute stack-specific build/run command & retrieve preview link if applicable
+    let outputLog = "";
+    let previewLink: { url: string; token?: string } | null = null;
+
+    if (template === "python") {
+      const res = await sandbox.process.executeCommand(
+        "python3 main.py",
+        "/workspace",
+      );
+      outputLog = res.result || "";
+    } else if (template === "node") {
+      const res = await sandbox.process.executeCommand(
+        "node index.js",
+        "/workspace",
+      );
+      outputLog = res.result || "";
+    } else if (template === "vite-react") {
+      const buildRes = await sandbox.process.executeCommand(
+        "npm install --prefer-offline --no-audit --no-fund && npm run build",
+        "/workspace",
+      );
+      outputLog = buildRes.result || "";
+
+      if (buildRes.exitCode === 0) {
+        await sandbox.process.executeCommand(
+          "pkill -f 'vite preview' || true; nohup npx vite preview --port 4173 --host 0.0.0.0 > /tmp/vite.log 2>&1 &",
+          "/workspace",
+        );
+        previewLink = await sandbox.getPreviewLink(4173);
+      }
+    } else {
+      const res = await sandbox.process.executeCommand(
+        "npm install --prefer-offline --no-audit --no-fund && npm run build",
+        "/workspace",
+      );
+      outputLog = res.result || "";
+    }
+
+    // 5. Extract dependencies & format snapshot identically to web saveCodeSnapshot()
+    let dependencies: Record<string, string> = {};
+    if (cleanFiles["/package.json"]) {
+      try {
+        dependencies =
+          JSON.parse(cleanFiles["/package.json"]).dependencies || {};
+      } catch {}
+    }
+
+    const serialized = JSON.stringify(cleanFiles);
+    const nowIso = new Date().toISOString();
+    let codePayload: Record<string, any>;
+
+    if (serialized.length > SNAPSHOT_INLINE_LIMIT) {
+      const storagePath = `code_snapshots/${submissionId}/${sandboxKey}.json`;
+      await getStorage()
+        .bucket()
+        .file(storagePath)
+        .save(serialized, { contentType: "application/json" });
+      codePayload = { storagePath, dependencies, lastSavedAt: nowIso };
+    } else {
+      codePayload = { snapshot: serialized, dependencies, lastSavedAt: nowIso };
+    }
+
+    // 6. Persist to the exact Firestore field expected by web AssessmentPlayer
+    let firestoreFieldPath = `answers.${blockId}`;
+    if (nestedKey) {
+      firestoreFieldPath = `answers.${blockId}.${nestedKey}.codeData`;
+    } else if (isNestedCodeData) {
+      firestoreFieldPath = `answers.${blockId}.codeData`;
+    }
+
+    await subRef.update({
+      [firestoreFieldPath]: codePayload,
+      [`daytonaSandboxes.${sandboxKey}`]: sandbox.id,
+      lastSavedAt: nowIso,
+    });
+
+    return {
+      sandboxId: sandbox.id,
+      lastSavedAt: nowIso,
+      previewUrl: previewLink?.url || null,
+      previewToken: previewLink?.token || null,
+      output: `${gitRes.result || ""}\n${outputLog}`.trim(),
+    };
+  },
+);
+
+
+const MAX_ZIP_BYTES = 45 * 1024 * 1024; // 45 MB raw ZIP cap
+
+export const fetchGithubRepoZip = onCall(
+  {
+    timeoutSeconds: 60,
+    memory: "512MiB",
+    concurrency: 10,
+    // Optional: add secrets: ["GITHUB_TOKEN"] if you want 5,000 req/hr rate limits
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError("unauthenticated", "Sign in required.");
+    }
+
+    const rawUrl = String(request.data?.githubUrl || "").trim();
+    const match = rawUrl.match(
+      /github\.com\/([^\/\s?#]+)\/([^\/\s?#]+)(?:\/tree\/([^\s?#]+))?/i,
+    );
+    if (!match) {
+      throw new HttpsError("invalid-argument", "Invalid GitHub repository URL.");
+    }
+
+    const owner = match[1];
+    const repo = match[2].replace(/\.git$/i, "");
+    const branch = match[3] || "";
+
+    const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/zipball${
+      branch ? `/${encodeURIComponent(branch)}` : ""
+    }`;
+
+    const headers: Record<string, string> = {
+      "User-Agent": "mLab-CodeTribe-Assessment-IDE",
+      Accept: "application/vnd.github+json",
+    };
+    if (process.env.GITHUB_TOKEN) {
+      headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
+
+    const res = await fetch(apiUrl, { headers, redirect: "follow" });
+
+    if (res.status === 404) {
+      throw new HttpsError(
+        "not-found",
+        "Repository or branch not found. Make sure the GitHub repository is public.",
+      );
+    }
+    if (res.status === 403 || res.status === 429) {
+      throw new HttpsError(
+        "resource-exhausted",
+        "GitHub rate limit reached. Please wait a minute or use File -> Import ZIP.",
+      );
+    }
+    if (!res.ok) {
+      throw new HttpsError(
+        "internal",
+        `GitHub returned status ${res.status}.`,
+      );
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength > MAX_ZIP_BYTES) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Repository archive exceeds the 45 MB import limit.",
+      );
+    }
+
+    const buf = Buffer.from(arrayBuf);
+
+    // Small repos (< 6 MB): return inline base64 immediately (zero Storage round-trip)
+    if (buf.byteLength <= 6 * 1024 * 1024) {
+      return {
+        mode: "inline" as const,
+        base64: buf.toString("base64"),
+      };
+    }
+
+    // Larger repos (6–45 MB): stage briefly in Firebase Storage so we don't hit Callable's 10 MB response cap
+    const tempPath = `temp_github_imports/${request.auth.uid}/${Date.now()}_${owner}_${repo}.zip`;
+    await getStorage()
+      .bucket()
+      .file(tempPath)
+      .save(buf, { contentType: "application/zip" });
+
+    return {
+      mode: "storage" as const,
+      storagePath: tempPath,
+    };
+  },
+);

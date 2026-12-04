@@ -5,14 +5,20 @@ import { createPortal } from 'react-dom';
 import {
     FileText, X, Calendar, Clock, AlertTriangle, ExternalLink, Pencil,
     UserCheck, Printer, ListChecks, ChevronDown, ChevronUp, Briefcase,
-    History, Link2, FileCode, Eye, EyeOff, Info, Paperclip, Building2, MapPin
+    History, Link2, Eye, EyeOff, Info, Building2, MapPin,
+    Award, Lock, Wrench, PackageCheck, ShieldCheck, Code2
 } from 'lucide-react';
 import { doc, getDoc, collection, query, where, getDocs, limit } from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 import moment from 'moment';
 
-// Import the print-optimized engine component from its verified path
 import { WorkplaceLogPrintable } from '../WorkplaceModulePrintable/WorkplaceModulePrintable';
+import {
+    getSfiaSkillByCode,
+    SFIA_LEVEL_META,
+    type SfiaLevel,
+    type SfiaSkillSelection,
+} from '../../../data/sfiaCatalog';
 
 import './WorkplaceLogViewerModal.css';
 
@@ -24,9 +30,20 @@ const isImageFile = (url: string): boolean => {
     return cleanUrl.endsWith('.jpg') || cleanUrl.endsWith('.jpeg') || cleanUrl.endsWith('.png') || cleanUrl.endsWith('.webp') || cleanUrl.endsWith('.gif');
 };
 
+const resolveLogFramework = (entry: any): 'qcto' | 'sfia' | 'general' => {
+    if (entry?.alignmentFramework === 'sfia' || entry?.alignmentFramework === 'qcto' || entry?.alignmentFramework === 'general') {
+        return entry.alignmentFramework;
+    }
+    if (Array.isArray(entry?.sfiaAlignment?.skills) && entry.sfiaAlignment.skills.length > 0) {
+        return 'sfia';
+    }
+    return entry?.isQctoAligned ? 'qcto' : 'general';
+};
+
 interface HistoricalMetrics {
     count: number;
     totalHours: number;
+    highestLevel?: number;
 }
 
 interface WorkplaceLogViewerModalProps {
@@ -34,7 +51,7 @@ interface WorkplaceLogViewerModalProps {
     onClose: () => void;
     onEdit?: (log: any) => void;
     allowEdit?: boolean;
-    preloadedEmployer?: any; // Accepted data payload passed down directly from parent view
+    preloadedEmployer?: any;
 }
 
 export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = ({
@@ -51,7 +68,6 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
     const [mentorSig, setMentorSig] = useState<string>('');
     const [assessorSig, setAssessorSig] = useState<string>('');
 
-    // Use preloaded employer metadata if provided, otherwise initialize as null for side-effect lookup
     const [employerDetails, setEmployerDetails] = useState<any>(preloadedEmployer || null);
 
     const [moduleTopics, setModuleTopics] = useState<any[]>([]);
@@ -62,6 +78,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
     const [previewCwkId, setPreviewCwkId] = useState<string | null>(null);
 
     const [historicalMilestoneMetrics, setHistoricalMilestoneMetrics] = useState<Record<string, HistoricalMetrics>>({});
+    const [historicalSfiaMetrics, setHistoricalSfiaMetrics] = useState<Record<string, HistoricalMetrics>>({});
 
     useEffect(() => {
         const fetchSystemAuditDetails = async () => {
@@ -82,10 +99,9 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                 } catch (e) { console.warn(e); }
             }
 
-            // ─── 🚀 BULLETPROOF MENTOR NAME & SIGNATURE DISCOVERY PIPELINE ───
+            // ─── MENTOR NAME & SIGNATURE DISCOVERY PIPELINE ───
             let resolvedMentorName = log.mentorName || '';
 
-            // Step 1: Extract Mentor Name from ID if missing on the log root
             if (!resolvedMentorName && log.mentorId) {
                 try {
                     const profile = await getDoc(doc(db, 'users', log.mentorId));
@@ -98,7 +114,6 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                 } catch (e) { console.error(e); }
             }
 
-            // Step 2: Fallback query user profile by email if name is still unresolved
             if (!resolvedMentorName && (log.mentorEmail || log.processedBy)) {
                 try {
                     const targetEmail = (log.mentorEmail || log.processedBy).toLowerCase().trim();
@@ -113,12 +128,10 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                 } catch (e) { console.error(e); }
             }
 
-            // Update state with finalized recovered name string
             if (resolvedMentorName) {
                 setFetchedMentorName(resolvedMentorName);
             }
 
-            // Step 3: Resolve independent signature document hooks if needed
             if (log.mentorSignatureUrl) {
                 setMentorSig(log.mentorSignatureUrl);
             } else if (log.mentorEmail || log.processedBy) {
@@ -175,10 +188,11 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                         }
                     }
                 } catch (err) {
-                    console.error("Failed standalone employer discovery:", err);
+                    console.error('Failed standalone employer discovery:', err);
                 }
             }
 
+            // ─── HISTORICAL EXPOSURE AGGREGATION (QCTO + SFIA 9) ───
             try {
                 const targetUid = log.learnerId || '';
                 if (targetUid) {
@@ -189,92 +203,111 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                     );
                     const historicalSnap = await getDocs(historicalLogsQuery);
                     const compiledMetrics: Record<string, HistoricalMetrics> = {};
+                    const compiledSfia: Record<string, HistoricalMetrics> = {};
 
                     historicalSnap.docs.forEach(docSnap => {
                         if (docSnap.id === log.id) return;
 
                         const data = docSnap.data();
-                        const selectedCodes = data.selectedMilestones || [];
                         const hoursForLog = Number(data.totalHours) || 0;
 
+                        const selectedCodes = data.selectedMilestones || [];
                         selectedCodes.forEach((code: string) => {
-                            if (!compiledMetrics[code]) {
-                                compiledMetrics[code] = { count: 0, totalHours: 0 };
-                            }
+                            if (String(code).startsWith('SFIA:')) return;
+                            if (!compiledMetrics[code]) compiledMetrics[code] = { count: 0, totalHours: 0 };
                             compiledMetrics[code].count += 1;
                             compiledMetrics[code].totalHours += hoursForLog;
                         });
+
+                        const sfiaSkills: SfiaSkillSelection[] = data.sfiaAlignment?.skills || [];
+                        sfiaSkills.forEach((sk) => {
+                            if (!sk?.code) return;
+                            if (!compiledSfia[sk.code]) {
+                                compiledSfia[sk.code] = { count: 0, totalHours: 0, highestLevel: sk.level };
+                            }
+                            compiledSfia[sk.code].count += 1;
+                            compiledSfia[sk.code].totalHours += hoursForLog;
+                            compiledSfia[sk.code].highestLevel = Math.max(
+                                compiledSfia[sk.code].highestLevel || 0,
+                                Number(sk.level) || 0
+                            );
+                        });
                     });
+
                     setHistoricalMilestoneMetrics(compiledMetrics);
+                    setHistoricalSfiaMetrics(compiledSfia);
                 }
             } catch (err) {
-                console.error("Historical background aggregation scanner failed:", err);
+                console.error('Historical background aggregation scanner failed:', err);
             }
 
+            // ─── QCTO MODULE BLUEPRINT LOADER (ONLY NEEDED FOR QCTO LOGS) ───
             let resolvedModulesArray: any[] = [];
+            if (resolveLogFramework(log) === 'qcto') {
+                if (log.learnerId) {
+                    try {
+                        let profileDoc = await getDoc(doc(db, 'users', log.learnerId));
+                        if (!profileDoc.exists()) {
+                            const q = query(collection(db, 'users'), where('idNumber', '==', String(log.learnerId).trim()), limit(1));
+                            const snap = await getDocs(q);
+                            if (!snap.empty) profileDoc = snap.docs[0];
+                        }
+                        if (profileDoc.exists() && profileDoc.data().workExperienceModules) {
+                            resolvedModulesArray = profileDoc.data().workExperienceModules;
+                        }
+                    } catch (e) { console.warn(e); }
+                }
 
-            if (log.learnerId) {
-                try {
-                    let profileDoc = await getDoc(doc(db, 'users', log.learnerId));
-                    if (!profileDoc.exists()) {
-                        const q = query(collection(db, 'users'), where('idNumber', '==', String(log.learnerId).trim()), limit(1));
-                        const snap = await getDocs(q);
-                        if (!snap.empty) profileDoc = snap.docs[0];
-                    }
-                    if (profileDoc.exists() && profileDoc.data().workExperienceModules) {
-                        resolvedModulesArray = profileDoc.data().workExperienceModules;
-                    }
-                } catch (e) { console.warn(e); }
-            }
-
-            if ((!resolvedModulesArray || resolvedModulesArray.length === 0) && log.cohortId) {
-                try {
-                    const cohortDoc = await getDoc(doc(db, 'cohorts', log.cohortId));
-                    if (cohortDoc.exists()) {
-                        const cData = cohortDoc.data();
-                        const templateTemplateId = cData.programmeId || cData.qualificationId;
-                        if (templateTemplateId) {
-                            const templateDoc = await getDoc(doc(db, 'programmes', templateTemplateId));
-                            if (templateDoc.exists()) {
-                                resolvedModulesArray = templateDoc.data().workExperienceModules || [];
-                            } else {
-                                const qualDoc = await getDoc(doc(db, 'qualifications', templateTemplateId));
-                                if (qualDoc.exists()) resolvedModulesArray = qualDoc.data().workExperienceModules || [];
+                if ((!resolvedModulesArray || resolvedModulesArray.length === 0) && log.cohortId) {
+                    try {
+                        const cohortDoc = await getDoc(doc(db, 'cohorts', log.cohortId));
+                        if (cohortDoc.exists()) {
+                            const cData = cohortDoc.data();
+                            const templateTemplateId = cData.programmeId || cData.qualificationId;
+                            if (templateTemplateId) {
+                                const templateDoc = await getDoc(doc(db, 'programmes', templateTemplateId));
+                                if (templateDoc.exists()) {
+                                    resolvedModulesArray = templateDoc.data().workExperienceModules || [];
+                                } else {
+                                    const qualDoc = await getDoc(doc(db, 'qualifications', templateTemplateId));
+                                    if (qualDoc.exists()) resolvedModulesArray = qualDoc.data().workExperienceModules || [];
+                                }
                             }
                         }
-                    }
-                } catch (err) { console.error(err); }
-            }
-
-            const matchingModule = resolvedModulesArray.find((m: any) =>
-                (m.code === log.workActivityCode || m.name === log.workActivityLabel || m.name === log.moduleName)
-            );
-
-            if (matchingModule && matchingModule.topics && Array.isArray(matchingModule.topics)) {
-                const sortedTopics = matchingModule.topics.map((topic: any) => {
-                    if (topic.criteria && Array.isArray(topic.criteria)) {
-                        const sortedCriteria = [...topic.criteria].sort((a, b) =>
-                            a.code.localeCompare(b.code, undefined, { numeric: true, sensitivity: 'base' })
-                        );
-                        return { ...topic, criteria: sortedCriteria };
-                    }
-                    return topic;
-                }).sort((a: any, b: any) => a.code.localeCompare(b.code, undefined, { numeric: true }));
-
-                setModuleTopics(sortedTopics);
-
-                const autoExpandedSet = new Set<string>();
-                sortedTopics.forEach((topic: any) => {
-                    const containsTick = topic.criteria?.some((c: any) => log.selectedMilestones?.includes(c.code));
-                    if (containsTick) autoExpandedSet.add(topic.code);
-                });
-
-                if (autoExpandedSet.size === 0 && sortedTopics.length > 0) {
-                    autoExpandedSet.add(sortedTopics[0].code);
+                    } catch (err) { console.error(err); }
                 }
-                setExpandedTopics(autoExpandedSet);
+
+                const matchingModule = resolvedModulesArray.find((m: any) =>
+                    (m.code === log.workActivityCode || m.name === log.workActivityLabel || m.name === log.moduleName)
+                );
+
+                if (matchingModule && matchingModule.topics && Array.isArray(matchingModule.topics)) {
+                    const sortedTopics = matchingModule.topics.map((topic: any) => {
+                        if (topic.criteria && Array.isArray(topic.criteria)) {
+                            const sortedCriteria = [...topic.criteria].sort((a, b) =>
+                                a.code.localeCompare(b.code, undefined, { numeric: true, sensitivity: 'base' })
+                            );
+                            return { ...topic, criteria: sortedCriteria };
+                        }
+                        return topic;
+                    }).sort((a: any, b: any) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+
+                    setModuleTopics(sortedTopics);
+
+                    const autoExpandedSet = new Set<string>();
+                    sortedTopics.forEach((topic: any) => {
+                        const containsTick = topic.criteria?.some((c: any) => log.selectedMilestones?.includes(c.code));
+                        if (containsTick) autoExpandedSet.add(topic.code);
+                    });
+
+                    if (autoExpandedSet.size === 0 && sortedTopics.length > 0) {
+                        autoExpandedSet.add(sortedTopics[0].code);
+                    }
+                    setExpandedTopics(autoExpandedSet);
+                } else {
+                    setModuleTopics([]);
+                }
             } else {
-                console.warn('Dynamic topics blueprint empty. Generating fallback state container.');
                 setModuleTopics([]);
             }
 
@@ -311,6 +344,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
     };
 
     const displayMentorName = fetchedMentorName || log?.mentorName || 'Assigned Mentor';
+    const logFramework = resolveLogFramework(log);
 
     const logVersions = useMemo(() => {
         if (!log) return [];
@@ -389,7 +423,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
 
                         <div className="lfm-header">
                             <h2 className="lfm-header__title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                <FileText size={18} /> Workplace Log Details &amp; Revision History
+                                <FileText size={18} /> Workplace Log Details & Revision History
                             </h2>
                             <div style={{ display: 'flex', gap: '10px' }}>
                                 <button className="mlab-btn" onClick={() => window.print()} disabled={isTemplateLoading}
@@ -402,7 +436,8 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
 
                         <div className="lfm-body" style={{ overflowY: 'auto', padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '2rem' }}>
 
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f8fafc', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--mlab-border)' }}>
+                            {/* TOP DATE & FRAMEWORK SUMMARY BAR */}
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', background: '#f8fafc', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--mlab-border)' }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                                     <div style={{ background: MIDNIGHT, width: 40, height: 40, borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'white' }}><Calendar size={20} /></div>
                                     <div>
@@ -410,15 +445,37 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                         <div style={{ color: 'var(--mlab-grey)', fontSize: '0.85rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}><Clock size={12} /> {log.startTime} - {log.endTime} ({log.totalHours} hrs)</div>
                                     </div>
                                 </div>
-                                {log.isQctoAligned && (
+
+                                {logFramework === 'qcto' && (
                                     <div style={{ textTransform: 'uppercase', textAlign: 'right' }}>
-                                        <div style={{ fontSize: '0.75rem', color: 'var(--mlab-grey)', fontWeight: 700 }}>Curriculum Alignment</div>
-                                        <div style={{ fontSize: '0.85rem', fontWeight: 600, color: MIDNIGHT }}>{log.workActivityCode}</div>
+                                        <div style={{ fontSize: '0.72rem', color: 'var(--mlab-grey)', fontWeight: 700 }}>QCTO / SETA Alignment</div>
+                                        <div style={{ fontSize: '0.85rem', fontWeight: 700, color: MIDNIGHT }}>{log.workActivityCode}</div>
+                                    </div>
+                                )}
+
+                                {logFramework === 'sfia' && (
+                                    <div style={{ textAlign: 'right' }}>
+                                        <span style={{ background: MIDNIGHT, color: '#94c73d', padding: '3px 9px', borderRadius: '4px', fontSize: '0.72rem', fontWeight: 800, textTransform: 'uppercase', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                                            <Award size={12} /> {log.sfiaAlignment?.frameworkVersion || 'SFIA 9'} Aligned
+                                        </span>
+                                        {(log.sfiaAlignment?.executionAutonomy || log.sfiaAlignment?.taskComplexity) && (
+                                            <div style={{ fontSize: '0.74rem', color: '#475569', fontWeight: 600, marginTop: '4px' }}>
+                                                {log.sfiaAlignment?.executionAutonomy || 'Supervised'} • {log.sfiaAlignment?.taskComplexity || 'Routine'}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+
+                                {logFramework === 'general' && (
+                                    <div style={{ textAlign: 'right' }}>
+                                        <span style={{ background: '#f1f5f9', color: '#475569', padding: '3px 9px', borderRadius: '4px', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', border: '1px solid #cbd5e1' }}>
+                                            General Workplace Duties
+                                        </span>
                                     </div>
                                 )}
                             </div>
 
-                            {/* ─── VISUAL COMPANY DETAILS INJECTION ─── */}
+                            {/* HOST EMPLOYER PROFILE */}
                             {employerDetails && (
                                 <div style={{ marginTop: '-1rem', display: 'flex', alignItems: 'flex-start', gap: '12px', background: '#f8fafc', padding: '12px 16px', borderRadius: '8px', border: '1px solid #cbd5e1' }}>
                                     <div style={{ background: '#e2e8f0', padding: '8px', borderRadius: '6px', color: '#475569', marginTop: '2px' }}>
@@ -443,7 +500,125 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                 </div>
                             )}
 
-                            {log.isQctoAligned && (
+                            {/* ─── SFIA 9 & COLLECTIVE X PROFICIENCY AUDIT PANEL ─── */}
+                            {logFramework === 'sfia' && log.sfiaAlignment && (
+                                <div style={{ marginTop: '-1rem', display: 'flex', flexDirection: 'column', gap: '12px', background: '#f8fafc', padding: '14px 16px', borderRadius: '8px', border: '1px solid #cbd5e1', borderTop: `4px solid ${MIDNIGHT}` }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                                        <div style={{ fontSize: '0.8rem', fontWeight: 800, color: MIDNIGHT, textTransform: 'uppercase', letterSpacing: '0.04em', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                            <Award size={15} color={MIDNIGHT} /> SFIA 9 Skills & WIL Proficiency Record
+                                        </div>
+                                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                            {log.sfiaAlignment.executionAutonomy && (
+                                                <span style={{
+                                                    fontSize: '0.7rem',
+                                                    fontWeight: 700,
+                                                    padding: '2px 8px',
+                                                    borderRadius: '4px',
+                                                    background: log.sfiaAlignment.executionAutonomy === 'Independent' ? '#dcfce7' : '#e0f2fe',
+                                                    color: log.sfiaAlignment.executionAutonomy === 'Independent' ? '#166534' : '#0369a1',
+                                                    border: `1px solid ${log.sfiaAlignment.executionAutonomy === 'Independent' ? '#bbf7d0' : '#bae6fd'}`
+                                                }}>
+                                                    Autonomy: {log.sfiaAlignment.executionAutonomy}
+                                                </span>
+                                            )}
+                                            {log.sfiaAlignment.taskComplexity && (
+                                                <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 8px', borderRadius: '4px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1' }}>
+                                                    Complexity: {log.sfiaAlignment.taskComplexity}
+                                                </span>
+                                            )}
+                                            {log.sfiaAlignment.autonomyLevel && (
+                                                <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 8px', borderRadius: '4px', background: '#ecfccb', color: '#365314', border: '1px solid #bef264' }}>
+                                                    SFIA Generic L{log.sfiaAlignment.autonomyLevel}
+                                                </span>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    {/* Selected SFIA Skills List */}
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                        {(log.sfiaAlignment.skills || []).map((sk: SfiaSkillSelection) => {
+                                            const def = getSfiaSkillByCode(sk.code);
+                                            const lvl = (Number(sk.level) || 1) as SfiaLevel;
+                                            const descriptor = def?.levelDescriptors?.[lvl] || SFIA_LEVEL_META[lvl]?.autonomyHint;
+                                            const hist = historicalSfiaMetrics[sk.code];
+
+                                            return (
+                                                <div key={sk.code} style={{ background: 'white', border: '1px solid #e2e8f0', borderLeft: '4px solid #94c73d', borderRadius: '6px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                                            <span style={{ background: MIDNIGHT, color: '#94c73d', fontWeight: 800, fontSize: '0.72rem', padding: '2px 7px', borderRadius: '4px', fontFamily: 'monospace' }}>
+                                                                {sk.code}
+                                                            </span>
+                                                            <strong style={{ fontSize: '0.86rem', color: '#0f172a' }}>{sk.name}</strong>
+                                                            <span style={{ fontSize: '0.72rem', color: '#64748b' }}>({sk.category})</span>
+                                                        </div>
+                                                        <span style={{ background: '#ecfccb', color: '#365314', border: '1px solid #bef264', fontWeight: 800, fontSize: '0.72rem', padding: '2px 8px', borderRadius: '4px' }}>
+                                                            Level {lvl}: {SFIA_LEVEL_META[lvl]?.label}
+                                                        </span>
+                                                    </div>
+
+                                                    {descriptor && (
+                                                        <div style={{ fontSize: '0.76rem', color: '#475569', lineHeight: 1.45 }}>
+                                                            {descriptor}
+                                                        </div>
+                                                    )}
+
+                                                    {hist && hist.count > 0 && (
+                                                        <div style={{ fontSize: '0.72rem', color: '#16a34a', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
+                                                            <History size={11} /> Repeated Performance: Approved in {hist.count} prior log(s) (~{hist.totalHours.toFixed(1)} hrs{hist.highestLevel ? ` • Highest: L${hist.highestLevel}` : ''})
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+
+                                    {/* Deliverable & Tools Grid */}
+                                    {(log.sfiaAlignment.deliverableProduced || log.sfiaAlignment.toolsUsed) && (
+                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                                            {log.sfiaAlignment.deliverableProduced && (
+                                                <div style={{ background: 'white', border: '1px solid #e2e8f0', borderRadius: '6px', padding: '9px 12px' }}>
+                                                    <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#166534', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '3px' }}>
+                                                        <PackageCheck size={12} /> Outcome / Deliverable Produced
+                                                    </div>
+                                                    <div style={{ fontSize: '0.82rem', color: '#0f172a', fontWeight: 600 }}>
+                                                        {log.sfiaAlignment.deliverableProduced}
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            {log.sfiaAlignment.toolsUsed && (
+                                                <div style={{ background: 'white', border: '1px solid #e2e8f0', borderRadius: '6px', padding: '9px 12px' }}>
+                                                    <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#0369a1', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '3px' }}>
+                                                        <Wrench size={12} /> Tools, Systems & Technologies
+                                                    </div>
+                                                    <div style={{ fontSize: '0.82rem', color: '#0f172a', fontWeight: 600 }}>
+                                                        {log.sfiaAlignment.toolsUsed}
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    {/* Confidentiality / Alternative Evidence Banner (Section A3.5.1) */}
+                                    {log.sfiaAlignment.isConfidentialEvidence && (
+                                        <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderLeft: '4px solid #d97706', borderRadius: '6px', padding: '10px 12px', display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+                                            <Lock size={15} color="#b45309" style={{ flexShrink: 0, marginTop: '2px' }} />
+                                            <div>
+                                                <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#92400e', textTransform: 'uppercase' }}>
+                                                    Confidential / Redacted Employer Evidence Arrangement
+                                                </div>
+                                                <div style={{ fontSize: '0.8rem', color: '#78350f', marginTop: '2px' }}>
+                                                    {log.sfiaAlignment.confidentialReferenceNote || 'Restricted employer evidence verified through alternative supervisor arrangement.'}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {/* ─── QCTO / SETA MODULE SUMMARY & REQUIREMENTS MATRIX (UNCHANGED) ─── */}
+                            {logFramework === 'qcto' && (
                                 <div style={{ marginTop: '-1rem' }}>
                                     <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '8px', border: '1px solid var(--mlab-border)' }}>
                                         <div style={{ color: MIDNIGHT, fontWeight: 700, fontSize: '0.9rem', marginBottom: '4px' }}>{log.workActivityCode}: {log.workActivityLabel}</div>
@@ -453,8 +628,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                 </div>
                             )}
 
-                            {/* ─── REQUIREMENTS COVERAGE BREAKDOWN GRID ─── */}
-                            {log.isQctoAligned && moduleTopics.length > 0 && (
+                            {logFramework === 'qcto' && moduleTopics.length > 0 && (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '-1rem' }}>
                                     <div style={{ fontSize: '0.8rem', fontWeight: 800, color: '#334155', display: 'flex', alignItems: 'center', gap: '6px', textTransform: 'uppercase', letterSpacing: '0.03em', marginBottom: '-2px' }}>
                                         <ListChecks size={14} /> Module Requirements Breakdown Matrix:
@@ -528,6 +702,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                 {logVersions.map((version: any, idx: number) => {
                                     const isLatest = idx === 0;
                                     const versionNumber = logVersions.length - idx;
+                                    const versionFramework = resolveLogFramework(version);
                                     const waCodes = version.selectedMilestones?.filter((m: string) => m.startsWith('WA')) || [];
                                     const cwkCodes = version.selectedMilestones?.filter((m: string) => m.startsWith('CWK')) || [];
 
@@ -554,9 +729,26 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                                 <div style={{ background: 'white', padding: '16px', borderRadius: '8px', border: '1px solid var(--mlab-border)', color: '#334155', fontSize: '0.9rem', lineHeight: 1.6 }} className="quill-content-display" dangerouslySetInnerHTML={{ __html: version.tasksPerformed || '<span style="font-style:italic; color:#94a3b8">No description provided...</span>' }} />
                                             </div>
 
-                                            {version.isQctoAligned && waCodes.length > 0 && (
+                                            {/* VERSION SNAPSHOT: SFIA SKILLS */}
+                                            {versionFramework === 'sfia' && Array.isArray(version.sfiaAlignment?.skills) && version.sfiaAlignment.skills.length > 0 && (
                                                 <div style={{ marginBottom: '1rem' }}>
-                                                    <h4 style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: 'var(--mlab-grey)', margin: '0 0 8px 0', letterSpacing: '0.05em' }}>Work Activity Milestones Targetted</h4>
+                                                    <h4 style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: 'var(--mlab-grey)', margin: '0 0 8px 0', letterSpacing: '0.05em' }}>
+                                                        SFIA 9 Skills Claimed in This Version
+                                                    </h4>
+                                                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', background: '#f8fafc', padding: '8px 10px', border: '1px solid var(--mlab-border)', borderRadius: '6px' }}>
+                                                        {version.sfiaAlignment.skills.map((sk: SfiaSkillSelection) => (
+                                                            <span key={sk.code} style={{ background: '#ecfccb', border: '1px solid #bef264', padding: '3px 8px', borderRadius: '4px', fontSize: '0.72rem', color: '#365314', fontWeight: 700 }}>
+                                                                {sk.code} (L{sk.level}) · {sk.name}
+                                                            </span>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            {/* VERSION SNAPSHOT: QCTO WA CODES */}
+                                            {versionFramework === 'qcto' && waCodes.length > 0 && (
+                                                <div style={{ marginBottom: '1rem' }}>
+                                                    <h4 style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: 'var(--mlab-grey)', margin: '0 0 8px 0', letterSpacing: '0.05em' }}>Work Activity Milestones Targeted</h4>
                                                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', background: '#f8fafc', padding: '8px', border: '1px solid var(--mlab-border)', borderRadius: '6px' }}>
                                                         {waCodes.map((mc: string) => {
                                                             const textStringDescription = version.milestoneLabels?.[mc] || milestoneDescriptionsLookup[mc] || mc;
@@ -568,8 +760,8 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                                 </div>
                                             )}
 
-                                            {/* ─── 🚀 INLINE CONTEXTUAL KNOWLEDGE RENDERER ─── */}
-                                            {version.isQctoAligned && cwkCodes.length > 0 && (
+                                            {/* INLINE CONTEXTUAL KNOWLEDGE RENDERER (QCTO) */}
+                                            {versionFramework === 'qcto' && cwkCodes.length > 0 && (
                                                 <div style={{ marginBottom: '1rem', background: '#f0f9ff', border: '1px solid #bae6fd', padding: '12px', borderRadius: '8px' }}>
                                                     <h4 style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: '#0369a1', margin: '0 0 10px 0', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '4px' }}><Info size={12} /> Contextual Knowledge Validations</h4>
                                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -626,7 +818,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                                 </div>
                                             )}
 
-                                            {/* ─── 🚀 RELATIONAL MULTI-LINE HYBRID SE PORTFOLIO ARTIFACT VISUALIZER ─── */}
+                                            {/* RELATIONAL MULTI-LINE SE / SF PORTFOLIO ARTIFACT VISUALIZER */}
                                             {version.customEvidenceTracking && version.customEvidenceTracking.length > 0 && (
                                                 <div style={{ marginBottom: '1rem' }}>
                                                     <h4 style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: 'var(--mlab-grey)', margin: '0 0 8px 0', letterSpacing: '0.05em' }}>
@@ -643,14 +835,14 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                                                                             <span className="viewer-se-badge">{seItem.code}</span>
                                                                             <strong style={{ fontSize: '0.85rem', color: MIDNIGHT }}>{seItem.description}</strong>
-                                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '0.68rem', padding: '1px 5px', borderRadius: '4px', background: seItem.type === 'link' ? '#fffbeb' : '#f8fafc', color: seItem.type === 'link' ? '#b45309' : '#475569', fontWeight: 700, textTransform: 'uppercase', border: '1px solid #cbd5e1' }}>
-                                                                                {seItem.type === 'link' ? <Link2 size={10} /> : <FileText size={10} />}
-                                                                                {seItem.type || 'file'}
+                                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '0.68rem', padding: '1px 5px', borderRadius: '4px', background: seItem.type === 'link' ? '#fffbeb' : seItem.type === 'assessment' ? '#eef2ff' : '#f8fafc', color: seItem.type === 'link' ? '#b45309' : seItem.type === 'assessment' ? '#4338ca' : '#475569', fontWeight: 700, textTransform: 'uppercase', border: '1px solid #cbd5e1' }}>
+                                                                                {seItem.type === 'link' ? <Link2 size={10} /> : seItem.type === 'assessment' ? <Code2 size={10} /> : <FileText size={10} />}
+                                                                                {seItem.type === 'assessment' ? 'Code Project' : (seItem.type || 'file')}
                                                                             </span>
                                                                         </div>
 
                                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                            {seItem.type !== 'link' && seItem.fileUrl && (
+                                                                            {seItem.type !== 'link' && seItem.type !== 'assessment' && seItem.fileUrl && (
                                                                                 <button
                                                                                     type="button"
                                                                                     onClick={() => setPreviewCustomSeId(isCustomPreviewOpen ? null : uniquePreviewKey)}
@@ -674,21 +866,24 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                                                         </div>
                                                                     </div>
 
-                                                                    {/* Mapping Chips Trace Line */}
                                                                     {seItem.linkedWorkActivities && seItem.linkedWorkActivities.length > 0 && (
                                                                         <div className="viewer-se-chip-row">
-                                                                            <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: 600 }}>Proves Activities:</span>
-                                                                            {seItem.linkedWorkActivities.map((waCode: string) => {
-                                                                                const boundWaDescriptionText = version.milestoneTranslations?.[waCode] || milestoneDescriptionsLookup[waCode] || 'Work Activity Metric';
+                                                                            <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: 600 }}>
+                                                                                {versionFramework === 'sfia' ? 'Proves SFIA Skills:' : 'Proves Activities:'}
+                                                                            </span>
+                                                                            {seItem.linkedWorkActivities.map((tagCode: string) => {
+                                                                                const sfiaDef = getSfiaSkillByCode(tagCode);
+                                                                                const boundDescriptionText = sfiaDef
+                                                                                    ? `${sfiaDef.code}: ${sfiaDef.name}`
+                                                                                    : (version.milestoneTranslations?.[tagCode] || milestoneDescriptionsLookup[tagCode] || 'Work Activity Metric');
                                                                                 return (
-                                                                                    <span key={waCode} title={boundWaDescriptionText} className="viewer-se-tag-chip">{waCode}</span>
+                                                                                    <span key={tagCode} title={boundDescriptionText} className="viewer-se-tag-chip">{tagCode}</span>
                                                                                 );
                                                                             })}
                                                                         </div>
                                                                     )}
 
-                                                                    {/* Custom Nested Inline Frame Renderer */}
-                                                                    {isCustomPreviewOpen && seItem.type !== 'link' && seItem.fileUrl && (
+                                                                    {isCustomPreviewOpen && seItem.type !== 'link' && seItem.type !== 'assessment' && seItem.fileUrl && (
                                                                         <div className="animate-fade-in" style={{ padding: '6px', border: '1px solid #cbd5e1', borderRadius: '6px', background: '#f8fafc', marginTop: '4px', display: 'flex', justifyContent: 'center' }}>
                                                                             {isImageFile(seItem.fileUrl) ? (
                                                                                 <img src={seItem.fileUrl} alt="Artifact inline render" crossOrigin="anonymous" style={{ maxWidth: '100%', maxHeight: '250px', objectFit: 'contain' }} />
@@ -704,7 +899,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                                 </div>
                                             )}
 
-                                            {/* Legacy Singleton Base File Attachment Node (Kept for backwards dataset continuity) */}
+                                            {/* Legacy Singleton Base File Attachment Node */}
                                             {version.evidenceUrl && (
                                                 <div style={{ marginBottom: '1rem' }}>
                                                     <h4 style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: 'var(--mlab-grey)', margin: '0 0 8px 0', letterSpacing: '0.05em' }}>Global Timesheet Attachment Summary</h4>
@@ -733,7 +928,6 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                                 </div>
                                             )}
 
-                                            {/* Supervisor Approval Notes Component Layout */}
                                             {version.status === 'Approved' && version.reason && (
                                                 <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', padding: '14px', borderRadius: '8px', display: 'flex', gap: '10px', alignItems: 'flex-start', marginTop: '12px' }}>
                                                     <UserCheck size={18} color="#166534" style={{ marginTop: '2px', flexShrink: 0 }} />
@@ -761,7 +955,7 @@ export const WorkplaceLogViewerModal: React.FC<WorkplaceLogViewerModalProps> = (
                                     className="mlab-btn mlab-btn--primary"
                                     style={{ display: 'flex', alignItems: 'center', gap: '6px', marginLeft: '10px' }}
                                 >
-                                    <Pencil size={14} /> Edit &amp; Resubmit
+                                    <Pencil size={14} /> Edit & Resubmit
                                 </button>
                             )}
                         </div>
