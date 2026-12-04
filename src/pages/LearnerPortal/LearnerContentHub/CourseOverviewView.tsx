@@ -4,13 +4,13 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import moment from 'moment';
 import {
-    ArrowLeft, Play, Sparkles, Clock, CheckCircle2, ChevronDown, Check,
+    ArrowLeft, Play, Sparkles, Clock, CheckCircle2, ChevronDown, ChevronRight, Check,
     Layers, BarChart3, Users, Calendar, Award, Zap, GraduationCap,
     Bookmark, Lock, X, ExternalLink, PartyPopper, Download, Loader2,
-    ShieldCheck, ClipboardCheck
+    ShieldCheck, ClipboardCheck, Eye, AlertTriangle
 } from 'lucide-react';
 import {
-    CourseIllustrationGraphic, ProgressBar, getThemeStyles,
+    CourseIllustrationGraphic, getThemeStyles,
     type CoursePackage,
     type LearnerUnitProgress
 } from './types';
@@ -18,7 +18,9 @@ import { QuillHTMLViewer } from '../../../components/common/QuillHTMLViewer/Quil
 import Tooltip from '../../../components/common/Tooltip/Tooltip';
 
 import { auth, db } from '../../../lib/firebase';
-import { doc, getDoc, collection, query, where, onSnapshot, getDocs } from 'firebase/firestore';
+import { doc, collection, query, where, onSnapshot, getDocs } from 'firebase/firestore';
+import type { RunScheduleEntry } from '../../../types/content.types';
+import './LearnerContentHub.css';
 
 interface CertificateData {
     id?: string;
@@ -32,38 +34,56 @@ interface CertificateModalProps {
     onClose: () => void;
 }
 
-interface ExtendedCoursePackage extends CoursePackage {
+interface FlexibleTimeBoundConfig {
+    isTimeBound?: boolean;
+    startDate?: string | null;
+    endDate?: string | null;
+    enforceStrictDeadline?: boolean;
+}
+
+type PacingBreakdownItem = { moduleOrSprintTitle?: string; title?: string; targetDate?: string; targetHours?: number };
+
+type SecamStructure = Array<{
+    title?: string;
+    sprintCheckpoint?: Record<string, unknown>;
+    days?: Array<{ title?: string; dayCheckpoint?: Record<string, unknown>;[key: string]: unknown }>;
+    [key: string]: unknown;
+}>;
+
+interface ExtendedCoursePackage extends Omit<
+    CoursePackage,
+    'startDate' | 'endDate' | 'applicationStartDate' | 'applicationEndDate' | 'timeBoundConfig'
+> {
     allowedProgressKeys?: string[];
     checkpointScope?: 'per_lesson' | 'per_day' | 'per_sprint';
     allowFreeNavigation?: boolean;
     navigationMode?: 'free' | 'sequential';
-    secamStructure?: Array<{
-        title?: string;
-        sprintCheckpoint?: Record<string, unknown>;
-        days?: Array<{ title?: string; dayCheckpoint?: Record<string, unknown>;[key: string]: unknown }>;
-        [key: string]: unknown;
-    }>;
+    timeBoundConfig?: FlexibleTimeBoundConfig | CoursePackage['timeBoundConfig'];
+    generatedSchedule?: RunScheduleEntry[];
+    enforceStrictDeadline?: boolean;
+    cohortIds?: string[];
+    startDate?: string | null;
+    endDate?: string | null;
+    applicationStartDate?: string | null;
+    applicationEndDate?: string | null;
+    secamStructure?: SecamStructure;
     checkpointMetadata?: {
         checkpointScope?: 'per_lesson' | 'per_day' | 'per_sprint';
         allowFreeNavigation?: boolean;
-        secamStructure?: Array<{
-            title?: string;
-            sprintCheckpoint?: Record<string, unknown>;
-            days?: Array<{ title?: string; dayCheckpoint?: Record<string, unknown>;[key: string]: unknown }>;
-            [key: string]: unknown;
-        }>;
+        timeBoundConfig?: FlexibleTimeBoundConfig;
+        secamStructure?: SecamStructure;
         qctoModuleCheckpoints?: Record<string, Record<string, unknown>>;
         qctoTopicCheckpoints?: Record<string, Record<string, unknown>>;
         previewVideoUrl?: string;
         materialIncludes?: string[];
-        pacingScheduleBreakdown?: Array<{ moduleOrSprintTitle?: string; title?: string; targetDate?: string; targetHours?: number }>;
+        pacingScheduleBreakdown?: PacingBreakdownItem[];
         [key: string]: unknown;
     };
-    timelineStartDate?: string;
-    runStartDate?: string;
-    timelineEndDate?: string;
-    runEndDate?: string;
-    pacingScheduleBreakdown?: Array<{ moduleOrSprintTitle?: string; title?: string; targetDate?: string; targetHours?: number }>;
+    timelineStartDate?: string | null;
+    runStartDate?: string | null;
+    timelineEndDate?: string | null;
+    runEndDate?: string | null;
+    pacingScheduleBreakdown?: PacingBreakdownItem[];
     [key: string]: unknown;
 }
 
@@ -74,6 +94,11 @@ interface ExtendedLearnerUnitProgress extends BaseLearnerUnitWithoutGates {
     watchPercentage?: number;
     linkedAssessmentId?: string | null;
     unlinkedPolicy?: 'soft_gate' | 'hard_gate';
+    dueDate?: string;
+    isOverdue?: boolean;
+    isDeadlineLocked?: boolean;
+    isReadOnlyReview?: boolean;
+    deadlineLockReason?: string;
     assessmentGates?: {
         formative?: { enabled?: boolean; assessmentId?: string | null; requirePassToUnlockSummative?: boolean };
         summative?: { enabled?: boolean; assessmentId?: string | null; unlockNextOn?: 'submission' | 'grading' };
@@ -83,19 +108,18 @@ interface ExtendedLearnerUnitProgress extends BaseLearnerUnitWithoutGates {
 }
 
 interface DirectTimelineData {
-    timeBoundConfig?: {
-        startDate?: string;
-        endDate?: string;
-        isTimeBound?: boolean;
-    };
-    startDate?: string;
-    endDate?: string;
-    applicationStartDate?: string;
-    applicationEndDate?: string;
-    pacingScheduleBreakdown?: Array<{ moduleOrSprintTitle?: string; title?: string; targetDate?: string; targetHours?: number }>;
+    timeBoundConfig?: FlexibleTimeBoundConfig;
+    generatedSchedule?: RunScheduleEntry[];
+    cohortIds?: string[];
+    cohortId?: string;
+    startDate?: string | null;
+    endDate?: string | null;
+    applicationStartDate?: string | null;
+    applicationEndDate?: string | null;
+    pacingScheduleBreakdown?: PacingBreakdownItem[];
     checkpointMetadata?: {
         checkpointScope?: 'per_lesson' | 'per_day' | 'per_sprint';
-        pacingScheduleBreakdown?: Array<{ moduleOrSprintTitle?: string; title?: string; targetDate?: string; targetHours?: number }>;
+        pacingScheduleBreakdown?: PacingBreakdownItem[];
         [key: string]: unknown;
     };
     [key: string]: unknown;
@@ -181,33 +205,119 @@ const getEmbedVideoUrl = (url?: string | null): string | null => {
     }
 };
 
+/* ───────────── unit helpers ───────────── */
+
+const unitHasQuiz = (u: LearnerUnitProgress) =>
+    Boolean(u.interactiveCheck?.checkType && (u.interactiveCheck.checkType as string) !== 'none');
+
+const unitHasFormative = (u: LearnerUnitProgress) => {
+    const g = (u as ExtendedLearnerUnitProgress).assessmentGates;
+    return Boolean(g?.formative?.enabled && g?.formative?.assessmentId);
+};
+
+const unitHasSummative = (u: LearnerUnitProgress) => {
+    const ext = u as ExtendedLearnerUnitProgress;
+    return Boolean((ext.assessmentGates?.summative?.enabled && ext.assessmentGates?.summative?.assessmentId) || ext.linkedAssessmentId);
+};
+
+const unitHasOther = (u: LearnerUnitProgress) => {
+    const g = (u as ExtendedLearnerUnitProgress).assessmentGates;
+    return Boolean(g?.other?.enabled && g?.other?.assessmentId);
+};
+
+const countGates = (units: LearnerUnitProgress[]) => ({
+    quiz: units.filter(unitHasQuiz).length,
+    formative: units.filter(unitHasFormative).length,
+    official: units.filter(unitHasSummative).length,
+    task: units.filter(unitHasOther).length
+});
+
+const unitFraction = (u: LearnerUnitProgress) => {
+    if (u.isCompleted) return 1;
+    const ext = u as ExtendedLearnerUnitProgress;
+    return Math.max(0, ext.progressPercent ?? ext.watchPercentage ?? 0) / 100;
+};
+
+/* ───────────── small presentational pieces ───────────── */
+
+const GateChips: React.FC<{ quiz: number; formative: number; official: number; task: number; compact?: boolean }> = ({
+    quiz, formative, official, task, compact
+}) => {
+    const label = (n: number, one: string, many: string) => (compact ? one : `${n} ${n > 1 ? many : one}`);
+    return (
+        <>
+            {quiz > 0 && (
+                <span className="cov-chip cov-chip--quiz" title="Interactive knowledge check">
+                    <Sparkles size={10} /> {label(quiz, 'Quiz', 'Quizzes')}
+                </span>
+            )}
+            {formative > 0 && (
+                <span className="cov-chip cov-chip--formative" title="Linked formative assessment">
+                    <ShieldCheck size={10} /> {label(formative, 'Formative', 'Formative')}
+                </span>
+            )}
+            {official > 0 && (
+                <span className="cov-chip cov-chip--official" title="Linked official summative assessment">
+                    <Award size={10} /> {label(official, 'Official', 'Official')}
+                </span>
+            )}
+            {task > 0 && (
+                <span className="cov-chip cov-chip--task" title="Linked capstone project or task">
+                    <ClipboardCheck size={10} /> {label(task, 'Task', 'Tasks')}
+                </span>
+            )}
+        </>
+    );
+};
+
+const MAX_SEGMENTS = 30;
+
+/** Chevron-segmented progress (supports fractional completion); solid bar for very long courses. */
+const SegBar: React.FC<{ done: number; total: number }> = ({ done, total }) => {
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    if (total > 0 && total <= MAX_SEGMENTS) {
+        return (
+            <div className="cov-seg" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                {Array.from({ length: total }, (_, i) => (
+                    <i key={i}><b style={{ width: `${Math.max(0, Math.min(1, done - i)) * 100}%` }} /></i>
+                ))}
+            </div>
+        );
+    }
+    return (
+        <div className="cov-solid" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+            <div style={{ width: `${pct}%` }} />
+        </div>
+    );
+};
+
 const CertificateModal: React.FC<CertificateModalProps> = ({ certificate, onClose }) => {
     return createPortal(
         <div className="lfm-overlay animate-fade-in" onClick={onClose} style={{ zIndex: 100000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
-            <div onClick={e => e.stopPropagation()} style={{ background: '#fff', width: '100%', maxWidth: '960px', height: '85vh', display: 'flex', flexDirection: 'column', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.5)', borderRadius: '4px', overflow: 'hidden' }}>
-                <div style={{ padding: '16px 20px', background: 'var(--mlab-blue)', color: 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '3px solid var(--mlab-green)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <Award size={20} color="var(--mlab-green)" />
+            <div className="cov-cert" onClick={e => e.stopPropagation()}>
+                <div className="cov-cert__head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                        <Award size={22} color="var(--mlab-green)" />
                         <div>
-                            <div style={{ fontWeight: 800, fontFamily: 'var(--font-heading)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Your Certificate of Completion</div>
-                            <div style={{ fontSize: '0.75rem', color: '#bae6fd' }}>{certificate.courseName || 'Course Verification'}</div>
+                            <h3>Your certificate of completion</h3>
+                            <small>{certificate.courseName || 'Course verification'}</small>
                         </div>
                     </div>
-                    <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-                        <Tooltip content="Download official certificate PDF document." placement="bottom">
-                            <button onClick={() => window.open(certificate.pdfUrl, '_blank')} className="lfm-btn lfm-btn--primary" style={{ background: 'var(--mlab-green)', color: 'var(--mlab-blue)', border: 'none', padding: '6px 14px', borderRadius: '2px' }}>
-                                <Download size={14} /> Download Original PDF
+                    <div className="cov-cert__btns">
+                        <Tooltip content="Open the official certificate PDF." placement="bottom">
+                            <button type="button" className="is-primary" onClick={() => window.open(certificate.pdfUrl, '_blank')}>
+                                <Download size={14} /> Download PDF
                             </button>
                         </Tooltip>
                         <Tooltip content="Close certificate viewer" placement="bottom">
-                            <button onClick={onClose} style={{ background: 'rgba(255,255,255,0.1)', border: '1px solid rgba(255,255,255,0.2)', padding: '6px', color: 'white', cursor: 'pointer', borderRadius: '2px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                <X size={18} />
+                            <button type="button" onClick={onClose} aria-label="Close">
+                                <X size={16} />
                             </button>
                         </Tooltip>
                     </div>
                 </div>
-                <div style={{ flex: 1, background: '#e2e8f0', padding: '16px', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
-                    <object data={`${certificate.pdfUrl}#toolbar=0&navpanes=0`} type="application/pdf" width="100%" height="100%" style={{ borderRadius: '2px', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)' }}>
+                <div className="cov-cert__body">
+                    <object data={`${certificate.pdfUrl}#toolbar=0&navpanes=0`} type="application/pdf" width="100%" height="100%">
                         <iframe src={`${certificate.pdfUrl}#toolbar=0&navpanes=0`} width="100%" height="100%" style={{ border: 'none' }} title="Certificate Preview">
                             <p>It appears you don't have a PDF plugin for this browser. <a href={certificate.pdfUrl} target="_blank" rel="noopener noreferrer">Click here to download the PDF.</a></p>
                         </iframe>
@@ -243,32 +353,94 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
     const [directTimelineData, setDirectTimelineData] = useState<DirectTimelineData | null>(null);
 
     const targetInstanceId = useMemo(() => getCourseInstanceId(selectedCourse), [selectedCourse]);
-    const theme = getThemeStyles(selectedCourse.themeColor, selectedCourse.framework);
 
-    // 1. Direct fetch for timeline blueprint
+    const [assessmentDueDatesMap, setAssessmentDueDatesMap] = useState(() => new Map());
+
+    useEffect(() => {
+        const ids = new Set<string>();
+        courseUnits.forEach(u => {
+            const ext = u as ExtendedLearnerUnitProgress;
+            if (ext.linkedAssessmentId) ids.add(String(ext.linkedAssessmentId).trim());
+            if (ext.assessmentGates?.summative?.assessmentId) ids.add(String(ext.assessmentGates.summative.assessmentId).trim());
+            if (ext.assessmentGates?.formative?.assessmentId) ids.add(String(ext.assessmentGates.formative.assessmentId).trim());
+            if (ext.assessmentGates?.other?.assessmentId) ids.add(String(ext.assessmentGates.other.assessmentId).trim());
+        });
+
+        const uniqueIds = Array.from(ids).filter(Boolean);
+        if (uniqueIds.length === 0) {
+            setAssessmentDueDatesMap(new Map());
+            return;
+        }
+
+        const unsubs = uniqueIds.map(assId =>
+            onSnapshot(
+                doc(db, 'assessments', assId),
+                (snap) => {
+                    setAssessmentDueDatesMap(prev => {
+                        const next = new Map(prev);
+                        if (!snap.exists()) {
+                            next.delete(assId);
+                            return next;
+                        }
+                        const data = snap.data();
+                        const rawDue = data.dueDate || data.closeDate || data.endDate || null;
+                        if (!rawDue) {
+                            next.delete(assId);
+                            return next;
+                        }
+                        const parsed = rawDue?.toDate
+                            ? moment(rawDue.toDate()).format('YYYY-MM-DD')
+                            : moment(rawDue).format('YYYY-MM-DD');
+                        if (moment(parsed).isValid()) {
+                            next.set(assId, parsed);
+                        } else {
+                            next.delete(assId);
+                        }
+                        return next;
+                    });
+                },
+                (err) => {
+                    console.warn('[CourseOverviewView] Assessment dueDate listener notice:', err.message);
+                }
+            )
+        );
+
+        return () => unsubs.forEach(u => u());
+    }, [courseUnits]);
+
+    const theme = getThemeStyles(selectedCourse.themeColor, selectedCourse.framework);
+    const accentColor = selectedCourse.themeColor || theme.borderTopColor || '#94c73d';
+
+    // 1. Live real-time listener for cohort_runs timeline, schedule, and strict deadline rules
     useEffect(() => {
         if (!targetInstanceId) return;
 
-        const fetchTimelineDirectly = async () => {
-            try {
-                const runRef = doc(db, 'cohort_runs', targetInstanceId);
-                const snap = await getDoc(runRef);
+        let unsubFallback: (() => void) | null = null;
+        const runRef = doc(db, 'cohort_runs', targetInstanceId);
 
+        const unsubRun = onSnapshot(
+            runRef,
+            (snap) => {
                 if (snap.exists()) {
                     setDirectTimelineData(snap.data() as DirectTimelineData);
-                } else {
+                } else if (!unsubFallback && selectedCourse.id) {
                     const containerRef = doc(db, 'content_containers', selectedCourse.id);
-                    const containerSnap = await getDoc(containerRef);
-                    if (containerSnap.exists()) {
-                        setDirectTimelineData(containerSnap.data() as DirectTimelineData);
-                    }
+                    unsubFallback = onSnapshot(containerRef, (cSnap) => {
+                        if (cSnap.exists()) {
+                            setDirectTimelineData(cSnap.data() as DirectTimelineData);
+                        }
+                    });
                 }
-            } catch (err) {
-                console.error('[Direct Firebase Timeline] Error fetching timeline:', err);
+            },
+            (err) => {
+                console.warn('[Direct Firebase Timeline] Listener notice:', err.message);
             }
-        };
+        );
 
-        fetchTimelineDirectly();
+        return () => {
+            unsubRun();
+            if (unsubFallback) unsubFallback();
+        };
     }, [targetInstanceId, selectedCourse.id]);
 
     // 2. Real-time progress snapshot
@@ -319,11 +491,68 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
         return () => unsubscribe();
     }, [courseUnits, selectedCourse, targetInstanceId]);
 
-    // 3. Dynamic prerequisite gating synced directly with ContentBuilderModal configurations
-    const gatedCourseUnits = useMemo(() => {
-        const sorted = [...enrichedCourseUnits].sort((a, b) => (a.orderIndex || 0) - (b.orderIndex || 0));
+    const extCourse = selectedCourse as ExtendedCoursePackage;
+    const timeConfig: FlexibleTimeBoundConfig =
+        directTimelineData?.timeBoundConfig ||
+        (extCourse.timeBoundConfig as FlexibleTimeBoundConfig | undefined) ||
+        extCourse.checkpointMetadata?.timeBoundConfig ||
+        {};
 
-        const extCourse = selectedCourse as ExtendedCoursePackage;
+    const startDateVal = (timeConfig.startDate ||
+        directTimelineData?.startDate ||
+        selectedCourse.startDate ||
+        extCourse.timelineStartDate ||
+        extCourse.runStartDate ||
+        undefined) as string | undefined;
+
+    const endDateVal = (timeConfig.endDate ||
+        directTimelineData?.endDate ||
+        selectedCourse.endDate ||
+        extCourse.timelineEndDate ||
+        extCourse.runEndDate ||
+        undefined) as string | undefined;
+
+    const isTimeBoundVal = timeConfig.isTimeBound !== undefined
+        ? Boolean(timeConfig.isTimeBound)
+        : Boolean(startDateVal || endDateVal);
+
+    const enforceStrictDeadlineVal = isTimeBoundVal && (
+        timeConfig.enforceStrictDeadline ?? extCourse.enforceStrictDeadline ?? true
+    );
+
+    const pacingModelVal = isTimeBoundVal ? 'cohort_scheduled' : 'individual_self_paced';
+
+    const generatedScheduleMap = useMemo(() => {
+        const map = new Map<string, string>();
+        const rawSchedule: RunScheduleEntry[] =
+            directTimelineData?.generatedSchedule ||
+            extCourse.generatedSchedule ||
+            [];
+        rawSchedule.forEach(entry => {
+            if (entry?.unitId && entry?.dueDate) {
+                map.set(entry.unitId, entry.dueDate);
+            }
+        });
+        return map;
+    }, [directTimelineData?.generatedSchedule, extCourse.generatedSchedule]);
+
+    const isBeforeCourseStart = useMemo(() => {
+        if (!isTimeBoundVal || !startDateVal) return false;
+        const startM = moment(startDateVal).startOf('day');
+        return startM.isValid() && moment().startOf('day').isBefore(startM, 'day');
+    }, [isTimeBoundVal, startDateVal]);
+
+    const isCourseBatchExpired = useMemo(() => {
+        if (!isTimeBoundVal || !endDateVal) return false;
+        const endM = moment(endDateVal).endOf('day');
+        return endM.isValid() && moment().startOf('day').isAfter(endM, 'day');
+    }, [isTimeBoundVal, endDateVal]);
+
+    // 3. Dynamic prerequisite gating + strict deadline read-only enforcement
+    const gatedCourseUnits = useMemo((): ExtendedLearnerUnitProgress[] => {
+        const sorted = [...enrichedCourseUnits].sort((a, b) => (a.orderIndex || 0) - (b.orderIndex || 0));
+        const todayMoment = moment().startOf('day');
+
         const scope = directTimelineData?.checkpointMetadata?.checkpointScope ||
             extCourse.checkpointScope ||
             extCourse.checkpointMetadata?.checkpointScope ||
@@ -336,37 +565,63 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
         let activeLockEnforced = false;
 
         return sorted.map((unit, index) => {
-            const isLocked = activeLockEnforced;
             const extUnit = unit as ExtendedLearnerUnitProgress;
-            const gates = extUnit.assessmentGates;
+            const linkedAssId =
+                extUnit.assessmentGates?.summative?.assessmentId ||
+                extUnit.linkedAssessmentId ||
+                extUnit.assessmentGates?.formative?.assessmentId ||
+                extUnit.assessmentGates?.other?.assessmentId ||
+                '';
+            const assDueDate = linkedAssId ? assessmentDueDatesMap.get(String(linkedAssId).trim()) : undefined;
 
-            // Unit-Level Progression Gate Checkbox from Content Builder
+            const unitDueDate = generatedScheduleMap.get(unit.id) || extUnit.dueDate || assDueDate;
+            const dueMoment = unitDueDate ? moment(unitDueDate).startOf('day') : null;
+            const assDueMoment = assDueDate ? moment(assDueDate).startOf('day') : null;
+
+            const isPastUnitDue = Boolean(
+                (isTimeBoundVal || assDueDate) &&
+                !unit.isCompleted &&
+                ((dueMoment && dueMoment.isValid() && todayMoment.isAfter(dueMoment, 'day')) ||
+                    (assDueMoment && assDueMoment.isValid() && todayMoment.isAfter(assDueMoment, 'day')))
+            );
+
+            const isOverdue = isPastUnitDue || (isCourseBatchExpired && !unit.isCompleted);
+            const isDeadlineLocked = (enforceStrictDeadlineVal || Boolean(assDueDate && isTimeBoundVal)) && isOverdue;
+
+            const effectivePassedDate = assDueMoment && assDueMoment.isValid() && todayMoment.isAfter(assDueMoment, 'day')
+                ? assDueDate
+                : unitDueDate;
+
+            const deadlineLockReason = isDeadlineLocked
+                ? effectivePassedDate && isPastUnitDue
+                    ? `Due date (${moment(effectivePassedDate).format('DD MMM YYYY')}) has passed. Read-only mode: watching is allowed, but submissions & quizzes are locked.`
+                    : `Batch end date (${moment(endDateVal).format('DD MMM YYYY')}) has passed. Read-only mode: watching is allowed, but submissions & quizzes are locked.`
+                : undefined;
+
+            const isPreStartLocked = Boolean(enforceStrictDeadlineVal && isBeforeCourseStart && !unit.isCompleted);
+            const isLocked = isPreStartLocked || activeLockEnforced;
+
+            const gates = extUnit.assessmentGates;
             const isExplicitGate = unit.isRequiredForNextUnit === true;
 
-            // Check if any assessment gates exist
             const hasFormativeGate = Boolean(gates?.formative?.enabled && gates?.formative?.assessmentId);
             const hasSummativeGate = Boolean((gates?.summative?.enabled && gates?.summative?.assessmentId) || extUnit.linkedAssessmentId);
             const hasOtherGate = Boolean(gates?.other?.enabled && gates?.other?.assessmentId);
             const hasAssessmentGate = hasFormativeGate || hasSummativeGate || hasOtherGate;
 
-            // In-Lesson Interactive Check (Quiz, Socratic, Spot-the-Bug, Defense)
             const hasInteractiveQuiz = Boolean(
                 unit.interactiveCheck?.checkType &&
                 (unit.interactiveCheck.checkType as string) !== 'none'
             );
 
-            // Determine if this unit triggers a block on subsequent lessons
             let shouldTriggerLock = false;
 
-            if (!unit.isCompleted) {
+            if (!unit.isCompleted && !isDeadlineLocked) {
                 if (!allowFreeNav) {
-                    // Sequential progression by default: an incomplete lesson halts next units
                     shouldTriggerLock = true;
                 } else if (scope === 'per_lesson') {
-                    // Milestone gating: locks only on explicit gates, quizzes, or official assessments
                     shouldTriggerLock = isExplicitGate || hasAssessmentGate || hasInteractiveQuiz;
                 } else if (scope === 'per_day') {
-                    // Topic/Day scope: boundary or explicit gate halts progression
                     const nextUnit = sorted[index + 1];
                     const isLastInDay = nextUnit && (
                         nextUnit.dayOrLessonTitle !== unit.dayOrLessonTitle ||
@@ -374,7 +629,6 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
                     );
                     shouldTriggerLock = isExplicitGate || hasAssessmentGate || Boolean(isLastInDay);
                 } else if (scope === 'per_sprint') {
-                    // Sprint scope: module boundary or capstone halts progression
                     const nextUnit = sorted[index + 1];
                     const isLastInSprint = nextUnit && (
                         nextUnit.sprintTitle !== unit.sprintTitle ||
@@ -389,24 +643,39 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
             }
 
             return {
-                ...unit,
+                ...extUnit,
+                dueDate: unitDueDate,
+                isOverdue,
+                isDeadlineLocked,
+                isReadOnlyReview: isDeadlineLocked,
+                deadlineLockReason,
                 isLocked
             };
         });
-    }, [enrichedCourseUnits, selectedCourse, directTimelineData]);
+    }, [
+        enrichedCourseUnits,
+        directTimelineData,
+        extCourse,
+        generatedScheduleMap,
+        assessmentDueDatesMap,
+        isTimeBoundVal,
+        enforceStrictDeadlineVal,
+        isBeforeCourseStart,
+        isCourseBatchExpired,
+        endDateVal
+    ]);
 
-    const dynamicCompletedCount = useMemo(() => {
-        return gatedCourseUnits.reduce((sum, u) => {
-            if (u.isCompleted) return sum + 1;
-            const extUnit = u as ExtendedLearnerUnitProgress;
-            const pct = Math.max(0, extUnit.progressPercent ?? extUnit.watchPercentage ?? 0);
-            return sum + (pct / 100);
-        }, 0);
-    }, [gatedCourseUnits]);
+    const overdueSummary = useMemo(() => ({
+        overdueCount: gatedCourseUnits.filter(u => u.isOverdue).length,
+        lockedCount: gatedCourseUnits.filter(u => u.isDeadlineLocked).length
+    }), [gatedCourseUnits]);
 
-    const hasCourseProgress = useMemo(() => {
-        return dynamicCompletedCount > 0;
-    }, [dynamicCompletedCount]);
+    const dynamicCompletedCount = useMemo(
+        () => gatedCourseUnits.reduce((sum, u) => sum + unitFraction(u), 0),
+        [gatedCourseUnits]
+    );
+
+    const hasCourseProgress = dynamicCompletedCount > 0;
 
     const isCourseComplete = useMemo(() => {
         const total = selectedCourse.totalUnitsCount || gatedCourseUnits.length;
@@ -474,6 +743,12 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
         const extCrs = selectedCourse as ExtendedCoursePackage;
         if (extCrs.cohortRunId) url.searchParams.set('cohortRunId', extCrs.cohortRunId);
         if (extCrs.timelineId) url.searchParams.set('timelineId', extCrs.timelineId);
+        const extUnit = unit as ExtendedLearnerUnitProgress;
+        if (extUnit.isReadOnlyReview || extUnit.isDeadlineLocked) {
+            url.searchParams.set('readOnlyReview', 'true');
+        } else {
+            url.searchParams.delete('readOnlyReview');
+        }
         window.history.replaceState({}, '', url.toString());
 
         onSelectUnit(unit);
@@ -491,34 +766,21 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
         onStartOrResume();
     };
 
-    const extCourse = selectedCourse as ExtendedCoursePackage;
     const previewVideoUrl = selectedCourse.previewVideoUrl || extCourse.checkpointMetadata?.previewVideoUrl || null;
 
     const openPopoutPlayer = (videoUrl: string) => {
         const cleanUrl = videoUrl.trim();
+        const embedUrl = getEmbedVideoUrl(cleanUrl);
 
-        if (cleanUrl.includes('vimeo.com')) {
-            const embedUrl = getEmbedVideoUrl(cleanUrl);
-            if (embedUrl) {
-                const width = 880;
-                const height = 500;
-                const left = (window.innerWidth - width) / 2;
-                const top = (window.innerHeight - height) / 2;
-                window.open(embedUrl, '_blank', `width=${width},height=${height},top=${top},left=${left},resizable=yes,scrollbars=no,status=no`);
-            } else {
-                window.open(cleanUrl, '_blank');
-            }
+        if (!embedUrl) {
+            if (cleanUrl.includes('vimeo.com')) window.open(cleanUrl, '_blank');
             return;
         }
-
-        const embedUrl = getEmbedVideoUrl(cleanUrl);
-        if (!embedUrl) return;
 
         const width = 880;
         const height = 500;
         const left = (window.innerWidth - width) / 2;
         const top = (window.innerHeight - height) / 2;
-
         window.open(
             embedUrl,
             '_blank',
@@ -541,28 +803,6 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
             'Verified Certificate of Completion'
         ];
 
-    const timeConfig = directTimelineData?.timeBoundConfig || {};
-
-    const startDateVal = (timeConfig.startDate ||
-        directTimelineData?.startDate ||
-        directTimelineData?.applicationStartDate ||
-        selectedCourse.startDate ||
-        extCourse.timelineStartDate ||
-        extCourse.runStartDate) as string | undefined;
-
-    const endDateVal = (timeConfig.endDate ||
-        directTimelineData?.endDate ||
-        directTimelineData?.applicationEndDate ||
-        selectedCourse.endDate ||
-        extCourse.timelineEndDate ||
-        extCourse.runEndDate) as string | undefined;
-
-    const isTimeBoundVal = timeConfig.isTimeBound !== undefined
-        ? timeConfig.isTimeBound
-        : (startDateVal || endDateVal) ? true : false;
-
-    const pacingModelVal = isTimeBoundVal ? 'cohort_scheduled' : 'individual_self_paced';
-
     const pacingScheduleBreakdownVal = useMemo(() => {
         const raw = directTimelineData?.pacingScheduleBreakdown ||
             directTimelineData?.checkpointMetadata?.pacingScheduleBreakdown ||
@@ -571,6 +811,28 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
             [];
         return Array.isArray(raw) ? raw : [];
     }, [directTimelineData, extCourse]);
+
+    // Where "today" sits between the batch start and end dates
+    const timelineTrack = useMemo(() => {
+        if (!startDateVal || !endDateVal) return null;
+        const s = moment(startDateVal).startOf('day');
+        const e = moment(endDateVal).endOf('day');
+        if (!s.isValid() || !e.isValid() || !e.isAfter(s)) return null;
+        const today = moment().startOf('day');
+        const totalDays = e.diff(s, 'days');
+        const pct = Math.max(0, Math.min(100, (today.diff(s, 'days') / totalDays) * 100));
+        let label: string;
+        if (today.isBefore(s, 'day')) {
+            const n = s.diff(today, 'days');
+            label = `Starts in ${n} day${n === 1 ? '' : 's'}`;
+        } else if (today.isAfter(e, 'day')) {
+            label = 'Batch ended';
+        } else {
+            const n = e.diff(today, 'days');
+            label = n === 0 ? 'Ends today' : `${n} day${n === 1 ? '' : 's'} left`;
+        }
+        return { pct, label };
+    }, [startDateVal, endDateVal]);
 
     const nestedSyllabus = useMemo(() => {
         const isSecam = selectedCourse.framework === 'secam';
@@ -623,758 +885,416 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
                 const subGroups = Array.from(subMap.entries())
                     .map(([subTitle, units]) => {
                         const sortedSubUnits = units.sort((a, b) => (a.orderIndex || 0) - (b.orderIndex || 0));
-
-                        const subQuizCount = sortedSubUnits.filter(u =>
-                            Boolean(u.interactiveCheck?.checkType && (u.interactiveCheck.checkType as string) !== 'none')
-                        ).length;
-
-                        const subFormativeCount = sortedSubUnits.filter(u => {
-                            const ext = u as ExtendedLearnerUnitProgress;
-                            return Boolean(ext.assessmentGates?.formative?.enabled && ext.assessmentGates?.formative?.assessmentId);
-                        }).length;
-
-                        const subSummativeCount = sortedSubUnits.filter(u => {
-                            const ext = u as ExtendedLearnerUnitProgress;
-                            return Boolean((ext.assessmentGates?.summative?.enabled && ext.assessmentGates?.summative?.assessmentId) || ext.linkedAssessmentId);
-                        }).length;
-
-                        const subOtherCount = sortedSubUnits.filter(u => {
-                            const ext = u as ExtendedLearnerUnitProgress;
-                            return Boolean(ext.assessmentGates?.other?.enabled && ext.assessmentGates?.other?.assessmentId);
-                        }).length;
-
-                        const subOfficialCount = subFormativeCount + subSummativeCount + subOtherCount;
-
                         return {
                             title: subTitle,
                             units: sortedSubUnits,
-                            subQuizCount,
-                            subFormativeCount,
-                            subSummativeCount,
-                            subOtherCount,
-                            subOfficialCount
+                            gates: countGates(sortedSubUnits)
                         };
                     })
                     .filter(sg => sg.units.length > 0);
 
                 const allGroupUnits = subGroups.flatMap(sg => sg.units);
-
-                const groupCompletedFraction = allGroupUnits.reduce((sum, u) => {
-                    if (u.isCompleted) return sum + 1;
-                    const extUnit = u as ExtendedLearnerUnitProgress;
-                    const pct = Math.max(0, extUnit.progressPercent ?? extUnit.watchPercentage ?? 0);
-                    return sum + (pct / 100);
-                }, 0);
-
                 const fullCompletedCount = allGroupUnits.filter(u => u.isCompleted).length;
-
-                const totalQuizCount = allGroupUnits.filter(u =>
-                    Boolean(u.interactiveCheck?.checkType && (u.interactiveCheck.checkType as string) !== 'none')
-                ).length;
-
-                const totalFormativeCount = allGroupUnits.filter(u => {
-                    const ext = u as ExtendedLearnerUnitProgress;
-                    return Boolean(ext.assessmentGates?.formative?.enabled && ext.assessmentGates?.formative?.assessmentId);
-                }).length;
-
-                const totalSummativeCount = allGroupUnits.filter(u => {
-                    const ext = u as ExtendedLearnerUnitProgress;
-                    return Boolean((ext.assessmentGates?.summative?.enabled && ext.assessmentGates?.summative?.assessmentId) || ext.linkedAssessmentId);
-                }).length;
-
-                const totalOtherCount = allGroupUnits.filter(u => {
-                    const ext = u as ExtendedLearnerUnitProgress;
-                    return Boolean(ext.assessmentGates?.other?.enabled && ext.assessmentGates?.other?.assessmentId);
-                }).length;
-
-                const totalOfficialCount = totalFormativeCount + totalSummativeCount + totalOtherCount;
 
                 return {
                     title: mainTitle,
                     subGroups,
                     totalUnits: allGroupUnits.length,
                     completedUnits: fullCompletedCount,
-                    completedFraction: groupCompletedFraction,
-                    totalQuizCount,
-                    totalFormativeCount,
-                    totalSummativeCount,
-                    totalOtherCount,
-                    totalOfficialCount,
+                    completedFraction: allGroupUnits.reduce((sum, u) => sum + unitFraction(u), 0),
+                    gates: countGates(allGroupUnits),
                     isComplete: allGroupUnits.length > 0 && fullCompletedCount === allGroupUnits.length
                 };
             })
             .filter(mg => mg.subGroups.length > 0);
     }, [gatedCourseUnits, selectedCourse, extCourse]);
 
+    const isSecam = selectedCourse.framework === 'secam';
+    const totalForProgress = selectedCourse.totalUnitsCount || gatedCourseUnits.length;
+    const overallPct = totalForProgress > 0
+        ? Math.min(100, Math.round((dynamicCompletedCount / totalForProgress) * 100))
+        : 0;
+
+    /* ───────────── lesson row ───────────── */
+
+    const renderLesson = (raw: LearnerUnitProgress) => {
+        const u = raw as ExtendedLearnerUnitProgress;
+        const pct = u.isCompleted ? 100 : Math.min(100, Math.max(0, u.progressPercent ?? u.watchPercentage ?? 0));
+        const hasStartedUnit = pct > 0 && pct < 100;
+        const isClickable = !u.isLocked;
+        const isReadOnly = Boolean(u.isDeadlineLocked);
+
+        const rowClass = [
+            'cov-lesson',
+            u.isCompleted ? 'is-done' : '',
+            u.isLocked ? 'is-locked' : '',
+            !u.isCompleted && u.isOverdue && !u.isLocked ? 'is-late' : ''
+        ].filter(Boolean).join(' ');
+
+        const stop = (fn: () => void) => (e: React.MouseEvent) => {
+            e.stopPropagation();
+            fn();
+        };
+
+        return (
+            <div
+                key={u.id}
+                className={rowClass}
+                role="button"
+                tabIndex={isClickable ? 0 : -1}
+                aria-disabled={!isClickable}
+                title={u.isLocked ? 'Complete the preceding required lessons to unlock this one.' : undefined}
+                onClick={() => { if (isClickable) handleOverviewUnitSelect(u); }}
+                onKeyDown={(e) => {
+                    if (isClickable && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        handleOverviewUnitSelect(u);
+                    }
+                }}
+            >
+                <div className={`cov-node ${u.isCompleted ? 'cov-node--done' : u.isLocked ? 'cov-node--locked' : ''}`}>
+                    {u.isCompleted ? <Check size={15} /> : u.isLocked ? <Lock size={13} /> : u.orderIndex}
+                </div>
+
+                <div style={{ minWidth: 0 }}>
+                    <div className="cov-lesson__title">
+                        <span>{u.title}</span>
+                        {isReadOnly && (
+                            <span className="cov-chip cov-chip--danger" title={u.deadlineLockReason}>
+                                <Lock size={9} /> Watch only
+                            </span>
+                        )}
+                        {!isReadOnly && u.isOverdue && (
+                            <span className="cov-chip cov-chip--warn"><AlertTriangle size={9} /> Past due</span>
+                        )}
+                        <GateChips
+                            compact
+                            quiz={unitHasQuiz(u) ? 1 : 0}
+                            formative={unitHasFormative(u) ? 1 : 0}
+                            official={unitHasSummative(u) ? 1 : 0}
+                            task={unitHasOther(u) ? 1 : 0}
+                        />
+                    </div>
+                    <div className="cov-lesson__meta">
+                        <b>{u.unitType}</b>
+                        <span>{u.estimatedMinutes} min</span>
+                        {u.dueDate && !u.isCompleted && (
+                            <span className="cov-lesson__due"><Calendar size={11} /> Due {moment(u.dueDate).format('DD MMM')}</span>
+                        )}
+                    </div>
+                </div>
+
+                {!u.isLocked ? (
+                    <div className="cov-lesson__prog">
+                        <div className="cov-solid"><div style={{ width: `${pct}%`, background: u.isCompleted ? 'var(--mlab-green-dark)' : undefined }} /></div>
+                        <span className={`cov-lesson__pct ${u.isCompleted ? 'is-done' : hasStartedUnit ? 'is-active' : ''}`}>
+                            {Math.floor(pct)}%
+                        </span>
+                    </div>
+                ) : <div />}
+
+                <div>
+                    {u.isCompleted ? (
+                        <span className="cov-chip cov-chip--done"><Check size={10} /> Done</span>
+                    ) : u.isLocked ? (
+                        <span className="cov-chip cov-chip--locked"><Lock size={10} /> Locked</span>
+                    ) : isReadOnly ? (
+                        <button type="button" className="cov-act cov-act--watch" onClick={stop(() => handleOverviewUnitSelect(u))}>
+                            <Eye size={12} /> Watch
+                        </button>
+                    ) : hasStartedUnit ? (
+                        <button type="button" className="cov-act cov-act--resume" onClick={stop(() => handleOverviewUnitSelect(u))}>
+                            Resume
+                        </button>
+                    ) : (
+                        <button type="button" className="cov-act" onClick={stop(() => handleOverviewUnitSelect(u))}>
+                            Start
+                        </button>
+                    )}
+                </div>
+            </div>
+        );
+    };
+
+    /* ───────────── render ───────────── */
+
     return (
-        <div className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <div className="cov animate-fade-in" style={{ '--accent': accentColor } as React.CSSProperties}>
 
             {isCertModalOpen && learnerCertificate && (
                 <CertificateModal certificate={learnerCertificate} onClose={() => setIsCertModalOpen(false)} />
             )}
 
-            <Tooltip content="Return to course catalog overview." placement="right">
-                <button
-                    type="button"
-                    onClick={onBackToCatalog}
-                    className="lfm-btn lfm-btn--ghost"
-                    style={{ alignSelf: 'flex-start' }}
-                >
-                    <ArrowLeft size={15} /> Return to Catalog
-                </button>
-            </Tooltip>
+            {/* BREADCRUMB */}
+            <nav className="cov-crumbs" aria-label="Breadcrumb">
+                <Tooltip content="Return to the course catalog." placement="right">
+                    <button type="button" onClick={onBackToCatalog}>
+                        <ArrowLeft size={15} /> Catalog
+                    </button>
+                </Tooltip>
+                <ChevronRight size={14} />
+                <span className="cov-crumbs__current">{selectedCourse.title}</span>
+            </nav>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 320px', gap: '20px', alignItems: 'start' }}>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
-
-                    <div style={{ position: 'relative', width: '100%', aspectRatio: '16/9', background: '#000000', border: '2px solid var(--mlab-blue)', overflow: 'hidden' }}>
-                        {isPreviewPlaying && previewVideoUrl ? (
-                            <div style={{ position: 'relative', width: '100%', height: '100%' }}>
-                                <iframe
-                                    src={getEmbedVideoUrl(previewVideoUrl) || ''}
-                                    style={{ width: '100%', height: '100%', border: 'none' }}
-                                    title="Course Stream Preview Trailer"
-                                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-                                />
-
-                                <div style={{ position: 'absolute', top: '12px', right: '12px', display: 'flex', gap: '6px', zIndex: 10 }}>
-                                    <Tooltip content="Launch preview in a standalone window." placement="bottom">
-                                        <button
-                                            type="button"
-                                            onClick={() => openPopoutPlayer(previewVideoUrl)}
-                                            style={{
-                                                background: '#0284c7',
-                                                color: 'white',
-                                                border: '1px solid rgba(255,255,255,0.4)',
-                                                padding: '4px 10px',
-                                                fontSize: '0.72rem',
-                                                fontWeight: 800,
-                                                cursor: 'pointer',
-                                                display: 'inline-flex',
-                                                alignItems: 'center',
-                                                gap: '4px',
-                                                fontFamily: 'var(--font-heading)'
-                                            }}
-                                        >
-                                            <ExternalLink size={12} /> Popout Window
-                                        </button>
-                                    </Tooltip>
-                                    <Tooltip content="Close trailer player" placement="bottom">
-                                        <button
-                                            type="button"
-                                            onClick={() => setIsPreviewPlaying(false)}
-                                            style={{
-                                                background: 'rgba(15, 23, 42, 0.9)',
-                                                color: 'white',
-                                                border: '1px solid rgba(255,255,255,0.3)',
-                                                padding: '4px 10px',
-                                                fontSize: '0.72rem',
-                                                fontWeight: 800,
-                                                cursor: 'pointer',
-                                                display: 'inline-flex',
-                                                alignItems: 'center',
-                                                gap: '4px',
-                                                fontFamily: 'var(--font-heading)'
-                                            }}
-                                        >
-                                            <X size={14} /> Close
-                                        </button>
-                                    </Tooltip>
-                                </div>
-                            </div>
-                        ) : (
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    if (previewVideoUrl) setIsPreviewPlaying(true);
-                                }}
-                                style={{
-                                    position: 'relative',
-                                    width: '100%',
-                                    height: '100%',
-                                    border: 'none',
-                                    padding: 0,
-                                    cursor: previewVideoUrl ? 'pointer' : 'default',
-                                    background: theme.gradient,
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center'
-                                }}
-                            >
-                                <div style={{ transform: 'scale(1.8)', opacity: 0.95 }}>
-                                    <CourseIllustrationGraphic
-                                        type={selectedCourse.illustrationType}
-                                        themeColor={selectedCourse.themeColor}
-                                        framework={selectedCourse.framework}
-                                        size={48}
-                                    />
-                                </div>
-
-                                <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(180deg, rgba(7,63,78,0.15) 0%, rgba(7,63,78,0.75) 100%)' }} />
-
-                                <span style={{ position: 'absolute', top: '14px', left: '14px', fontSize: '0.68rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'white', background: 'rgba(0,0,0,0.5)', padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px', fontFamily: 'var(--font-heading)' }}>
-                                    <Sparkles size={12} /> Course Stream Preview
-                                </span>
-
-                                {previewVideoUrl && (
-                                    <Tooltip content="Play course stream trailer video." placement="bottom">
-                                        <div style={{
-                                            position: 'relative',
-                                            width: '68px', height: '68px', borderRadius: '0px',
-                                            background: 'var(--mlab-white)', border: '2px solid var(--mlab-blue)',
-                                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                            boxShadow: '0 6px 24px rgba(0,0,0,0.35)'
-                                        }}>
-                                            <Play size={26} fill="var(--mlab-blue)" color="var(--mlab-blue)" style={{ marginLeft: '3px' }} />
-                                        </div>
-                                    </Tooltip>
-                                )}
-
-                                <div style={{ position: 'absolute', bottom: '14px', left: '14px', right: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end' }}>
-                                    <div style={{ textAlign: 'left' }}>
-                                        <div style={{ fontSize: '0.95rem', fontWeight: 800, color: 'white', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                            {selectedCourse.title}
-                                        </div>
-                                    </div>
-                                    <span style={{ fontSize: '0.7rem', fontWeight: 700, color: 'white', background: 'rgba(0,0,0,0.5)', padding: '3px 8px', flexShrink: 0, fontFamily: 'var(--font-heading)' }}>
-                                        {previewVideoUrl ? 'Trailer Available • Click to Play' : 'Artwork Banner'}
-                                    </span>
-                                </div>
-                            </button>
-                        )}
+            {/* HERO */}
+            <section className={`cov-hero ${isCourseComplete ? 'cov-hero--done' : ''}`}>
+                <div className="cov-hero__info">
+                    <div className="cov-hero__kicker">
+                        <span>{isCourseComplete ? 'Course completed' : isSecam ? 'SECAM Agile Bootcamp' : 'QCTO Qualification'}</span>
+                        {selectedCourse.referenceId && <span className="cov-hero__ref">Ref: {selectedCourse.referenceId}</span>}
                     </div>
 
+                    <h1 className="cov-hero__title">{selectedCourse.title}</h1>
+
                     {isCourseComplete ? (
-                        <div style={{
-                            background: 'linear-gradient(135deg, #166534 0%, #15803d 100%)',
-                            color: 'white',
-                            padding: '24px 28px',
-                            borderLeft: `6px solid #f59e0b`,
-                            border: '2px solid #14532d',
-                            position: 'relative',
-                            overflow: 'hidden'
-                        }}>
-                            <PartyPopper size={48} color="rgba(255,255,255,0.1)" style={{ position: 'absolute', right: '20px', top: '20px' }} />
-
-                            <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '8px' }}>
-                                <span style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: '#fde68a', fontWeight: 800, letterSpacing: '0.05em', fontFamily: 'var(--font-heading)' }}>
-                                    Course Completed!
-                                </span>
-                            </div>
-
-                            <h2 style={{ margin: '0 0 8px 0', fontSize: '1.4rem', fontWeight: 800, fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: '#ffffff', position: 'relative', zIndex: 2 }}>
-                                {selectedCourse.title}
-                            </h2>
-
-                            <p style={{ margin: '0 0 16px 0', fontSize: '0.85rem', color: '#dcfce7', maxWidth: '480px', lineHeight: 1.5, position: 'relative', zIndex: 2 }}>
-                                Congratulations! You have successfully completed all modules and interactive assessments for this course. Your competency has been verified.
+                        <>
+                            <p className="cov-hero__lede">
+                                You have completed every module and assessment in this course. Your competency has been verified.
                             </p>
-
-                            <div style={{ display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap', position: 'relative', zIndex: 2 }}>
+                            <div className="cov-hero__actions">
                                 {learnerCertificate ? (
-                                    <Tooltip content="Open and download your official PDF completion certificate." placement="top">
-                                        <button
-                                            onClick={() => setIsCertModalOpen(true)}
-                                            className="lfm-btn lfm-btn--primary animate-fade-in"
-                                            style={{ background: '#f59e0b', color: '#78350f', border: 'none', padding: '10px 18px', fontSize: '0.85rem' }}
-                                        >
-                                            <Award size={16} /> View &amp; Download Certificate
+                                    <Tooltip content="Open and download your official PDF certificate." placement="top">
+                                        <button type="button" className="cov-btn cov-btn--gold" onClick={() => setIsCertModalOpen(true)}>
+                                            <Award size={16} /> View certificate
                                         </button>
                                     </Tooltip>
                                 ) : isSearchingCert ? (
-                                    <span style={{ fontSize: '0.78rem', color: '#fde68a', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '5px', background: 'rgba(0,0,0,0.2)', padding: '6px 10px', border: '1px solid rgba(255,255,255,0.2)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                        <Loader2 size={13} className="lfm-spin" /> Verifying &amp; Generating Document...
+                                    <span className="cov-hero__note">
+                                        <Loader2 size={14} className="lfm-spin" /> Generating your certificate…
                                     </span>
                                 ) : (
-                                    <span style={{ fontSize: '0.75rem', color: '#bae6fd', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '5px', background: 'rgba(0,0,0,0.2)', padding: '8px 12px', border: '1px solid rgba(255,255,255,0.2)' }}>
-                                        <CheckCircle2 size={14} color="#bae6fd" />
-                                        Your completion is logged. Note: External qualifications may take additional time to issue.
+                                    <span className="cov-hero__note">
+                                        <CheckCircle2 size={14} /> Completion logged. External qualifications can take longer to issue.
+                                    </span>
+                                )}
+                                <PartyPopper size={28} color="rgba(255,255,255,0.35)" />
+                            </div>
+                        </>
+                    ) : (
+                        <>
+                            <div className="cov-hero__facts">
+                                <span><BarChart3 size={14} /> <span style={{ textTransform: 'capitalize' }}>{selectedCourse.level || 'Beginner'}</span></span>
+                                <span><Clock size={14} /> {selectedCourse.estimatedTotalHours || 0}h total</span>
+                                <span><Users size={14} /> {(selectedCourse.enrolledCount || 0).toLocaleString()} enrolled</span>
+                            </div>
+
+                            <div className="cov-hero__progress">
+                                <div className="cov-hero__progress-head">
+                                    <span>{Math.floor(dynamicCompletedCount)} of {totalForProgress} lessons</span>
+                                    <strong>{overallPct}%</strong>
+                                </div>
+                                <SegBar done={dynamicCompletedCount} total={totalForProgress} />
+                            </div>
+
+                            <div className="cov-hero__actions">
+                                <Tooltip content={hasCourseProgress ? 'Continue with your next uncompleted lesson.' : 'Start lesson 1 in the course player.'} placement="top">
+                                    <button type="button" className="cov-btn" onClick={handleStartOrResumeFromOverview}>
+                                        <Play size={16} fill="currentColor" />
+                                        {hasCourseProgress ? 'Resume lesson' : 'Begin course'}
+                                    </button>
+                                </Tooltip>
+                                {minutesToNextMilestone > 0 && (
+                                    <span className="cov-hero__hint">
+                                        <Clock size={14} /> About {minutesToNextMilestone} min to your next milestone
                                     </span>
                                 )}
                             </div>
-                        </div>
-                    ) : (
-                        <div style={{
-                            background: 'var(--mlab-blue)',
-                            color: 'white',
-                            padding: '24px 28px',
-                            borderRadius: '0px',
-                            borderLeft: `6px solid ${theme.borderTopColor}`,
-                            border: '2px solid var(--mlab-blue)'
-                        }}>
-                            <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '8px' }}>
-                                <span style={{ fontSize: '0.7rem', textTransform: 'uppercase', color: 'var(--mlab-green)', fontWeight: 800, letterSpacing: '0.05em', fontFamily: 'var(--font-heading)' }}>
-                                    {selectedCourse.framework === 'secam' ? 'SECAM Agile Bootcamp' : 'QCTO Qualification'}
-                                </span>
-                                <span style={{ fontSize: '0.75rem', color: '#cbd5e1', fontFamily: 'monospace' }}>
-                                    Ref: {selectedCourse.referenceId}
-                                </span>
-                            </div>
+                        </>
+                    )}
+                </div>
 
-                            <h2 style={{ margin: '0 0 8px 0', fontSize: '1.4rem', fontWeight: 800, fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: '#ffffff' }}>
-                                {selectedCourse.title}
-                            </h2>
-
-                            <div style={{ maxWidth: '360px', marginBottom: '18px' }}>
-                                <ProgressBar
-                                    completed={dynamicCompletedCount}
-                                    total={selectedCourse.totalUnitsCount || gatedCourseUnits.length}
-                                    trackColor="rgba(255,255,255,0.15)"
-                                    fillColor="var(--mlab-green, #94c73d)"
-                                />
-                            </div>
-
-                            <div style={{ display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap' }}>
-                                <Tooltip content={hasCourseProgress ? "Continue with your next uncompleted lesson." : "Start lesson 1 in the course player."} placement="top">
-                                    <button
-                                        type="button"
-                                        onClick={handleStartOrResumeFromOverview}
-                                        className="lfm-btn lfm-btn--green"
-                                    >
-                                        <Play size={16} fill="var(--mlab-blue)" />
-                                        {hasCourseProgress ? 'Resume Active Lesson' : 'Begin Course Content'}
+                <div className="cov-hero__media">
+                    {isPreviewPlaying && previewVideoUrl ? (
+                        <>
+                            <iframe
+                                className="cov-media__frame"
+                                src={getEmbedVideoUrl(previewVideoUrl) || ''}
+                                title="Course preview trailer"
+                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                            />
+                            <div className="cov-media__tools">
+                                <Tooltip content="Open the preview in its own window." placement="bottom">
+                                    <button type="button" onClick={() => openPopoutPlayer(previewVideoUrl)}>
+                                        <ExternalLink size={12} /> Pop out
                                     </button>
                                 </Tooltip>
-
-                                {minutesToNextMilestone > 0 && (
-                                    <Tooltip content="Estimated duration to complete the next active lesson." placement="top">
-                                        <span style={{ fontSize: '0.78rem', color: '#e2e8f0', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '5px', background: 'rgba(255,255,255,0.1)', padding: '6px 10px', border: '1px solid rgba(255,255,255,0.2)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                            <Clock size={13} color="var(--mlab-green)" /> ~{minutesToNextMilestone} min to next milestone
-                                        </span>
-                                    </Tooltip>
-                                )}
+                                <Tooltip content="Close the trailer" placement="bottom">
+                                    <button type="button" onClick={() => setIsPreviewPlaying(false)}>
+                                        <X size={13} /> Close
+                                    </button>
+                                </Tooltip>
                             </div>
-                        </div>
+                        </>
+                    ) : (
+                        <button
+                            type="button"
+                            className={`cov-media ${previewVideoUrl ? 'cov-media--play' : ''}`}
+                            style={{ background: theme.gradient }}
+                            onClick={() => { if (previewVideoUrl) setIsPreviewPlaying(true); }}
+                            aria-label={previewVideoUrl ? 'Play course trailer' : 'Course artwork'}
+                        >
+                            <div className="cov-media__dots" />
+                            <div className="cov-media__shade" />
+                            <div className="cov-media__art">
+                                <CourseIllustrationGraphic
+                                    type={selectedCourse.illustrationType}
+                                    themeColor={selectedCourse.themeColor}
+                                    framework={selectedCourse.framework}
+                                    size={48}
+                                />
+                            </div>
+                            {previewVideoUrl && (
+                                <>
+                                    <span className="cov-media__play"><Play size={26} fill="var(--mlab-blue)" color="var(--mlab-blue)" style={{ marginLeft: 3 }} /></span>
+                                    <span className="cov-media__label">Watch the trailer</span>
+                                </>
+                            )}
+                        </button>
                     )}
+                </div>
+            </section>
 
-                    <div className="qcto-card" style={{ padding: '20px' }}>
-                        <h3 style={{ margin: '0 0 10px 0', fontSize: '1rem', fontWeight: 800, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                            About Course
-                        </h3>
+            <div className="cov-layout">
+                {/* MAIN COLUMN */}
+                <div className="cov-main">
 
-                        <QuillHTMLViewer html={selectedCourse.description} textColor="var(--mlab-blue)" />
+                    {/* ABOUT */}
+                    <section className="cov-panel">
+                        <div className="cov-panel__head">
+                            <h2 className="cov-panel__title">About this course</h2>
+                        </div>
+                        <div className="cov-panel__body">
+                            <QuillHTMLViewer html={selectedCourse.description} textColor="var(--mlab-blue)" />
 
-                        {isAboutExpanded && (
-                            <p style={{ margin: '10px 0 0 0', fontSize: '0.85rem', color: '#475569', lineHeight: 1.6 }}>
-                                This course is built for {targetAudienceList[0]?.toLowerCase() || 'all learners'}, and continues on for {targetAudienceList.slice(1).join(', ').toLowerCase() || 'related skill tracks'}. Prerequisites: {requirementsList.join('; ').toLowerCase() || 'None'}.
-                            </p>
-                        )}
+                            {isAboutExpanded && (
+                                <p className="cov-more">
+                                    This course is built for {targetAudienceList[0]?.toLowerCase() || 'all learners'}, and continues on for {targetAudienceList.slice(1).join(', ').toLowerCase() || 'related skill tracks'}. Prerequisites: {requirementsList.join('; ').toLowerCase() || 'None'}.
+                                </p>
+                            )}
 
-                        <Tooltip content="Expand or collapse detailed course background information." placement="top">
-                            <button
-                                type="button"
-                                onClick={() => setIsAboutExpanded(prev => !prev)}
-                                style={{ marginTop: '12px', background: 'transparent', border: 'none', color: 'var(--mlab-blue)', fontSize: '0.8rem', fontWeight: 800, cursor: 'pointer', padding: 0, display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}
-                            >
-                                {isAboutExpanded ? 'Show Less' : 'Show More'}
+                            <button type="button" className="cov-link" onClick={() => setIsAboutExpanded(prev => !prev)} aria-expanded={isAboutExpanded}>
+                                {isAboutExpanded ? 'Show less' : 'Show more'}
                                 <ChevronDown size={14} style={{ transform: isAboutExpanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s ease' }} />
                             </button>
-                        </Tooltip>
-                    </div>
-
-                    {learningOutcomesList.length > 0 && (
-                        <div className="qcto-card" style={{ padding: '20px' }}>
-                            <h3 style={{ margin: '0 0 14px 0', fontSize: '1rem', fontWeight: 800, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                What Will I Learn?
-                            </h3>
-                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px 20px' }}>
-                                {learningOutcomesList.map(point => (
-                                    <div key={point} style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
-                                        <CheckCircle2 size={15} color="#15803d" style={{ flexShrink: 0, marginTop: '1px' }} />
-                                        <span style={{ fontSize: '0.82rem', color: '#334155', lineHeight: 1.4 }}>{point}</span>
-                                    </div>
-                                ))}
-                            </div>
                         </div>
+                    </section>
+
+                    {/* OUTCOMES */}
+                    {learningOutcomesList.length > 0 && (
+                        <section className="cov-panel">
+                            <div className="cov-panel__head">
+                                <h2 className="cov-panel__title">What you will learn</h2>
+                            </div>
+                            <div className="cov-panel__body">
+                                <div className="cov-outcomes">
+                                    {learningOutcomesList.map(point => (
+                                        <div key={point} className="cov-outcome">
+                                            <CheckCircle2 size={16} />
+                                            <span>{point}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </section>
                     )}
 
-                    <div className="qcto-card">
-                        <div className="qcto-hdr" style={{ borderBottom: '3px solid var(--mlab-green)' }}>
-                            <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                <Layers size={18} color="white" /> Course Curriculum Modules
-                            </span>
-                            <span style={{ fontSize: '0.7rem', background: 'white', color: 'var(--mlab-blue)', padding: '2px 8px', fontWeight: 800 }}>
-                                {gatedCourseUnits.length} Total Units
-                            </span>
+                    {/* CURRICULUM */}
+                    <section className="cov-panel">
+                        <div className="cov-panel__head">
+                            <h2 className="cov-panel__title"><Layers size={18} /> Curriculum</h2>
+                            <span className="cov-count">{gatedCourseUnits.length} units</span>
                         </div>
 
-                        <div style={{ padding: '16px' }}>
+                        {overdueSummary.overdueCount > 0 && (
+                            <div className="cov-alert">
+                                <AlertTriangle size={16} />
+                                <span>
+                                    {overdueSummary.overdueCount} lesson{overdueSummary.overdueCount === 1 ? ' is' : 's are'} past due
+                                    {overdueSummary.lockedCount > 0 ? `. ${overdueSummary.lockedCount} are now watch-only.` : '.'}
+                                </span>
+                            </div>
+                        )}
+
+                        <div className="cov-curriculum">
                             {nestedSyllabus.length === 0 ? (
-                                <div style={{ textAlign: 'center', padding: '32px 16px', color: '#64748b' }}>
-                                    <Layers size={28} style={{ opacity: 0.4, marginBottom: '8px' }} />
-                                    <p style={{ margin: 0, fontSize: '0.85rem' }}>No learning units published for this course yet.</p>
+                                <div className="cov-empty">
+                                    <Layers size={28} style={{ opacity: 0.4 }} />
+                                    <span>No learning units have been published for this course yet.</span>
                                 </div>
                             ) : (
                                 nestedSyllabus.map((mainGroup) => {
                                     const isMainCollapsed = collapsedMainKeys.has(mainGroup.title);
-
                                     const mainPercent = mainGroup.totalUnits > 0
                                         ? Math.min(100, Math.round((mainGroup.completedFraction / mainGroup.totalUnits) * 100))
                                         : 0;
 
                                     return (
-                                        <div key={mainGroup.title} style={{ marginBottom: '16px', border: '2px solid var(--mlab-border)', borderRadius: '0px', overflow: 'hidden', background: '#ffffff' }}>
-                                            <div
-                                                title="Click to expand or collapse module sections."
+                                        <div key={mainGroup.title} className={`cov-mod ${mainGroup.isComplete ? 'cov-mod--done' : ''}`}>
+                                            <button
+                                                type="button"
+                                                className={`cov-mod__head ${isMainCollapsed ? '' : 'is-open'}`}
                                                 onClick={() => toggleMainKey(mainGroup.title)}
-                                                style={{
-                                                    background: 'var(--mlab-light-blue)',
-                                                    padding: '12px 16px',
-                                                    borderBottom: isMainCollapsed ? 'none' : '2px solid var(--mlab-border)',
-                                                    display: 'flex',
-                                                    justifyContent: 'space-between',
-                                                    alignItems: 'center',
-                                                    cursor: 'pointer',
-                                                    userSelect: 'none',
-                                                    flexWrap: 'nowrap',
-                                                    width: '100%',
-                                                    gap: '10px'
-                                                }}
+                                                aria-expanded={!isMainCollapsed}
                                             >
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: '180px' }}>
-                                                    {selectedCourse.framework === 'secam' ? (
-                                                        <Zap size={16} color="var(--mlab-blue)" />
+                                                <span className="cov-mod__icon">
+                                                    {mainGroup.isComplete ? (
+                                                        <Check size={18} color="var(--mlab-blue)" />
+                                                    ) : isSecam ? (
+                                                        <Zap size={18} color="var(--mlab-blue)" />
                                                     ) : (
-                                                        <GraduationCap size={16} color="var(--mlab-blue)" />
+                                                        <GraduationCap size={18} color="var(--mlab-blue)" />
                                                     )}
-                                                    <span style={{ fontWeight: 800, fontSize: '0.88rem', color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                        {mainGroup.title}
+                                                </span>
+
+                                                <span style={{ minWidth: 0 }}>
+                                                    <span className="cov-mod__title">{mainGroup.title}</span>
+                                                    <span className="cov-mod__chips">
+                                                        <GateChips {...mainGroup.gates} />
                                                     </span>
-                                                </div>
+                                                </span>
 
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginLeft: 'auto' }}>
-                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                        {mainGroup.totalQuizCount > 0 && (
-                                                            <span style={{
-                                                                fontSize: '0.62rem',
-                                                                fontWeight: 800,
-                                                                padding: '2px 6px',
-                                                                color: '#b45309',
-                                                                background: '#fffbeb',
-                                                                border: '1px solid #fde68a',
-                                                                display: 'inline-flex',
-                                                                alignItems: 'center',
-                                                                gap: '3px',
-                                                                fontFamily: 'var(--font-heading)',
-                                                                textTransform: 'uppercase'
-                                                            }} title="Total In-Lesson Knowledge Checks in this module">
-                                                                <Sparkles size={10} color="#f59e0b" /> {mainGroup.totalQuizCount} Quiz{mainGroup.totalQuizCount > 1 ? 'zes' : ''}
-                                                            </span>
-                                                        )}
-
-                                                        {mainGroup.totalFormativeCount > 0 && (
-                                                            <span style={{
-                                                                fontSize: '0.62rem',
-                                                                fontWeight: 800,
-                                                                padding: '2px 6px',
-                                                                color: '#1e40af',
-                                                                background: '#eff6ff',
-                                                                border: '1px solid #bfdbfe',
-                                                                display: 'inline-flex',
-                                                                alignItems: 'center',
-                                                                gap: '3px',
-                                                                fontFamily: 'var(--font-heading)',
-                                                                textTransform: 'uppercase'
-                                                            }} title="Total Linked Formative Assessments">
-                                                                <ShieldCheck size={10} color="#2563eb" /> {mainGroup.totalFormativeCount} Formative
-                                                            </span>
-                                                        )}
-
-                                                        {mainGroup.totalSummativeCount > 0 && (
-                                                            <span style={{
-                                                                fontSize: '0.62rem',
-                                                                fontWeight: 800,
-                                                                padding: '2px 6px',
-                                                                color: '#6b21a8',
-                                                                background: '#faf5ff',
-                                                                border: '1px solid #e9d5ff',
-                                                                display: 'inline-flex',
-                                                                alignItems: 'center',
-                                                                gap: '3px',
-                                                                fontFamily: 'var(--font-heading)',
-                                                                textTransform: 'uppercase'
-                                                            }} title="Total Linked Summative Official Assessments">
-                                                                <Award size={10} color="#9333ea" /> {mainGroup.totalSummativeCount} Official
-                                                            </span>
-                                                        )}
-
-                                                        {mainGroup.totalOtherCount > 0 && (
-                                                            <span style={{
-                                                                fontSize: '0.62rem',
-                                                                fontWeight: 800,
-                                                                padding: '2px 6px',
-                                                                color: '#0f172a',
-                                                                background: '#f1f5f9',
-                                                                border: '1px solid #cbd5e1',
-                                                                display: 'inline-flex',
-                                                                alignItems: 'center',
-                                                                gap: '3px',
-                                                                fontFamily: 'var(--font-heading)',
-                                                                textTransform: 'uppercase'
-                                                            }} title="Total Linked Capstone Projects / Tasks">
-                                                                <ClipboardCheck size={10} color="#475569" /> {mainGroup.totalOtherCount} Task{mainGroup.totalOtherCount > 1 ? 's' : ''}
-                                                            </span>
-                                                        )}
-                                                    </div>
-
-                                                    <div style={{ width: '100px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.62rem', fontWeight: 800, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)' }}>
-                                                            <span>PROGRESS</span>
-                                                            <span>{mainPercent}%</span>
-                                                        </div>
-                                                        <div style={{ width: '100%', height: '5px', background: 'rgba(2, 132, 199, 0.15)', borderRadius: '0px', overflow: 'hidden' }}>
-                                                            <div style={{ width: `${mainPercent}%`, height: '100%', background: mainPercent === 100 ? 'var(--mlab-green)' : 'var(--mlab-blue)', transition: 'width 0.3s ease' }} />
-                                                        </div>
-                                                    </div>
-
-                                                    <span style={{
-                                                        fontSize: '0.68rem',
-                                                        fontWeight: 800,
-                                                        padding: '3px 8px',
-                                                        color: mainGroup.isComplete ? '#15803d' : 'var(--mlab-blue)',
-                                                        background: mainGroup.isComplete ? 'var(--mlab-green-bg)' : '#ffffff',
-                                                        border: `1px solid ${mainGroup.isComplete ? 'var(--mlab-green)' : 'var(--mlab-border)'}`,
-                                                        fontFamily: 'var(--font-heading)'
-                                                    }}>
-                                                        {mainGroup.completedUnits} / {mainGroup.totalUnits} DONE
+                                                <span className="cov-mod__side">
+                                                    <span className="cov-mod__meter">
+                                                        <span className="cov-mod__meter-top">
+                                                            <span>{mainGroup.completedUnits} / {mainGroup.totalUnits} done</span>
+                                                            <strong>{mainPercent}%</strong>
+                                                        </span>
+                                                        <SegBar done={mainGroup.completedFraction} total={mainGroup.totalUnits} />
                                                     </span>
-
-                                                    <ChevronDown
-                                                        size={18}
-                                                        color="var(--mlab-blue)"
-                                                        style={{
-                                                            transform: isMainCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)',
-                                                            transition: 'transform 0.2s ease'
-                                                        }}
-                                                    />
-                                                </div>
-                                            </div>
+                                                    <ChevronDown size={18} className={`cov-mod__chev ${isMainCollapsed ? 'is-closed' : ''}`} />
+                                                </span>
+                                            </button>
 
                                             {!isMainCollapsed && (
-                                                <div style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '12px', background: '#f8fafc', width: '100%' }}>
+                                                <div className="cov-mod__body">
                                                     {mainGroup.subGroups.map((subGroup) => {
                                                         const subKey = `${mainGroup.title}__${subGroup.title}`;
                                                         const isSubCollapsed = collapsedSubKeys.has(subKey);
                                                         const subDone = subGroup.units.filter(u => u.isCompleted).length;
 
                                                         return (
-                                                            <div key={subKey} style={{ border: '1px solid var(--mlab-border)', background: '#ffffff', borderRadius: '0px', width: '100%' }}>
-                                                                <div
-                                                                    title="Click to expand or collapse topic lessons."
+                                                            <div key={subKey} className="cov-sub">
+                                                                <button
+                                                                    type="button"
+                                                                    className={`cov-sub__head ${isSubCollapsed ? '' : 'is-open'}`}
                                                                     onClick={() => toggleSubKey(subKey)}
-                                                                    style={{
-                                                                        background: '#ffffff',
-                                                                        padding: '8px 12px',
-                                                                        borderBottom: isSubCollapsed ? 'none' : '1px solid var(--mlab-border)',
-                                                                        borderLeft: '4px solid var(--mlab-blue)',
-                                                                        display: 'flex',
-                                                                        justifyContent: 'space-between',
-                                                                        alignItems: 'center',
-                                                                        cursor: 'pointer',
-                                                                        userSelect: 'none',
-                                                                        flexWrap: 'nowrap',
-                                                                        width: '100%',
-                                                                        gap: '8px'
-                                                                    }}
+                                                                    aria-expanded={!isSubCollapsed}
                                                                 >
-                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                        <Bookmark size={14} color="var(--mlab-blue)" />
-                                                                        <span style={{ fontWeight: 700, fontSize: '0.8rem', color: '#334155', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                                            {subGroup.title}
+                                                                    <span className="cov-sub__title">
+                                                                        <Bookmark size={14} />
+                                                                        {subGroup.title}
+                                                                    </span>
+                                                                    <span className="cov-sub__meta">
+                                                                        <GateChips {...subGroup.gates} />
+                                                                        <span>
+                                                                            {subGroup.units.length} lesson{subGroup.units.length === 1 ? '' : 's'} · {subDone} done
                                                                         </span>
-                                                                    </div>
-
-                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                                                        <div style={{ display: 'flex', gap: '4px' }}>
-                                                                            {subGroup.subQuizCount > 0 && (
-                                                                                <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', padding: '1px 5px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                                                    ⚡ {subGroup.subQuizCount} Quiz{subGroup.subQuizCount > 1 ? 'zes' : ''}
-                                                                                </span>
-                                                                            )}
-                                                                            {subGroup.subFormativeCount > 0 && (
-                                                                                <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#1e40af', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '1px 5px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                                                    🛡️ {subGroup.subFormativeCount} Formative
-                                                                                </span>
-                                                                            )}
-                                                                            {subGroup.subSummativeCount > 0 && (
-                                                                                <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#6b21a8', background: '#faf5ff', border: '1px solid #e9d5ff', padding: '1px 5px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                                                    🏆 {subGroup.subSummativeCount} Official
-                                                                                </span>
-                                                                            )}
-                                                                            {subGroup.subOtherCount > 0 && (
-                                                                                <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#0f172a', background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '1px 5px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                                                    📋 {subGroup.subOtherCount} Task{subGroup.subOtherCount > 1 ? 's' : ''}
-                                                                                </span>
-                                                                            )}
-                                                                        </div>
-
-                                                                        <span style={{ fontSize: '0.65rem', fontWeight: 700, color: '#64748b' }}>
-                                                                            {subGroup.units.length} Lesson{subGroup.units.length === 1 ? '' : 's'} ({subDone} Done)
-                                                                        </span>
-                                                                        <ChevronDown
-                                                                            size={16}
-                                                                            color="#64748b"
-                                                                            style={{
-                                                                                transform: isSubCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)',
-                                                                                transition: 'transform 0.2s ease'
-                                                                            }}
-                                                                        />
-                                                                    </div>
-                                                                </div>
+                                                                        <ChevronDown size={16} className={`cov-mod__chev ${isSubCollapsed ? 'is-closed' : ''}`} />
+                                                                    </span>
+                                                                </button>
 
                                                                 {!isSubCollapsed && (
-                                                                    <div style={{ display: 'flex', flexDirection: 'column', width: '100%' }}>
-                                                                        {subGroup.units.map((u) => {
-                                                                            const extUnit = u as ExtendedLearnerUnitProgress;
-                                                                            const unitProgressPercent = u.isCompleted
-                                                                                ? 100
-                                                                                : Math.min(100, Math.max(0, extUnit.progressPercent ?? extUnit.watchPercentage ?? 0));
-
-                                                                            const hasStartedUnit = unitProgressPercent > 0 && unitProgressPercent < 100;
-                                                                            const isClickable = !u.isLocked;
-
-                                                                            const hasQuiz = Boolean(u.interactiveCheck?.checkType && (u.interactiveCheck.checkType as string) !== 'none');
-                                                                            const hasFormativeGate = Boolean(extUnit.assessmentGates?.formative?.enabled && extUnit.assessmentGates?.formative?.assessmentId);
-                                                                            const hasSummativeGate = Boolean((extUnit.assessmentGates?.summative?.enabled && extUnit.assessmentGates?.summative?.assessmentId) || extUnit.linkedAssessmentId);
-                                                                            const hasOtherGate = Boolean(extUnit.assessmentGates?.other?.enabled && extUnit.assessmentGates?.other?.assessmentId);
-
-                                                                            return (
-                                                                                <div
-                                                                                    key={u.id}
-                                                                                    title={u.isLocked ? "Complete preceding required lessons to unlock." : "Click to launch lesson player."}
-                                                                                    onClick={() => {
-                                                                                        if (isClickable) handleOverviewUnitSelect(u);
-                                                                                    }}
-                                                                                    style={{
-                                                                                        display: 'flex',
-                                                                                        alignItems: 'center',
-                                                                                        justifyContent: 'space-between',
-                                                                                        padding: '10px 14px',
-                                                                                        borderBottom: '1px solid #f1f5f9',
-                                                                                        cursor: isClickable ? 'pointer' : 'not-allowed',
-                                                                                        background: u.isLocked ? '#f8fafc' : '#ffffff',
-                                                                                        opacity: u.isLocked ? 0.75 : 1,
-                                                                                        transition: 'background-color 0.15s ease',
-                                                                                        flexWrap: 'nowrap',
-                                                                                        width: '100%',
-                                                                                        gap: '10px'
-                                                                                    }}
-                                                                                >
-                                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: '220px', flex: '1 1 auto' }}>
-                                                                                        <div style={{
-                                                                                            width: '24px', height: '24px', flexShrink: 0,
-                                                                                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                                                                            fontSize: '0.7rem', fontWeight: 800,
-                                                                                            border: `1px solid ${u.isCompleted ? '#15803d' : isClickable ? 'var(--mlab-blue)' : '#cbd5e1'}`,
-                                                                                            color: u.isCompleted ? '#15803d' : isClickable ? 'var(--mlab-blue)' : '#94a3b8',
-                                                                                            background: u.isCompleted ? 'var(--mlab-green-bg)' : 'white',
-                                                                                            fontFamily: 'var(--font-heading)'
-                                                                                        }}>
-                                                                                            {u.isCompleted ? <CheckCircle2 size={14} /> : u.isLocked ? <Lock size={12} /> : u.orderIndex}
-                                                                                        </div>
-
-                                                                                        <div style={{ minWidth: 0, flex: 1 }}>
-                                                                                            <div style={{ fontWeight: 700, fontSize: '0.82rem', color: isClickable ? 'var(--mlab-blue)' : '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                                                <span>{u.title}</span>
-
-                                                                                                {hasQuiz && (
-                                                                                                    <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', padding: '1px 5px', display: 'inline-flex', alignItems: 'center', gap: '2px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }} title="Interactive Knowledge Check Included">
-                                                                                                        <Sparkles size={9} color="#f59e0b" /> Quiz
-                                                                                                    </span>
-                                                                                                )}
-
-                                                                                                {hasFormativeGate && (
-                                                                                                    <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#1e40af', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '1px 5px', display: 'inline-flex', alignItems: 'center', gap: '2px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }} title="Linked Formative Assessment Practice Drill">
-                                                                                                        <ShieldCheck size={9} color="#2563eb" /> Formative
-                                                                                                    </span>
-                                                                                                )}
-
-                                                                                                {hasSummativeGate && (
-                                                                                                    <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#6b21a8', background: '#faf5ff', border: '1px solid #e9d5ff', padding: '1px 5px', display: 'inline-flex', alignItems: 'center', gap: '2px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }} title="Linked Official Summative Assessment">
-                                                                                                        <Award size={9} color="#9333ea" /> Official
-                                                                                                    </span>
-                                                                                                )}
-
-                                                                                                {hasOtherGate && (
-                                                                                                    <span style={{ fontSize: '0.6rem', fontWeight: 800, color: '#0f172a', background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '1px 5px', display: 'inline-flex', alignItems: 'center', gap: '2px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }} title="Linked Capstone Project / Task">
-                                                                                                        <ClipboardCheck size={9} color="#475569" /> Task
-                                                                                                    </span>
-                                                                                                )}
-                                                                                            </div>
-
-                                                                                            <div style={{ fontSize: '0.68rem', color: '#64748b', display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-                                                                                                <span style={{ textTransform: 'uppercase', fontWeight: 800, color: isClickable ? 'var(--mlab-blue)' : '#94a3b8', fontFamily: 'var(--font-heading)' }}>{u.unitType}</span>
-                                                                                                <span>•</span>
-                                                                                                <span>{u.estimatedMinutes} mins</span>
-                                                                                            </div>
-                                                                                        </div>
-                                                                                    </div>
-
-                                                                                    {!u.isLocked && (
-                                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: '130px', flex: '0 0 150px' }}>
-                                                                                            <div style={{ flex: 1, height: '6px', background: '#e2e8f0', borderRadius: '0px', overflow: 'hidden', position: 'relative' }}>
-                                                                                                <div
-                                                                                                    style={{
-                                                                                                        width: `${unitProgressPercent}%`,
-                                                                                                        height: '100%',
-                                                                                                        background: u.isCompleted ? '#15803d' : 'linear-gradient(90deg, #0284c7 0%, #38bdf8 100%)',
-                                                                                                        transition: 'width 0.4s ease'
-                                                                                                    }}
-                                                                                                />
-                                                                                            </div>
-                                                                                            <span style={{
-                                                                                                fontSize: '0.65rem',
-                                                                                                fontWeight: 800,
-                                                                                                color: u.isCompleted ? '#15803d' : hasStartedUnit ? '#0284c7' : '#94a3b8',
-                                                                                                fontFamily: 'monospace',
-                                                                                                minWidth: '32px',
-                                                                                                textAlign: 'right'
-                                                                                            }}>
-                                                                                                {Math.floor(unitProgressPercent)}%
-                                                                                            </span>
-                                                                                        </div>
-                                                                                    )}
-
-                                                                                    <div style={{ flexShrink: 0, marginLeft: 'auto' }}>
-                                                                                        {u.isCompleted ? (
-                                                                                            <span style={{ fontSize: '0.65rem', color: '#15803d', background: 'var(--mlab-green-bg)', padding: '2px 8px', fontWeight: 800, border: '1px solid var(--mlab-green)', fontFamily: 'var(--font-heading)' }}>
-                                                                                                DONE
-                                                                                            </span>
-                                                                                        ) : u.isLocked ? (
-                                                                                            <span style={{ fontSize: '0.65rem', color: '#64748b', background: '#e2e8f0', padding: '2px 8px', fontWeight: 800, border: '1px solid #cbd5e1', fontFamily: 'var(--font-heading)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                                                                                <Lock size={10} /> LOCKED
-                                                                                            </span>
-                                                                                        ) : hasStartedUnit ? (
-                                                                                            <button
-                                                                                                type="button"
-                                                                                                onClick={(e) => {
-                                                                                                    e.stopPropagation();
-                                                                                                    handleOverviewUnitSelect(u);
-                                                                                                }}
-                                                                                                className="lfm-btn lfm-btn--primary"
-                                                                                                style={{ padding: '3px 10px', fontSize: '0.68rem', background: '#0284c7' }}
-                                                                                            >
-                                                                                                RESUME
-                                                                                            </button>
-                                                                                        ) : (
-                                                                                            <button
-                                                                                                type="button"
-                                                                                                onClick={(e) => {
-                                                                                                    e.stopPropagation();
-                                                                                                    handleOverviewUnitSelect(u);
-                                                                                                }}
-                                                                                                className="lfm-btn lfm-btn--ghost"
-                                                                                                style={{ padding: '3px 10px', fontSize: '0.68rem' }}
-                                                                                            >
-                                                                                                START
-                                                                                            </button>
-                                                                                        )}
-                                                                                    </div>
-                                                                                </div>
-                                                                            );
-                                                                        })}
-                                                                    </div>
+                                                                    <div>{subGroup.units.map(renderLesson)}</div>
                                                                 )}
                                                             </div>
                                                         );
@@ -1386,161 +1306,141 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
                                 })
                             )}
                         </div>
-                    </div>
-
+                    </section>
                 </div>
 
-                {/* STICKY RIGHT SIDEBAR */}
-                <div className="lch-sidebar-sticky">
+                {/* SIDEBAR */}
+                <aside className="cov-aside">
 
-                    {/* PROGRAMME TIMELINE & PACING SCHEDULE CARD */}
-                    <Tooltip content="Delivery timeline and schedule structure assigned to this intake run." placement="left">
-                        <div className="qcto-card" style={{ marginBottom: '12px' }}>
-                            <div className="qcto-hdr" style={{ fontSize: '0.75rem', display: 'flex', borderBottom: '3px solid var(--mlab-green)', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span>Programme Timeline &amp; Pacing</span>
-                                <span style={{ fontSize: '0.65rem', background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', fontWeight: 800 }}>
-                                    {pacingModelVal === 'individual_self_paced' ? 'Self-Paced' : 'Cohort Scheduled'}
+                    <section className="cov-panel">
+                        <div className="cov-panel__head">
+                            <h2 className="cov-panel__title"><Calendar size={16} /> Timeline</h2>
+                            <span className="cov-chip cov-chip--formative">
+                                {pacingModelVal === 'individual_self_paced' ? 'Self-paced' : 'Cohort scheduled'}
+                            </span>
+                        </div>
+                        <div className="cov-panel__body">
+                            <div className="cov-dates">
+                                <div>
+                                    <small>Start date</small>
+                                    <strong>{startDateVal ? moment(startDateVal).format('DD MMM YYYY') : 'Flexible start'}</strong>
+                                </div>
+                                <div>
+                                    <small>Target end</small>
+                                    <strong className={endDateVal && moment(endDateVal).isBefore(moment()) ? 'is-late' : ''}>
+                                        {endDateVal ? moment(endDateVal).format('DD MMM YYYY') : 'Open ending'}
+                                    </strong>
+                                </div>
+                            </div>
+
+                            {timelineTrack && (
+                                <div className="cov-track">
+                                    <div className="cov-track__bar">
+                                        <div className="cov-track__fill" style={{ width: `${timelineTrack.pct}%` }} />
+                                        <div className="cov-track__now" style={{ left: `${timelineTrack.pct}%` }} />
+                                    </div>
+                                    <div className="cov-track__label">
+                                        <span>Today</span>
+                                        <span>{timelineTrack.label}</span>
+                                    </div>
+                                </div>
+                            )}
+
+                            <div className="cov-model">
+                                {pacingModelVal === 'individual_self_paced' ? <Zap size={15} /> : <Lock size={15} />}
+                                <span>
+                                    {pacingModelVal === 'individual_self_paced'
+                                        ? 'Work at your own speed. Gated lessons must be completed before the next one unlocks.'
+                                        : 'Lessons unlock on the cohort delivery timetable.'}
                                 </span>
                             </div>
 
-                            <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', background: '#f8fafc', padding: '10px', border: '1px solid #cbd5e1' }}>
-                                    <div>
-                                        <span style={{ fontSize: '0.65rem', color: '#64748b', fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
-                                            Start Date
-                                        </span>
-                                        <strong style={{ fontSize: '0.8rem', color: 'var(--mlab-blue)' }}>
-                                            {startDateVal ? moment(startDateVal).format('DD MMM YYYY') : 'Flexible Start'}
-                                        </strong>
-                                    </div>
-                                    <div>
-                                        <span style={{ fontSize: '0.65rem', color: '#64748b', fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
-                                            Target End Date
-                                        </span>
-                                        <strong style={{ fontSize: '0.8rem', color: endDateVal && moment(endDateVal).isBefore(moment()) ? '#dc2626' : 'var(--mlab-blue)' }}>
-                                            {endDateVal ? moment(endDateVal).format('DD MMM YYYY') : 'Open Ending'}
-                                        </strong>
-                                    </div>
-                                </div>
-
-                                <div>
-                                    <div style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--mlab-blue)', textTransform: 'uppercase', marginBottom: '6px', fontFamily: 'var(--font-heading)' }}>
-                                        Lesson Pacing Model
-                                    </div>
-                                    <p style={{ fontSize: '0.78rem', color: '#475569', margin: 0, lineHeight: 1.4 }}>
-                                        {pacingModelVal === 'individual_self_paced' ? (
-                                            '⚡ Individual Self-Paced: Complete lessons at your own speed. Gated lessons require completion before unlocking subsequent units.'
-                                        ) : (
-                                            '🔒 Fixed Cohort Schedule: Lessons unlock according to the master cohort delivery timetable.'
-                                        )}
-                                    </p>
-                                </div>
-
-                                {pacingScheduleBreakdownVal.length > 0 && (
-                                    <div style={{ borderTop: '1px solid #cbd5e1', paddingTop: '10px' }}>
-                                        <div style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--mlab-blue)', textTransform: 'uppercase', marginBottom: '8px', fontFamily: 'var(--font-heading)' }}>
-                                            Module Milestone Schedule
-                                        </div>
-                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                                            {pacingScheduleBreakdownVal.map((item, idx) => (
-                                                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', background: '#ffffff', padding: '6px 8px', border: '1px solid #e2e8f0' }}>
-                                                    <span style={{ fontWeight: 700, color: '#334155' }}>{item.moduleOrSprintTitle || item.title || `Module ${idx + 1}`}</span>
-                                                    <span style={{ color: '#0284c7', fontWeight: 800 }}>{item.targetDate ? moment(item.targetDate).format('DD MMM') : `${item.targetHours || 0}h target`}</span>
-                                                </div>
-                                            ))}
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-                    </Tooltip>
-
-                    <div className="qcto-card">
-                        <div className="qcto-hdr" style={{ fontSize: '0.75rem', borderBottom: '3px solid var(--mlab-green)' }}>
-                            Course Specifications
-                        </div>
-                        <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                            <Tooltip content="Target skill level for this course." placement="left">
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#334155' }}>
-                                    <BarChart3 size={14} color="var(--mlab-blue)" /> {selectedCourse.level || 'Beginner'} Level
-                                </div>
-                            </Tooltip>
-
-                            <Tooltip content="Total learners enrolled in this delivery intake." placement="left">
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#334155' }}>
-                                    <Users size={14} color="var(--mlab-blue)" /> {(selectedCourse.enrolledCount || 0).toLocaleString()} Enrolled Learners
-                                </div>
-                            </Tooltip>
-
-                            <Tooltip content="Total estimated learning duration including practical coursework." placement="left">
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#334155' }}>
-                                    <Clock size={14} color="var(--mlab-blue)" />
-                                    {selectedCourse.courseworkHours && selectedCourse.courseworkHours > 0 ? (
-                                        <span><strong>{selectedCourse.estimatedTotalHours} Hours Total</strong> ({selectedCourse.contentHours}h content + {selectedCourse.courseworkHours}h projects)</span>
-                                    ) : (
-                                        <span>{selectedCourse.estimatedTotalHours || 0} Hours Duration</span>
-                                    )}
-                                </div>
-                            </Tooltip>
-
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#334155' }}>
-                                <Calendar size={14} color="var(--mlab-blue)" /> Updated {selectedCourse.lastUpdatedLabel || 'Recently'}
-                            </div>
-
-                            {selectedCourse.hasCertificate && (
-                                <Tooltip content="Official certificate issued upon successfully passing all required modules." placement="left">
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#334155' }}>
-                                        <Award size={14} color="var(--mlab-blue)" /> Certificate Granted
-                                    </div>
-                                </Tooltip>
-                            )}
-                        </div>
-                    </div>
-
-                    {instructorsList.length > 0 && (
-                        <div className="qcto-card">
-                            <div className="qcto-hdr" style={{ fontSize: '0.75rem', borderBottom: '3px solid var(--mlab-green)' }}>
-                                Assigned Facilitators
-                            </div>
-                            <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                                {instructorsList.map((instructor) => (
-                                    <div key={instructor.name} style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                        <div style={{
-                                            width: '34px', height: '34px', borderRadius: '0px', flexShrink: 0,
-                                            background: 'var(--mlab-blue)', color: 'white', border: '1px solid var(--mlab-blue)',
-                                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                            fontSize: '0.75rem', fontWeight: 800, fontFamily: 'var(--font-heading)'
-                                        }}>
-                                            {instructor.initials || instructor.name.split(' ').map((n: string) => n[0]).join('')}
-                                        </div>
-                                        <div style={{ minWidth: 0 }}>
-                                            <div style={{ fontSize: '0.8rem', fontWeight: 800, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>{instructor.name}</div>
-                                            <div style={{ fontSize: '0.7rem', color: '#64748b' }}>{instructor.role}</div>
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    {materialsList.length > 0 && (
-                        <div className="qcto-card">
-                            <div className="qcto-hdr" style={{ fontSize: '0.75rem', borderBottom: '3px solid var(--mlab-green)' }}>
-                                Material Included
-                            </div>
-                            <div style={{ padding: '16px' }}>
-                                <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                                    {materialsList.map((item: string) => (
-                                        <li key={item} style={{ fontSize: '0.78rem', color: '#475569', display: 'flex', alignItems: 'flex-start', gap: '7px' }}>
-                                            <Check size={13} color="#15803d" style={{ flexShrink: 0, marginTop: '2px' }} /> {item}
+                            {pacingScheduleBreakdownVal.length > 0 && (
+                                <ul className="cov-miles">
+                                    {pacingScheduleBreakdownVal.map((item, idx) => (
+                                        <li key={idx}>
+                                            <span>{item.moduleOrSprintTitle || item.title || `Module ${idx + 1}`}</span>
+                                            <span>{item.targetDate ? moment(item.targetDate).format('DD MMM') : `${item.targetHours || 0}h target`}</span>
                                         </li>
                                     ))}
                                 </ul>
-                            </div>
+                            )}
                         </div>
+                    </section>
+
+                    <section className="cov-panel">
+                        <div className="cov-panel__head">
+                            <h2 className="cov-panel__title">Course details</h2>
+                        </div>
+                        <dl className="cov-specs">
+                            <div>
+                                <dt><BarChart3 size={15} /> Level</dt>
+                                <dd>{selectedCourse.level || 'Beginner'}</dd>
+                            </div>
+                            <div>
+                                <dt><Users size={15} /> Enrolled</dt>
+                                <dd>{(selectedCourse.enrolledCount || 0).toLocaleString()}</dd>
+                            </div>
+                            <div>
+                                <dt><Clock size={15} /> Duration</dt>
+                                <dd>
+                                    {selectedCourse.courseworkHours && selectedCourse.courseworkHours > 0 ? (
+                                        <>
+                                            {selectedCourse.estimatedTotalHours} hours
+                                            <small>{selectedCourse.contentHours}h content + {selectedCourse.courseworkHours}h projects</small>
+                                        </>
+                                    ) : (
+                                        <>{selectedCourse.estimatedTotalHours || 0} hours</>
+                                    )}
+                                </dd>
+                            </div>
+                            <div>
+                                <dt><Calendar size={15} /> Updated</dt>
+                                <dd>{selectedCourse.lastUpdatedLabel || 'Recently'}</dd>
+                            </div>
+                            {selectedCourse.hasCertificate && (
+                                <div>
+                                    <dt><Award size={15} /> Certificate</dt>
+                                    <dd>Included</dd>
+                                </div>
+                            )}
+                        </dl>
+                    </section>
+
+                    {instructorsList.length > 0 && (
+                        <section className="cov-panel">
+                            <div className="cov-panel__head">
+                                <h2 className="cov-panel__title">Your facilitators</h2>
+                            </div>
+                            <ul className="cov-people">
+                                {instructorsList.map((instructor) => (
+                                    <li key={instructor.name}>
+                                        <span className="cov-avatar">
+                                            {instructor.initials || instructor.name.split(' ').map((n: string) => n[0]).join('')}
+                                        </span>
+                                        <span>
+                                            <strong>{instructor.name}</strong>
+                                            <small>{instructor.role}</small>
+                                        </span>
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>
                     )}
 
-                </div>
+                    {materialsList.length > 0 && (
+                        <section className="cov-panel">
+                            <div className="cov-panel__head">
+                                <h2 className="cov-panel__title">What is included</h2>
+                            </div>
+                            <ul className="cov-checks">
+                                {materialsList.map((item: string) => (
+                                    <li key={item}><Check size={15} /> {item}</li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+                </aside>
             </div>
         </div>
     );

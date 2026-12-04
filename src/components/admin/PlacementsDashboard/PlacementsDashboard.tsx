@@ -11,13 +11,13 @@ import {
     MoreVertical, Edit, X, DownloadCloud, AlertCircle,
     ShieldAlert, Trash2, FileSpreadsheet, ShieldCheck,
     Coins, Landmark, Calculator, Layers, Users, ChevronDown, ChevronUp,
-    Calendar
+    Calendar, Award
 } from 'lucide-react';
 import moment from 'moment';
 import * as XLSX from 'xlsx';
 
 import { useStore, type StaffMember } from '../../../store/useStore';
-import type { ComplianceSchema, DashboardLearner, Employer, PlacementContract } from '../../../types';
+import type { DashboardLearner, Employer, PlacementContract } from '../../../types';
 import { useToast, ToastContainer } from '../../common/Toast/Toast';
 import Loader from '../../common/Loader/Loader';
 import { ModuleProgressCard } from '../../common/ModuleProgressCard/ModuleProgressCard';
@@ -40,6 +40,11 @@ export interface UploadedEvidence {
     history?: UploadedEvidence[];
 }
 
+type EnrichedPlacementWithMeta = EnrichedPlacement & {
+    secondaryMentorNames?: string[];
+    resolvedFramework?: 'SFIA 9' | 'QCTO / SETA' | 'General';
+};
+
 /* ─── ETI BREAKDOWN MODAL ────────────────────────────────────────────────── */
 const EtiBreakdownModal: React.FC<{
     learner: EnrichedPlacement;
@@ -51,7 +56,7 @@ const EtiBreakdownModal: React.FC<{
     const eti = learner.etiMonthlyValue;
     const annualEti = eti * 12;
 
-    let mathString = "";
+    let mathString = '';
     if (wage < 2500) {
         mathString = `${formatCurrency(wage)} (Stipend) × 60% = ${formatCurrency(eti)}/mo`;
     } else if (wage >= 2500 && wage <= 5499) {
@@ -138,25 +143,25 @@ const PlacementOptionsModal: React.FC<{ placement: any; onClose: () => void; onS
             onClose();
         } catch (err: any) {
             console.error(`[PlacementOptionsModal] ERROR updating status for placement ${placement.id}:`, err);
-            toast.error(err.message || "Failed to update status.");
+            toast.error(err.message || 'Failed to update status.');
         } finally {
             setProcessing(false);
         }
     };
 
     const handleDeleteRecord = async () => {
-        if (!window.confirm("CRITICAL: Delete this placement record completely? This cannot be undone.")) return;
+        if (!window.confirm('CRITICAL: Delete this placement record completely? This cannot be undone.')) return;
         setProcessing(true);
         console.log(`[PlacementOptionsModal] Attempting permanent deletion of placement ID: ${placement.id}`);
         try {
             await deleteDoc(doc(db, 'placements', placement.id));
             console.log(`[PlacementOptionsModal] SUCCESS: Permanently deleted placement record ${placement.id}`);
-            toast.success("Placement record permanently deleted.");
+            toast.success('Placement record permanently deleted.');
             onSaved();
             onClose();
         } catch (err: any) {
             console.error(`[PlacementOptionsModal] ERROR deleting placement record ${placement.id}:`, err);
-            toast.error(err.message || "Failed to delete record.");
+            toast.error(err.message || 'Failed to delete record.');
         } finally {
             setProcessing(false);
         }
@@ -265,7 +270,7 @@ export const PlacementsDashboard: React.FC = () => {
                 console.log('[PlacementsDashboard] SUCCESS: Placement ecosystem data synchronized.');
             } catch (err) {
                 console.error('[PlacementsDashboard] ERROR synchronizing ecosystem data:', err);
-                toast.error("Failed to synchronize placement ecosystem data.");
+                toast.error('Failed to synchronize placement ecosystem data.');
             } finally {
                 setIsInitialLoad(false);
             }
@@ -278,16 +283,22 @@ export const PlacementsDashboard: React.FC = () => {
 
     const formatCurrency = (val: number) => new Intl.NumberFormat('en-ZA', { style: 'currency', currency: 'ZAR', maximumFractionDigits: 0 }).format(val);
 
-    const enrichedAndFilteredPlacements = useMemo<EnrichedPlacement[]>(() => {
+    const enrichedAndFilteredPlacements = useMemo<EnrichedPlacementWithMeta[]>(() => {
         return placements.map(p => {
             const learner = learners.find(l => l.id === p.learnerId) || ({} as Partial<DashboardLearner>);
             const employer = employers.find(e => e.id === p.employerId) || ({} as Partial<Employer>);
 
             const placementRecord = p as PlacementContract & {
-                placementType?: string, compliance?: { isAgreementFullyExecuted?: boolean, wblpaAgreementUrl?: string, bbbeeSpendCategory?: string },
-                bbbeeSpendCategory?: string, mentorId?: string, secondaryMentorIds?: string[], cohortId?: string
+                placementType?: string;
+                framework?: string;
+                compliance?: { isAgreementFullyExecuted?: boolean; wblpaAgreementUrl?: string; bbbeeSpendCategory?: string };
+                bbbeeSpendCategory?: string;
+                mentorId?: string;
+                secondaryMentorIds?: string[];
+                cohortId?: string;
             };
 
+            const matchedCohort = cohorts.find(c => c.id === placementRecord.cohortId);
             const mentor = mentors.find(m => (p.assignedMentorName && m.fullName === p.assignedMentorName) || (placementRecord.mentorId && m.id === placementRecord.mentorId)) || ({} as Partial<StaffMember>);
 
             const secondaryMentorNames = (placementRecord.secondaryMentorIds || []).map(secId => {
@@ -295,7 +306,25 @@ export const PlacementsDashboard: React.FC = () => {
                 return secM?.fullName || 'Co-Mentor';
             });
 
-            const extendedLearner = learner as Partial<DashboardLearner> & { equityGroup?: string, disabilityStatus?: string };
+            // Resolve framework (explicit QCTO takes priority over generic CodeTribe/Bootcamp naming)
+            const combinedLabel = `${placementRecord.placementType || ''} ${matchedCohort?.name || ''} ${matchedCohort?.cohortName || ''}`;
+            const isExplicitQcto =
+                placementRecord.framework === 'qcto' ||
+                matchedCohort?.framework === 'qcto' ||
+                /qcto|seta/i.test(combinedLabel);
+            const isSfiaTrack = !isExplicitQcto && Boolean(
+                placementRecord.framework === 'sfia' ||
+                matchedCohort?.framework === 'sfia' ||
+                matchedCohort?.framework === 'secam' ||
+                matchedCohort?.isBootcamp === true ||
+                placementRecord.placementType === 'SFIA / Skills WIL' ||
+                /stepup|cloud|codetribe|bootcamp|sfia|secam/i.test(combinedLabel)
+            );
+            const resolvedFramework: 'SFIA 9' | 'QCTO / SETA' | 'General' = isSfiaTrack
+                ? 'SFIA 9'
+                : (isExplicitQcto || placementRecord.cohortId ? 'QCTO / SETA' : 'General');
+
+            const extendedLearner = learner as Partial<DashboardLearner> & { equityGroup?: string; disabilityStatus?: string };
             const equity = learner.demographics?.equityCode || extendedLearner.equityGroup || 'Unknown';
             const disability = learner.demographics?.disabilityStatusCode || extendedLearner.disabilityStatus || 'No Disability';
 
@@ -333,6 +362,7 @@ export const PlacementsDashboard: React.FC = () => {
             return {
                 ...p,
                 placementType: placementRecord.placementType || 'QCTO Workplace Module',
+                resolvedFramework,
                 bbbeeSpendCategory: placementRecord.compliance?.bbbeeSpendCategory || placementRecord.bbbeeSpendCategory || 'Uncategorized',
                 compliance: {
                     isAgreementFullyExecuted: typeof placementRecord.compliance?.isAgreementFullyExecuted === 'boolean' ? placementRecord.compliance.isAgreementFullyExecuted : p.wblAgreementSigned,
@@ -351,9 +381,9 @@ export const PlacementsDashboard: React.FC = () => {
                 etiMonthlyValue,
                 projectedStipendSpend: wage * verifiedTimeline,
                 hasMentor: hasAnyMentor
-            } as EnrichedPlacement & { secondaryMentorNames?: string[] };
+            } as EnrichedPlacementWithMeta;
         });
-    }, [placements, learners, employers, mentors]);
+    }, [placements, learners, employers, mentors, cohorts]);
 
     const displayedPlacements = useMemo(() => {
         return enrichedAndFilteredPlacements
@@ -365,7 +395,13 @@ export const PlacementsDashboard: React.FC = () => {
                     const q = searchQuery.toLowerCase();
                     if (!(p.learnerName.toLowerCase().includes(q) || p.idNumber.includes(q) || p.employerName.toLowerCase().includes(q))) return false;
                 }
-                if (filterType !== 'all' && p.placementType !== filterType) return false;
+                if (filterType !== 'all') {
+                    if (filterType === 'SFIA / Skills WIL') {
+                        if (p.placementType !== 'SFIA / Skills WIL' && p.resolvedFramework !== 'SFIA 9') return false;
+                    } else if (p.placementType !== filterType) {
+                        return false;
+                    }
+                }
                 if (filterEmployer !== 'all' && p.employerId !== filterEmployer) return false;
                 return true;
             })
@@ -373,14 +409,14 @@ export const PlacementsDashboard: React.FC = () => {
     }, [enrichedAndFilteredPlacements, searchQuery, filterType, filterEmployer, activeTab]);
 
     const groupedPlacementsByProgramme = useMemo(() => {
-        const groups: Record<string, { key: string; employerName: string; programmeTitle: string; intakeLabel: string; items: EnrichedPlacement[]; compliantCount: number; totalStipends: number; isUnassigned?: boolean; }> = {};
+        const groups: Record<string, { key: string; employerName: string; programmeTitle: string; intakeLabel: string; items: EnrichedPlacementWithMeta[]; compliantCount: number; totalStipends: number; isUnassigned?: boolean; }> = {};
 
         displayedPlacements.forEach(p => {
             const empName = p.employerName || 'Unknown Organization';
             const matchedCohort = cohorts.find(c => c.id === p.cohortId);
             const schemaTitle = (p as any).complianceSchema?.schemaName;
-            let progTitle = matchedCohort?.name || schemaTitle || p.placementType || 'Unassigned Track';
-            let intakeLabel = p.startDate ? moment(p.startDate).format('MMM YYYY Term') : 'Open Timeline';
+            const progTitle = matchedCohort?.name || schemaTitle || p.placementType || 'Unassigned Track';
+            const intakeLabel = p.startDate ? moment(p.startDate).format('MMM YYYY Term') : 'Open Timeline';
             const isFloating = !p.cohortId && !p.complianceSchema;
             const groupKey = isFloating ? `UNassigned_${p.employerId}` : `${p.employerId}_${progTitle}_${intakeLabel}`.replace(/\s+/g, '_');
 
@@ -407,7 +443,7 @@ export const PlacementsDashboard: React.FC = () => {
         }
     }, [groupedPlacementsByProgramme]);
 
-    // 🚀 GLOBAL OVERALL ECOSYSTEM METRICS
+    // GLOBAL OVERALL ECOSYSTEM METRICS
     const globalEcosystemMetrics = useMemo(() => {
         let monthlyEtiSum = 0;
         let accumulatedSpend = 0;
@@ -519,14 +555,20 @@ export const PlacementsDashboard: React.FC = () => {
 
     const getExportData = () => {
         return displayedPlacements.map(p => ({
-            "Learner Name": p.learnerName, "ID Number": p.idNumber, "Host Company": p.employerName, "Demographic": p.equityGroup,
-            "Placement Type": p.placementType, "Monthly Stipend": p.stipendAmount || 0,
-            "ETI Claim Value": p.etiMonthlyValue > 0 ? `Yes (R${p.etiMonthlyValue}/mo)` : "No",
-            "Start Date": moment(p.startDate).format('YYYY-MM-DD'), "Expected End Date": moment(p.endDate).format('YYYY-MM-DD'),
-            "Assigned Primary Mentor": p.mentorName,
-            "Assigned Co-Mentors": (p as any).secondaryMentorNames ? (p as any).secondaryMentorNames.join(', ') : 'None',
-            "WBLPA Contract Status": p.compliance.isAgreementFullyExecuted ? "Signed & On File" : "Missing Contract",
-            "Operational Status": p.status.toUpperCase()
+            'Learner Name': p.learnerName,
+            'ID Number': p.idNumber,
+            'Host Company': p.employerName,
+            'Demographic': p.equityGroup,
+            'Framework': p.resolvedFramework || 'QCTO / SETA',
+            'Placement Type': p.placementType,
+            'Monthly Stipend': p.stipendAmount || 0,
+            'ETI Claim Value': p.etiMonthlyValue > 0 ? `Yes (R${p.etiMonthlyValue}/mo)` : 'No',
+            'Start Date': moment(p.startDate).format('YYYY-MM-DD'),
+            'Expected End Date': moment(p.endDate).format('YYYY-MM-DD'),
+            'Assigned Primary Mentor': p.mentorName,
+            'Assigned Co-Mentors': p.secondaryMentorNames ? p.secondaryMentorNames.join(', ') : 'None',
+            'WBLPA Contract Status': p.compliance.isAgreementFullyExecuted ? 'Signed & On File' : 'Missing Contract',
+            'Operational Status': p.status.toUpperCase()
         }));
     };
 
@@ -562,7 +604,7 @@ export const PlacementsDashboard: React.FC = () => {
         try {
             const worksheet = XLSX.utils.json_to_sheet(data);
             const workbook = XLSX.utils.book_new();
-            XLSX.utils.book_append_sheet(workbook, worksheet, "Master Ledger");
+            XLSX.utils.book_append_sheet(workbook, worksheet, 'Master Ledger');
             XLSX.writeFile(workbook, `Master_Placements_Ledger_${activeTab}_${moment().format('YYYYMMDD')}.xlsx`);
             console.log('[PlacementsDashboard] SUCCESS: Excel Export downloaded.');
         } catch (err) {
@@ -718,6 +760,7 @@ export const PlacementsDashboard: React.FC = () => {
                     <select style={{ border: 'none', color: 'grey', padding: '10px', outline: 'none', background: 'transparent', cursor: 'pointer', fontSize: '0.85rem' }} value={filterType} onChange={e => setFilterType(e.target.value)}>
                         <option value="all">All Placement Types</option>
                         <option value="QCTO Workplace Module">QCTO Practicals</option>
+                        <option value="SFIA / Skills WIL">SFIA / Skills WIL</option>
                         <option value="Alumni Internship">Alumni Internships</option>
                         <option value="External WIL">External WIL</option>
                     </select>
@@ -827,10 +870,10 @@ export const PlacementsDashboard: React.FC = () => {
 
                                                             const isAuditReady = p.hasMentor && p.compliance.isAgreementFullyExecuted;
                                                             const missingItems = [];
-                                                            if (!p.compliance.isAgreementFullyExecuted) missingItems.push("WBLPA Contract");
-                                                            if (!p.hasMentor) missingItems.push("Workplace Mentor");
+                                                            if (!p.compliance.isAgreementFullyExecuted) missingItems.push('WBLPA Contract');
+                                                            if (!p.hasMentor) missingItems.push('Workplace Mentor');
 
-                                                            const secNames = (p as any).secondaryMentorNames || [];
+                                                            const secNames = p.secondaryMentorNames || [];
 
                                                             return (
                                                                 <tr key={p.id} style={{ background: 'white' }}>
@@ -863,7 +906,14 @@ export const PlacementsDashboard: React.FC = () => {
                                                                     </td>
                                                                     <td>
                                                                         <div className="cdp-chips" style={{ flexDirection: 'column', gap: '4px' }}>
-                                                                            <span className="cdp-chip cdp-chip--w" style={{ width: 'fit-content', borderRadius: '0' }}>{p.placementType}</span>
+                                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                                                                                <span className="cdp-chip cdp-chip--w" style={{ width: 'fit-content', borderRadius: '0' }}>{p.placementType}</span>
+                                                                                {p.resolvedFramework === 'SFIA 9' && (
+                                                                                    <span style={{ background: '#073f4e', color: '#94c73d', padding: '2px 6px', fontSize: '0.62rem', fontWeight: 800, textTransform: 'uppercase', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                                                                        <Award size={9} /> SFIA 9
+                                                                                    </span>
+                                                                                )}
+                                                                            </div>
                                                                             {p.stipendAmount && p.stipendAmount > 0 && <span className="cdp-chip cdp-chip--k" style={{ width: 'fit-content', background: '#dcfce7', border: '1px solid #bbf7d0', color: '#166534', display: 'flex', alignItems: 'center', gap: '4px', borderRadius: '0' }}><Coins size={10} /> R{p.stipendAmount}/mo</span>}
                                                                             {p.isEtiEligible && p.etiMonthlyValue > 0 ? (
                                                                                 <button type="button" onClick={() => setEtiBreakdownLearner(p)} style={{ background: '#dcfce7', border: '1px solid #bbf7d0', padding: '2px 6px', borderRadius: '0', fontSize: '0.65rem', color: '#166534', display: 'flex', alignItems: 'center', gap: '4px', fontWeight: 600, cursor: 'pointer' }} title="Click to view exact SARS mathematical breakdown"><Coins size={10} /> ETI: {formatCurrency(p.etiMonthlyValue)}/mo</button>
@@ -872,10 +922,10 @@ export const PlacementsDashboard: React.FC = () => {
                                                                     </td>
                                                                     <td>
                                                                         <div style={{ fontSize: '0.8rem', color: 'var(--mlab-midnight)', fontWeight: 500 }}>
-                                                                            {formatDate(p.startDate)} <span style={{ color: '#94a3b8', margin: '0 4px' }}>&rarr;</span> {formatDate(p.endDate)}
+                                                                            {formatDate(p.startDate)} <span style={{ color: '#94a3b8', margin: '0 4px' }}>→</span> {formatDate(p.endDate)}
                                                                         </div>
                                                                         {isExpired && <div style={{ fontSize: '0.65rem', color: '#dc2626', fontWeight: 800, marginTop: '2px', display: 'flex', alignItems: 'center', gap: '4px', textTransform: 'uppercase' }}><AlertTriangle size={11} color="#dc2626" /> Contract Expired</div>}
-                                                                        {isExpiringSoon && <div style={{ fontSize: '0.65rem', color: '#d97706', fontWeight: 700, marginTop: '2px', display: 'flex', alignItems: 'center', gap: '4px', textTransform: 'uppercase' }}><Clock size={11} color="#d97706" /> Ends &lt; 30 Days</div>}
+                                                                        {isExpiringSoon && <div style={{ fontSize: '0.65rem', color: '#d97706', fontWeight: 700, marginTop: '2px', display: 'flex', alignItems: 'center', gap: '4px', textTransform: 'uppercase' }}><Clock size={11} color="#d97706" /> {'Ends < 30 Days'}</div>}
                                                                     </td>
                                                                     <td>
                                                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
@@ -919,7 +969,7 @@ export const PlacementsDashboard: React.FC = () => {
                                 <h3 style={{ margin: '0 0 0.5rem', color: 'var(--mlab-midnight)', fontSize: '1.1rem', fontFamily: 'var(--font-heading)' }}>No Placements Found</h3>
                                 <p style={{ margin: 0, color: '#64748b', fontSize: '0.9rem' }}>
                                     {searchQuery || filterType !== 'all' || filterEmployer !== 'all' || activeTab !== 'active'
-                                        ? "Try adjusting your filters or search query."
+                                        ? 'Try adjusting your filters or search query.'
                                         : "You haven't assigned any learners to host companies yet."}
                                 </p>
                             </div>

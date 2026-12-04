@@ -1,4 +1,4 @@
-import "./loader.css";
+import "./Loader.css";
 
 const Loader = ({ message = "Loading...", fullScreen = true }) => {
     return (

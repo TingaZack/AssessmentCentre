@@ -14,6 +14,7 @@
   },
   "main": "lib/index.js",
   "dependencies": {
+    "@daytona/sdk": "^0.231.1",
     "@google-cloud/tasks": "^6.2.1",
     "@google-cloud/text-to-speech": "^7.0.0",
     "@sparticuz/chromium": "^143.0.4",
