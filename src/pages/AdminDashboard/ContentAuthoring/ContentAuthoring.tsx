@@ -71,6 +71,47 @@ export interface EnrichedContentContainer extends Omit<ContentContainer, 'accred
     };
 }
 
+const generateReferenceId = (
+    title: string,
+    framework: 'qcto' | 'secam',
+    existingContainers: EnrichedContentContainer[] = []
+): string => {
+    const year = new Date().getFullYear();
+    const prefix = framework === 'qcto' ? 'REF-QCTO' : 'REF-SECAM';
+
+    // Extract up to 4 uppercase initials from meaningful words (fallback to 'PKG')
+    const stopWords = new Set(['and', 'the', 'for', 'of', 'in', 'to', 'a', 'an']);
+    const words = title
+        .replace(/[^a-zA-Z0-9\s]/g, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter((w) => w && !stopWords.has(w.toLowerCase()));
+
+    let slug = '';
+    if (words.length >= 2) {
+        slug = words.map((w) => w[0]).join('').toUpperCase().slice(0, 4);
+    } else if (words.length === 1) {
+        slug = words[0].toUpperCase().slice(0, 4);
+    } else {
+        slug = 'PKG';
+    }
+
+    const existingIds = new Set(
+        existingContainers.map((c) => (c.referenceId || '').toUpperCase())
+    );
+
+    // Guarantee uniqueness against existing containers in Firestore
+    let candidate = '';
+    let attempts = 0;
+    do {
+        const suffix = String(Math.floor(100 + Math.random() * 900));
+        candidate = `${prefix}-${slug}-${year}-${suffix}`;
+        attempts++;
+    } while (existingIds.has(candidate) && attempts < 25);
+
+    return candidate;
+};
+
 export const ContentAuthoring: React.FC = () => {
     const toast = useToast();
 
@@ -97,6 +138,7 @@ export const ContentAuthoring: React.FC = () => {
     const [showRootModal, setShowRootModal] = useState(false);
     const [rootTitle, setRootTitle] = useState('');
     const [rootRefId, setRootRefId] = useState('');
+    const [isRefIdManuallyEdited, setIsRefIdManuallyEdited] = useState(false);
     const [rootFramework, setRootFramework] = useState<'qcto' | 'secam'>('secam');
     const [rootTemplateId, setRootTemplateId] = useState('');
 
@@ -251,7 +293,8 @@ export const ContentAuthoring: React.FC = () => {
 
     const handleOpenRootModal = () => {
         setRootTitle('');
-        setRootRefId('');
+        setIsRefIdManuallyEdited(false);
+        setRootRefId(generateReferenceId('', activeFramework, containers));
         setRootFramework(activeFramework);
         setRootTemplateId('');
         setShowRootModal(true);
@@ -259,7 +302,8 @@ export const ContentAuthoring: React.FC = () => {
 
     const handleSaveRootContainer = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!rootTitle.trim() || !rootRefId.trim()) {
+        const finalRefId = rootRefId.trim() || generateReferenceId(rootTitle, rootFramework, containers);
+        if (!rootTitle.trim() || !finalRefId) {
             toast.warning("Root Container Name and Reference ID are required.");
             return;
         }
@@ -1275,12 +1319,34 @@ export const ContentAuthoring: React.FC = () => {
 
                                 <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.25rem' }}>
                                     <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 700, color: rootFramework === 'secam' ? '#0284c7' : '#64748b', background: rootFramework === 'secam' ? '#e0f2fe' : '#f8fafc', padding: '10px 16px', borderRadius: '0px', border: `1px solid ${rootFramework === 'secam' ? '#bae6fd' : '#cbd5e1'}`, flex: 1 }}>
-                                        <input type="radio" name="rootFramework" value="secam" checked={rootFramework === 'secam'} onChange={() => setRootFramework('secam')} />
+                                        <input
+                                            type="radio"
+                                            name="rootFramework"
+                                            value="secam"
+                                            checked={rootFramework === 'secam'}
+                                            onChange={() => {
+                                                setRootFramework('secam');
+                                                if (!isRefIdManuallyEdited) {
+                                                    setRootRefId(generateReferenceId(rootTitle, 'secam', containers));
+                                                }
+                                            }}
+                                        />
                                         <Zap size={16} color="#0284c7" /> SECAM Bootcamp (CodeTribe)
                                     </label>
 
                                     <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 700, color: rootFramework === 'qcto' ? '#15803d' : '#64748b', background: rootFramework === 'qcto' ? '#dcfce7' : '#f8fafc', padding: '10px 16px', borderRadius: '0px', border: `1px solid ${rootFramework === 'qcto' ? '#bbf7d0' : '#cbd5e1'}`, flex: 1 }}>
-                                        <input type="radio" name="rootFramework" value="qcto" checked={rootFramework === 'qcto'} onChange={() => setRootFramework('qcto')} />
+                                        <input
+                                            type="radio"
+                                            name="rootFramework"
+                                            value="qcto"
+                                            checked={rootFramework === 'qcto'}
+                                            onChange={() => {
+                                                setRootFramework('qcto');
+                                                if (!isRefIdManuallyEdited) {
+                                                    setRootRefId(generateReferenceId(rootTitle, 'qcto', containers));
+                                                }
+                                            }}
+                                        />
                                         <GraduationCap size={16} color="#15803d" /> QCTO Qualification
                                     </label>
                                 </div>
@@ -1292,20 +1358,50 @@ export const ContentAuthoring: React.FC = () => {
                                             className="lfm-input"
                                             required
                                             value={rootTitle}
-                                            onChange={e => setRootTitle(e.target.value)}
+                                            onChange={e => {
+                                                const nextTitle = e.target.value;
+                                                setRootTitle(nextTitle);
+                                                if (!isRefIdManuallyEdited) {
+                                                    setRootRefId(generateReferenceId(nextTitle, rootFramework, containers));
+                                                }
+                                            }}
                                             placeholder={rootFramework === 'secam' ? 'e.g. CodeTribe Academy' : 'e.g. MICT SETA 12-Month Internship (2026/2027)'}
                                             style={{ borderRadius: '0px' }}
                                         />
                                     </div>
                                     <div className="lfm-fg lfm-fg--full">
-                                        <label>Reference ID *</label>
+                                        <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                            <span>Reference ID * (Auto-Generated)</span>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setIsRefIdManuallyEdited(false);
+                                                    setRootRefId(generateReferenceId(rootTitle, rootFramework, containers));
+                                                }}
+                                                style={{
+                                                    background: 'transparent',
+                                                    border: 'none',
+                                                    color: '#0284c7',
+                                                    fontSize: '0.72rem',
+                                                    fontWeight: 700,
+                                                    cursor: 'pointer',
+                                                    padding: 0,
+                                                    textTransform: 'uppercase'
+                                                }}
+                                            >
+                                                ↻ Regenerate
+                                            </button>
+                                        </label>
                                         <input
                                             className="lfm-input"
                                             required
                                             value={rootRefId}
-                                            onChange={e => setRootRefId(e.target.value)}
-                                            placeholder={rootFramework === 'secam' ? 'e.g. REF-CTA-2026-BC01' : 'e.g. REF-QCTO-SD-2026'}
-                                            style={{ borderRadius: '0px' }}
+                                            onChange={e => {
+                                                setIsRefIdManuallyEdited(true);
+                                                setRootRefId(e.target.value.toUpperCase());
+                                            }}
+                                            placeholder={rootFramework === 'secam' ? 'e.g. REF-SECAM-CTA-2026-412' : 'e.g. REF-QCTO-MS1I-2026-809'}
+                                            style={{ borderRadius: '0px', fontFamily: 'monospace', fontWeight: 700 }}
                                         />
                                     </div>
 
