@@ -1,58 +1,35 @@
 // src/components/views/ViewPortfolio/CommunityHub.tsx
 
 import React, {
-    useState,
-    useEffect,
-    useLayoutEffect,
-    useRef,
-    useMemo,
-    useCallback,
+    useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, memo, lazy, Suspense
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
-    collection,
-    query,
-    where,
-    orderBy,
-    limit,
-    onSnapshot,
-    addDoc,
-    serverTimestamp,
-    doc,
-    updateDoc,
-    arrayUnion,
-    arrayRemove,
-    getDocs,
-    getDoc,
-    setDoc,
+    collection, query, where, orderBy, limit, startAfter, onSnapshot, addDoc, serverTimestamp,
+    doc, updateDoc, arrayUnion, arrayRemove, getDocs, getDoc, setDoc, documentId, deleteDoc,
+    type QueryDocumentSnapshot
 } from 'firebase/firestore';
 import { ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import {
     Hash, Send, MessageSquare, Loader2, Bot, ShieldCheck, Plus, Lock, X,
-    Paperclip, Bold, Italic, Code, Terminal, Check, Users, Search,
-    UserPlus, UserMinus, ChevronUp, ChevronDown, FileText, Image, ExternalLink,
-    Download, AtSign, Eye, CornerUpLeft, Share2, Maximize2,
+    Paperclip, Bold, Italic, Strikethrough, List, ListOrdered, Quote, Link2, Smile, RemoveFormatting,
+    Code, Terminal, Check, Users, Search,
+    UserPlus, UserMinus, ChevronUp, ChevronDown, FileText, Image as ImageIcon, ExternalLink,
+    Download, AtSign, CornerUpLeft, Share2, Maximize2, Minimize2, RefreshCw, WifiOff,
+    User as UserIcon, Layers, Mail, AlertCircle, SmilePlus, Trash2, ArrowDown
 } from 'lucide-react';
-import moment from 'moment';
-import { storage } from '../../lib/firebase';
-
-// Markdown & Syntax Highlighting
 import ReactMarkdown from 'react-markdown';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
-import { db } from '../../lib/firebase';
+import { db, storage } from '../../lib/firebase';
+// Shared design system: --mlab-* tokens, Oswald/Trebuchet fonts, .lfm-* component classes
+import '../../components/admin/LearnerFormModal/LearnerFormModal.css';
 
-// ============================================================================
-// PUBLIC TYPES
-// ============================================================================
+/* ============================================================
+   TYPES
+   ============================================================ */
 
 export interface CommunityHubProps {
     cohortId: string;
-    user: {
-        uid: string;
-        fullName: string;
-        role: string;
-    };
+    user: { uid: string; fullName: string; role: string };
     cohorts?: Array<{ id: string; name: string }>;
     onCohortChange?: (cohortId: string) => void;
 }
@@ -62,6 +39,15 @@ export interface AttachmentItem {
     url: string;
     size: number;
     type: string;
+}
+
+export interface LinkPreviewData {
+    url: string;
+    title: string;
+    description?: string;
+    image?: string;
+    siteName?: string;
+    favicon?: string;
 }
 
 interface ChatMessage {
@@ -74,19 +60,15 @@ interface ChatMessage {
     createdAt: any;
     attachments?: AttachmentItem[];
     mentions?: string[];
-
     reactions?: Record<string, string[]>;
+    replyTo?: { id: string; senderName: string; text: string } | null;
+    forwardedFrom?: { channelName: string; originalSender: string };
+}
 
-    replyTo?: {
-        id: string;
-        senderName: string;
-        text: string;
-    };
-
-    forwardedFrom?: {
-        channelName: string;
-        originalSender: string;
-    };
+interface UnreadStub {
+    channelId: string;
+    senderId: string;
+    ms: number;
 }
 
 interface Channel {
@@ -98,427 +80,1060 @@ interface Channel {
     createdBy: string;
 }
 
-// ============================================================================
-// CONSTANTS & HELPERS
-// ============================================================================
+interface Person {
+    uid: string;
+    fullName: string;
+    role: string;
+    photoURL?: string;
+    bio?: string;
+    email?: string;
+    cohortName?: string;
+}
 
-const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024; // 10MB upload cap
+type LoadStatus = 'loading' | 'ready' | 'error' | 'timeout';
 
-// Network guard: if Firestore never returns within this window, stop the
-// skeleton, surface a retryable error instead of an infinite spinner.
-const LOAD_TIMEOUT_MS = 15_000;
+/* ============================================================
+   CONSTANTS
+   ============================================================ */
 
-// POPIA guards. Never render or persist a raw 13-digit SA ID, the legacy
-// "Learner (0103140431083)" placeholder, or any other digit-only blob as a name.
-const SA_ID_REGEX = /^\d{13}$/;
-const ID_PLACEHOLDER_REGEX = /^Learner\s*\(\d{6,}\)$/i;
-const DIGITS_ONLY_REGEX = /^\d{6,}$/;
+const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024;
+const MAX_MESSAGE_LENGTH = 4000;
+const MIN_SEND_INTERVAL_MS = 600;
+const LOAD_TIMEOUT_MS = 15000;
+const ROSTER_TTL_MS = 5 * 60 * 1000;
+const PROFILE_TTL_MS = 10 * 60 * 1000;
+const PRESENCE_HEARTBEAT_MS = 3 * 60 * 1000;
+const PRESENCE_STALE_MS = 8 * 60 * 1000;
+const PRESENCE_POLL_MS = 45 * 1000;
+const ENROLLMENT_TIMEOUT_MS = 12000;
+const ENRICH_TIMEOUT_MS = 10000;
+const DM_PAGE_SIZE = 100;
+const REACTION_EMOJIS = ['👍', '❤️', '😂', '🎉', '🙏'];
+const PICKER_EMOJIS = ['👍', '❤️', '😂', '🎉', '🙌', '🔥', '👏', '✅', '💡', '🚀', '👀', '🤔', '💯', '🙏', '⚡', '📌'];
+const STAFF_ROLES = ['admin', 'facilitator', 'assessor', 'moderator'];
+const BLOCKED_EXTENSIONS = new Set(['exe', 'bat', 'cmd', 'msi', 'scr', 'com', 'vbs', 'ps1', 'jar', 'apk', 'dmg']);
+const SNIPPET_LANGUAGES = ['html', 'css', 'javascript', 'typescript', 'tsx', 'jsx', 'json', 'python', 'java', 'kotlin', 'dart', 'sql', 'bash', 'text'];
 
-const looksLikeSaId = (v: string) => SA_ID_REGEX.test(v.trim());
-const looksLikeIdPlaceholder = (v: string) => ID_PLACEHOLDER_REGEX.test(v.trim());
-const looksLikeDigitsOnly = (v: string) => DIGITS_ONLY_REGEX.test(v.trim());
+const DEBUG = (() => {
+    try { return typeof window !== 'undefined' && window.localStorage.getItem('mlab_debug') === '1'; }
+    catch { return false; }
+})();
+const dlog = (...args: unknown[]) => { if (DEBUG) console.log('[CommunityHub]', ...args); };
 
-const shortUidTag = (uid?: string) => (uid ? uid.slice(-3).toUpperCase() : '');
+/* ============================================================
+   PRIVACY HELPERS
+   ============================================================ */
 
-/** Returns a safe display name or null if the raw value is an ID. */
-const cleanName = (raw?: string | null): string | null => {
-    const s = (raw ?? '').toString().trim();
-    if (!s) return null;
-    if (looksLikeSaId(s) || looksLikeIdPlaceholder(s) || looksLikeDigitsOnly(s)) return null;
-    return s;
+const looksSensitive = (value?: string | null): boolean =>
+    !!value && /\d{9,}/.test(String(value).replace(/[\s\-()]/g, ''));
+
+const looksLikeGovId = (value?: string | null): boolean =>
+    !!value && /^\d{10,}$/.test(String(value).replace(/[\s\-()+]/g, ''));
+
+const pseudonymFor = (uid: string): string => {
+    let h = 5381;
+    for (let i = 0; i < uid.length; i++) h = ((h << 5) + h) ^ uid.charCodeAt(i);
+    return `Learner ${(h >>> 0).toString(36).toUpperCase().padStart(4, '0').slice(-4)}`;
 };
 
-/** Always returns something safe to render (non-PII fallback). */
-const sanitizeDisplayName = (raw?: string | null, uid?: string): string => {
-    const cleaned = cleanName(raw);
-    if (cleaned) return cleaned;
-    return uid ? `Learner ${shortUidTag(uid)}` : 'Learner';
+const safeName = (name: string | undefined | null, uid: string): string => {
+    const clean = (name || '').trim();
+    if (!clean || looksSensitive(clean)) return pseudonymFor(uid || 'unknown');
+    return clean;
 };
 
-// Helper: Format file sizes cleanly
+const redactDigits = (text: string): string => (text || '').replace(/\d{9,}/g, '•••');
+
+const isSafeHttpUrl = (u?: string): boolean => !!u && /^https?:\/\//i.test(u);
+
+/* ============================================================
+   DATA LAYER (module-level caches → instant cohort re-visits)
+   ============================================================ */
+
+const collator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
+const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T> =>
+    new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('TIMEOUT')), ms);
+        p.then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e); });
+    });
+
+const profileName = (p: any): string =>
+    p ? (p.fullName || p.name || (p.firstName ? `${p.firstName} ${p.lastName || ''}`.trim() : '')) : '';
+
+interface CachedProfile {
+    name: string;
+    role: string;
+    photoURL?: string;
+    bio?: string;
+    email?: string;
+    at: number;
+}
+const profileCache = new Map<string, CachedProfile>();
+const rosterCache = new Map<string, { members: Person[]; at: number }>();
+const staffCache = new Map<string, { staff: Person[]; at: number }>();
+
+const chunk = <T,>(arr: T[], size: number): T[][] => {
+    const out: T[][] = [];
+    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+    return out;
+};
+
+const getProfiles = async (ids: string[]): Promise<Map<string, CachedProfile>> => {
+    const out = new Map<string, CachedProfile>();
+    const missing: string[] = [];
+    const now = Date.now();
+    ids.forEach(id => {
+        const c = profileCache.get(id);
+        if (c && now - c.at < PROFILE_TTL_MS) out.set(id, c);
+        else missing.push(id);
+    });
+    if (missing.length > 0) {
+        const snaps = await Promise.all(
+            chunk(missing, 30).map(c => getDocs(query(collection(db, 'users'), where(documentId(), 'in', c))))
+        );
+        snaps.forEach(s => s.docs.forEach(d => {
+            const data = d.data();
+            const rawPhoto = data.photoURL || data.avatarUrl || data.avatar || data.profileImage || '';
+            const rawBio = data.bio || data.about || data.headline || '';
+            const p: CachedProfile = {
+                name: profileName(data),
+                role: String(data.role || ''),
+                photoURL: isSafeHttpUrl(rawPhoto) ? rawPhoto : undefined,
+                bio: rawBio ? redactDigits(String(rawBio).trim()).slice(0, 280) : undefined,
+                email: data.email ? String(data.email).trim() : undefined,
+                at: now,
+            };
+            profileCache.set(d.id, p);
+            out.set(d.id, p);
+        }));
+    }
+    return out;
+};
+
+const resolveAuthUidsByIdNumbers = async (idNumbers: string[]): Promise<Map<string, string>> => {
+    const map = new Map<string, string>();
+    const uniq = Array.from(new Set(idNumbers.filter(Boolean)));
+    if (uniq.length === 0) return map;
+    const snaps = await Promise.all(
+        chunk(uniq, 30).map(c => getDocs(query(collection(db, 'users'), where('idNumber', 'in', c))))
+    );
+    snaps.forEach(s => s.docs.forEach(d => {
+        const idNum = d.get('idNumber');
+        if (idNum) map.set(String(idNum).trim(), d.id);
+    }));
+    return map;
+};
+
+/** Logs how long each network step takes and which one stalls (always warns on timeout/failure). */
+const timed = async <T,>(label: string, p: Promise<T>, ms: number): Promise<T> => {
+    const t0 = performance.now();
+    try {
+        const v = await withTimeout(p, ms);
+        dlog(`${label}: ${Math.round(performance.now() - t0)}ms`);
+        return v;
+    } catch (e: any) {
+        console.warn(
+            `[CommunityHub] ${label} ${e?.message === 'TIMEOUT' ? 'TIMED OUT' : 'FAILED'} after ${Math.round(performance.now() - t0)}ms`,
+            e?.code || e?.message || ''
+        );
+        throw e;
+    }
+};
+
+interface RosterDraft {
+    resolved: Map<string, { storedName: string; role: string }>;
+    pending: { learnerId: string; storedName: string; role: string }[];
+}
+
+/** PHASE 1 — one cheap read. Members are usable straight away (no profile lookups needed). */
+const fetchEnrollmentDraft = async (cohortId: string, selfUid: string): Promise<RosterDraft> => {
+    const snap = await getDocs(query(collection(db, 'enrollments'), where('cohortId', '==', cohortId)));
+    const resolved: RosterDraft['resolved'] = new Map();
+    const pending: RosterDraft['pending'] = [];
+
+    snap.docs.forEach(d => {
+        const data = d.data();
+        const status = String(data.status || '').toLowerCase();
+        if (status.includes('drop') || status.includes('withdrawn')) return;
+
+        const authUidRaw = data.authUid ? String(data.authUid).trim() : '';
+        const authUidValid = !!authUidRaw && !looksLikeGovId(authUidRaw);
+        const storedName = data.fullName || data.learnerName || data.name || '';
+        const role = data.role || 'learner';
+
+        if (authUidValid) {
+            if (authUidRaw !== selfUid) resolved.set(authUidRaw, { storedName, role });
+        } else if (data.learnerId) {
+            pending.push({ learnerId: String(data.learnerId).trim(), storedName, role });
+        }
+    });
+    return { resolved, pending };
+};
+
+/** Sanitised people list from a draft. Name order: fresh profile → cached profile → stored name → pseudonym. Never an ID. */
+const draftToPeople = (draft: Pick<RosterDraft, 'resolved'>, profiles?: Map<string, CachedProfile>): Person[] => {
+    const members: Person[] = Array.from(draft.resolved.entries()).map(([uid, info]) => {
+        const prof = profiles?.get(uid) || profileCache.get(uid);
+        return {
+            uid,
+            fullName: safeName(prof?.name || info.storedName, uid),
+            role: info.role,
+            photoURL: prof?.photoURL,
+            bio: prof?.bio,
+            email: prof?.email,
+        };
+    });
+    members.sort((a, b) => collator.compare(a.fullName, b.fullName));
+    return members;
+};
+
+/** PHASE 2 — profile + idNumber lookups (names, avatars, bios, learners with no authUid). Runs in the background. */
+const enrichDraft = async (draft: RosterDraft, selfUid: string): Promise<Person[]> => {
+    const resolved = new Map(draft.resolved);
+
+    const [profilesA, idMap] = await Promise.all([
+        getProfiles(Array.from(resolved.keys())),
+        draft.pending.length > 0
+            ? resolveAuthUidsByIdNumbers(draft.pending.map(p => p.learnerId)).catch(err => {
+                console.warn('[CommunityHub] idNumber lookup failed:', err?.message);
+                return new Map<string, string>();
+            })
+            : Promise.resolve(new Map<string, string>())
+    ]);
+
+    const extraUids: string[] = [];
+    draft.pending.forEach(p => {
+        const uid = idMap.get(p.learnerId);
+        if (uid && uid !== selfUid && !resolved.has(uid)) {
+            resolved.set(uid, { storedName: p.storedName, role: p.role });
+            extraUids.push(uid);
+        }
+    });
+    const profilesB = extraUids.length > 0 ? await getProfiles(extraUids) : new Map<string, CachedProfile>();
+
+    return draftToPeople({ resolved }, new Map([...profilesA, ...profilesB]));
+};
+
+const loadStaff = async (cohortId: string): Promise<Person[]> => {
+    const snap = await getDoc(doc(db, 'cohorts', cohortId));
+    if (!snap.exists()) return [];
+    const c = snap.data();
+    const ids = [c.facilitatorId, c.assessorId, c.moderatorId].filter(Boolean) as string[];
+    if (ids.length === 0) return [];
+    const profiles = await getProfiles(ids);
+    const roleFor = (id: string) =>
+        id === c.facilitatorId ? 'facilitator' : id === c.assessorId ? 'assessor' : 'moderator';
+    return ids
+        .filter(id => profiles.has(id))
+        .map(id => {
+            const p = profiles.get(id)!;
+            return {
+                uid: id,
+                fullName: safeName(p.name || 'Staff Member', id),
+                role: p.role || roleFor(id),
+                photoURL: p.photoURL,
+                bio: p.bio,
+                email: p.email,
+            };
+        });
+};
+
+/* ============================================================
+   GENERAL HELPERS
+   ============================================================ */
+
 const formatBytes = (bytes: number): string => {
-    if (bytes === 0) return '0 Bytes';
+    if (!bytes) return '0 Bytes';
     const k = 1024;
     const sizes = ['Bytes', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 };
 
-// Helper: Extract URLs cleanly without trailing punctuation, ignoring code blocks
-const extractUrls = (text: string): string[] => {
-    if (!text) return [];
-    const stripped = text.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*?`/g, '');
-    const urlRegex = /(https?:\/\/[^\s]+)/g;
-    const matches = stripped.match(urlRegex);
-    if (!matches) return [];
-    return Array.from(new Set(matches.map((url) => url.replace(/[.,;:!?)]+$/, ''))));
+const timeFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const formatTime = (ms: number): string => timeFmt.format(new Date(ms));
+
+const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+const formatDayLabel = (ms: number): string => {
+    const d = new Date(ms);
+    const today = new Date();
+    const yesterday = new Date();
+    yesterday.setDate(today.getDate() - 1);
+    if (d.toDateString() === today.toDateString()) return 'Today';
+    if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
+    return dayFmt.format(d);
 };
 
-// Preserves line breaks and formats @Mentions into badges outside of code blocks
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
+const QUICK_REACTIONS = ['👍', '❤️', '😂'];
+
+/** "You, Alice and 2 others" — current user always listed first. */
+const joinNames = (names: string[]): string => {
+    if (names.length <= 1) return names[0] || '';
+    if (names.length <= 3) return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+    const rest = names.length - 3;
+    return `${names.slice(0, 3).join(', ')} and ${rest} other${rest > 1 ? 's' : ''}`;
+};
+
+const extractUrls = (text: string): string[] => {
+    if (!text || !text.includes('http')) return [];
+    const stripped = text.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*?`/g, '');
+    const matches = stripped.match(/(https?:\/\/[^\s]+)/g);
+    if (!matches) return [];
+    return Array.from(new Set(matches.map(url => url.replace(/[.,;:!?)]+$/, ''))));
+};
+
+/** True when the message text is nothing more than raw URL(s) and whitespace. */
+const isLinkOnlyMessage = (text: string, urls: string[]): boolean => {
+    if (!text || urls.length === 0) return false;
+    let remainder = text.trim();
+    urls.forEach(u => {
+        remainder = remainder.split(u).join('');
+    });
+    return remainder.replace(/[\s,;|]+/g, '').length === 0;
+};
+
+/** Shortens long raw URLs in prose (e.g. "id5.cloud.huawei.com/CAS/portal/…") while keeping full href. */
+const formatShortUrlLabel = (rawUrl: string, maxLen = 46): string => {
+    if (rawUrl.length <= maxLen) return rawUrl;
+    try {
+        const u = new URL(rawUrl);
+        const clean = `${u.hostname.replace(/^www\./, '')}${u.pathname === '/' ? '' : u.pathname}`;
+        return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : `${clean}…`;
+    } catch {
+        return `${rawUrl.slice(0, maxLen - 1)}…`;
+    }
+};
+
+const linkPreviewCache = new Map<string, LinkPreviewData | null>();
+const linkPreviewInflight = new Map<string, Promise<LinkPreviewData | null>>();
+
+const buildFallbackPreview = (rawUrl: string): LinkPreviewData | null => {
+    if (!isSafeHttpUrl(rawUrl)) return null;
+    try {
+        const u = new URL(rawUrl);
+        const host = u.hostname.replace(/^www\./, '');
+        const favicon = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=128`;
+
+        // Rich instant preview for YouTube URLs without waiting on external metadata
+        const ytMatch =
+            u.hostname.includes('youtube.com')
+                ? u.searchParams.get('v')
+                : u.hostname === 'youtu.be'
+                    ? u.pathname.slice(1).split('/')[0]
+                    : null;
+        if (ytMatch) {
+            return {
+                url: rawUrl,
+                title: 'YouTube Video',
+                description: rawUrl,
+                image: `https://img.youtube.com/vi/${ytMatch}/hqdefault.jpg`,
+                siteName: 'YouTube',
+                favicon,
+            };
+        }
+
+        const pathLabel = u.pathname && u.pathname !== '/' ? decodeURIComponent(u.pathname) : '';
+        return {
+            url: rawUrl,
+            title: pathLabel ? `${host}${pathLabel}` : host,
+            siteName: host,
+            favicon,
+        };
+    } catch {
+        return null;
+    }
+};
+
+const fetchLinkPreview = async (rawUrl: string): Promise<LinkPreviewData | null> => {
+    if (!isSafeHttpUrl(rawUrl)) return null;
+    if (linkPreviewCache.has(rawUrl)) return linkPreviewCache.get(rawUrl) ?? null;
+    if (linkPreviewInflight.has(rawUrl)) return linkPreviewInflight.get(rawUrl)!;
+
+    const task = (async (): Promise<LinkPreviewData | null> => {
+        const fallback = buildFallbackPreview(rawUrl);
+        try {
+            const res = await withTimeout(
+                fetch(`https://api.microlink.io/?url=${encodeURIComponent(rawUrl)}`),
+                6500
+            );
+            if (!res.ok) {
+                linkPreviewCache.set(rawUrl, fallback);
+                return fallback;
+            }
+            const json = await res.json();
+            const d = json?.data;
+            if (!d || (!d.title && !d.description && !d.image?.url)) {
+                linkPreviewCache.set(rawUrl, fallback);
+                return fallback;
+            }
+            const imgUrl = isSafeHttpUrl(d.image?.url) ? d.image.url : fallback?.image;
+            const logoUrl = isSafeHttpUrl(d.logo?.url) ? d.logo.url : fallback?.favicon;
+            const preview: LinkPreviewData = {
+                url: rawUrl,
+                title: String(d.title || fallback?.title || rawUrl).slice(0, 140),
+                description: d.description ? String(d.description).slice(0, 220) : undefined,
+                image: imgUrl,
+                siteName: String(d.publisher || fallback?.siteName || '').slice(0, 60),
+                favicon: logoUrl,
+            };
+            linkPreviewCache.set(rawUrl, preview);
+            return preview;
+        } catch {
+            linkPreviewCache.set(rawUrl, fallback);
+            return fallback;
+        } finally {
+            linkPreviewInflight.delete(rawUrl);
+        }
+    })();
+
+    linkPreviewInflight.set(rawUrl, task);
+    return task;
+};
+
+const toMs = (createdAt: any): number => {
+    if (!createdAt) return Date.now();
+    if (typeof createdAt.toMillis === 'function') return createdAt.toMillis();
+    if (createdAt.seconds) return createdAt.seconds * 1000;
+    const parsed = new Date(createdAt).getTime();
+    return isNaN(parsed) ? 0 : parsed;
+};
+const getMsgTimeMs = (msg: ChatMessage): number => toMs(msg.createdAt);
+
 const formatChatText = (text: string, knownNames: string[] = []): string => {
     if (!text) return '';
     const parts = text.split(/(```[\s\S]*?```)/g);
-    return parts
-        .map((part) => {
-            if (part.startsWith('```')) return part;
-            let formatted = part.replace(/\n/g, '  \n');
-
-            if (knownNames.length > 0) {
-                knownNames.forEach((name) => {
-                    if (!name.trim()) return;
-                    const escaped = name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    const regex = new RegExp(`@${escaped}(?![\\w])`, 'g');
-                    formatted = formatted.replace(regex, `[@${name.trim()}](#mention)`);
-                });
-            }
-            return formatted;
-        })
-        .join('');
+    return parts.map(part => {
+        if (part.startsWith('```')) return part;
+        let formatted = part.replace(/\n/g, '  \n');
+        knownNames.forEach(name => {
+            const n = name.trim();
+            if (!n) return;
+            const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            formatted = formatted.replace(new RegExp(`@${escaped}(?![\\w])`, 'g'), `[@${n}](#mention)`);
+        });
+        return formatted;
+    }).join('');
 };
 
-// ============================================================================
-// SKELETON LOADERS
-// ============================================================================
+const initials = (name: string): string =>
+    name.split(/\s+/).filter(Boolean).slice(0, 2).map(s => s[0]?.toUpperCase() || '').join('') || '?';
 
-const SkeletonStylesInjector: React.FC = () => (
+const sanitizeFileName = (name: string): string => name.replace(/[^\w.\-]+/g, '_').slice(-120);
+
+const sameSet = (a: Set<string>, b: Set<string>): boolean => {
+    if (a.size !== b.size) return false;
+    for (const v of a) if (!b.has(v)) return false;
+    return true;
+};
+
+const serializePre = (el: HTMLElement): string => {
+    let out = '';
+    el.childNodes.forEach(n => {
+        if (n.nodeType === Node.TEXT_NODE) {
+            out += (n.textContent || '').replace(/\u00A0/g, ' ');
+        } else if (n.nodeType === Node.ELEMENT_NODE) {
+            const c = n as HTMLElement;
+            if (c.tagName === 'BR') out += '\n';
+            else if (c.tagName === 'DIV' || c.tagName === 'P') out += serializePre(c) + '\n';
+            else out += (c.textContent || '').replace(/\u00A0/g, ' ');
+        }
+    });
+    return out.replace(/\n+$/, '');
+};
+
+const htmlToMarkdown = (root: HTMLElement): string => {
+    const walk = (node: Node): string => {
+        if (node.nodeType === Node.TEXT_NODE) return (node.textContent || '').replace(/\u00A0/g, ' ');
+        if (node.nodeType !== Node.ELEMENT_NODE) return '';
+        const el = node as HTMLElement;
+        const tag = el.tagName.toLowerCase();
+
+        if (tag === 'ul') {
+            const items = Array.from(el.children)
+                .filter(c => c.tagName.toLowerCase() === 'li')
+                .map(li => `- ${Array.from(li.childNodes).map(walk).join('').trim()}`);
+            return '\n' + items.join('\n') + '\n';
+        }
+        if (tag === 'ol') {
+            const items = Array.from(el.children)
+                .filter(c => c.tagName.toLowerCase() === 'li')
+                .map((li, idx) => `${idx + 1}. ${Array.from(li.childNodes).map(walk).join('').trim()}`);
+            return '\n' + items.join('\n') + '\n';
+        }
+        if (tag === 'blockquote') {
+            const lines = Array.from(el.childNodes).map(walk).join('').trim().split('\n');
+            return '\n' + lines.map(l => `> ${l}`).join('\n') + '\n';
+        }
+        if (tag === 'a') {
+            const href = el.getAttribute('href') || '';
+            const label = Array.from(el.childNodes).map(walk).join('').trim() || href;
+            return isSafeHttpUrl(href) ? `[${label}](${href})` : label;
+        }
+
+        const inner = Array.from(el.childNodes).map(walk).join('');
+        if (tag === 'br') return '\n';
+        if (tag === 'strong' || tag === 'b') return inner.trim() ? `**${inner}**` : inner;
+        if (tag === 'em' || tag === 'i') return inner.trim() ? `*${inner}*` : inner;
+        if (tag === 's' || tag === 'strike' || tag === 'del') return inner.trim() ? `~~${inner}~~` : inner;
+        if (tag === 'code') return inner.trim() ? `\`${inner}\`` : inner;
+        if (tag === 'pre') return '\n```\n' + serializePre(el) + '\n```\n';
+        if (tag === 'div' || tag === 'p') return inner + '\n';
+        return inner;
+    };
+    return Array.from(root.childNodes).map(walk).join('').replace(/\n{3,}/g, '\n\n').trim();
+};
+
+/* ============================================================
+   URL STATE (deep links: ?cohort=&channel=&dm=&q=)
+   ============================================================ */
+
+interface HubUrlState { cohort: string; channel: string; dm: string; q: string }
+
+const readHubUrlState = (): HubUrlState => {
+    const empty: HubUrlState = { cohort: '', channel: '', dm: '', q: '' };
+    if (typeof window === 'undefined') return empty;
+    try {
+        const sp = new URLSearchParams(window.location.search);
+        return {
+            cohort: sp.get('cohort')?.trim() || '',
+            channel: sp.get('channel')?.trim() || '',
+            dm: sp.get('dm')?.trim() || '',
+            q: sp.get('q')?.trim().slice(0, 60) || '',
+        };
+    } catch { return empty; }
+};
+
+const writeHubUrlParams = (patch: Partial<HubUrlState>): void => {
+    if (typeof window === 'undefined') return;
+    try {
+        const url = new URL(window.location.href);
+        (Object.keys(patch) as Array<keyof HubUrlState>).forEach(key => {
+            const value = (patch[key] || '').trim();
+            if (value) url.searchParams.set(key, value);
+            else url.searchParams.delete(key);
+        });
+        window.history.replaceState(null, '', url.toString());
+    } catch { /* ignore */ }
+};
+
+/* ============================================================
+   STYLES
+   Everything is built from the shared --mlab-* tokens and the
+   LearnerFormModal (.lfm-*) component classes. Hub-specific
+   classes (.hub-*) only add what the modal system doesn't have.
+   ============================================================ */
+
+const HubStyles: React.FC = memo(() => (
     <style>{`
-    @keyframes mlab-skeleton-shimmer {
-      0% { background-position: 200% 0; }
-      100% { background-position: -200% 0; }
-    }
-    .mlab-skeleton {
-      background: linear-gradient(90deg, #e2e8f0 0%, #f1f5f9 50%, #e2e8f0 100%);
-      background-size: 200% 100%;
-      animation: mlab-skeleton-shimmer 1.4s ease-in-out infinite;
-    }
-    .mlab-skeleton--dark {
-      background: linear-gradient(90deg, #1e293b 0%, #334155 50%, #1e293b 100%);
-      background-size: 200% 100%;
-      animation: mlab-skeleton-shimmer 1.4s ease-in-out infinite;
-    }
-    @keyframes mlab-fade-in {
-      from { opacity: 0; transform: translateY(2px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    .mlab-fade-in { animation: mlab-fade-in 0.25s ease-out; }
-  `}</style>
-);
+        /* ── motion ── */
+        @keyframes mlab-skeleton-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+        .mlab-skeleton { background: linear-gradient(90deg, var(--mlab-border) 0%, var(--mlab-bg) 50%, var(--mlab-border) 100%); background-size: 200% 100%; animation: mlab-skeleton-shimmer 1.4s ease-in-out infinite; border-radius: 0; }
+        @keyframes mlab-fade-in { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
+        .mlab-fade-in { animation: mlab-fade-in 0.2s ease-out; }
+        @media (prefers-reduced-motion: reduce) { .mlab-skeleton, .mlab-fade-in, .lfm-spin { animation: none !important; } }
+
+        /* ── focus + input guard (background-COLOR only so the .lfm-select arrow survives) ── */
+        .mlab-hub-input { background-color: var(--mlab-white) !important; color: var(--mlab-blue) !important; }
+        .mlab-hub-input::placeholder { color: var(--mlab-grey-lt) !important; opacity: 1; }
+        .mlab-snippet-code { background-color: #0d1117 !important; color: #e6edf3 !important; font-family: Consolas, Monaco, monospace; resize: vertical; }
+        .mlab-snippet-code::placeholder { color: #8b949e !important; opacity: 1; }
+        .mlab-hub-root button:focus-visible, .mlab-hub-root select:focus-visible, .mlab-hub-root [contenteditable="true"]:focus-visible { outline: 2px solid var(--mlab-green); outline-offset: 1px; }
+        .mlab-hub-root .lfm-btn { gap: 0.4rem; }
+
+        /* ── extra button variants (same language as .lfm-btn) ── */
+        .lfm-btn--green { background: var(--mlab-green); color: var(--mlab-blue); }
+        .lfm-btn--green:hover:not(:disabled) { background: var(--mlab-green-dark); }
+        .lfm-btn--sm { padding: 0.4rem 0.8rem; font-size: 0.66rem; }
+        .lfm-btn--block { width: 100%; justify-content: center; }
+
+        /* ── title bars (re-use the .lfm-header look at a smaller size) ── */
+        .hub-bar { padding: 0.6rem 1.1rem; min-height: 50px; gap: 0.75rem; }
+        .hub-bar .lfm-header__title { font-size: 0.85rem; min-width: 0; }
+        .hub-bar-actions { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; justify-content: flex-end; }
+
+        /* ── header chips + cohort select ── */
+        .hub-chip { display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-family: var(--font-heading); font-size: 0.68rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; padding: 6px 10px; border: 1px solid rgba(255,255,255,0.25); background: rgba(255,255,255,0.08); color: var(--mlab-white); }
+        .hub-chip svg { color: var(--mlab-green); }
+        .hub-chip--green { color: var(--mlab-green); }
+        .hub-cohort { display: inline-flex; align-items: center; gap: 8px; background: var(--mlab-white); border: 2px solid var(--mlab-blue); padding: 0 0 0 10px; font-family: var(--font-heading); font-size: 0.64rem; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--mlab-grey); margin: 0; }
+        .hub-cohort select { border: none; border-radius: 0; font-family: var(--font-heading); font-weight: 700; font-size: 0.78rem; letter-spacing: 0.04em; color: var(--mlab-blue); padding: 0.4rem 1.8rem 0.4rem 0.25rem; cursor: pointer; max-width: 260px; appearance: none; outline: none; }
+
+        /* ── sidebar nav rows (channels + DMs) ── */
+        .hub-nav-item { width: 100%; display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0.6rem; margin-bottom: 2px; border: none; border-left: 4px solid transparent; background: transparent; color: var(--mlab-blue); font-family: var(--font-body); font-size: 0.82rem; cursor: pointer; text-align: left; border-radius: 0; transition: background 0.15s; }
+        .hub-nav-item:hover { background: var(--mlab-light-blue); }
+        .hub-nav-item.unread { font-weight: 700; }
+        .hub-nav-item.active { background: var(--mlab-blue); color: var(--mlab-white); border-left-color: var(--mlab-green); font-weight: 700; }
+        .hub-nav-item.active svg { color: var(--mlab-green); }
+        .hub-nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .hub-dm-row { padding: 0.3rem 0.6rem; cursor: default; }
+        .hub-dm-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; background: none; border: none; padding: 0; cursor: pointer; color: inherit; text-align: left; font: inherit; }
+        .hub-dm-info { background: none; border: none; padding: 3px; cursor: pointer; color: var(--mlab-grey); display: flex; flex-shrink: 0; }
+        .hub-nav-item.active .hub-dm-info { color: rgba(255,255,255,0.75); }
+        .hub-badge { background: var(--mlab-red); color: #fff; font-family: var(--font-heading); font-size: 0.6rem; font-weight: 700; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 0; }
+        .hub-add-btn { background: var(--mlab-green); border: none; padding: 2px 5px; cursor: pointer; color: var(--mlab-blue); display: flex; border-radius: 0; }
+        .hub-add-btn:hover { background: var(--mlab-green-dark); }
+        .hub-search { position: relative; margin-bottom: 0.6rem; }
+        .hub-search svg { position: absolute; left: 8px; top: 50%; transform: translateY(-50%); color: var(--mlab-grey); pointer-events: none; }
+        .hub-search input { padding-left: 26px; font-size: 0.78rem; }
+
+        /* ── avatars + presence ── */
+        .hub-avatar { position: relative; display: flex; align-items: center; justify-content: center; flex-shrink: 0; overflow: hidden; border-radius: 0; background: var(--mlab-light-blue); color: var(--mlab-blue); border: 1px solid var(--mlab-blue); font-family: var(--font-heading); font-weight: 700; letter-spacing: 0.06em; padding: 0; }
+        .hub-avatar--own { background: var(--mlab-blue); color: var(--mlab-green); }
+        .hub-avatar img { width: 100%; height: 100%; object-fit: cover; }
+        .hub-presence { position: absolute; right: 0; bottom: 0; width: 7px; height: 7px; border: 1px solid var(--mlab-white); background: var(--mlab-grey-lt); }
+        .hub-presence.on { background: var(--mlab-green); }
+        .hub-nav-item.active .hub-avatar { background: rgba(255,255,255,0.12); color: var(--mlab-green); border-color: var(--mlab-green); }
+
+        /* ── role tags ── */
+        .hub-tag { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: 0; font-family: var(--font-heading); font-size: 0.62rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; border: 1px solid var(--mlab-border); background: var(--mlab-bg); color: var(--mlab-grey); }
+        .hub-tag--facilitator { background: var(--mlab-light-blue); color: var(--mlab-blue); border-color: var(--mlab-blue); }
+        .hub-tag--assessor { background: var(--mlab-green-bg); color: var(--mlab-blue); border-color: var(--mlab-green); }
+        .hub-tag--admin { background: #fef2f2; color: #991b1b; border-color: var(--mlab-red); }
+
+        /* ── messages ── */
+        .hub-msg-row { display: flex; gap: 14px; align-items: flex-end; padding: 6px 0; position: relative; }
+        .hub-msg-row--own { flex-direction: row-reverse; }
+        .hub-msg-col { display: flex; flex-direction: column; gap: 4px; max-width: 82%; min-width: 0; align-items: flex-start; }
+        .hub-msg-row--own .hub-msg-col { align-items: flex-end; }
+        .hub-msg-head { display: flex; gap: 8px; align-items: center; }
+        .hub-msg-row--own .hub-msg-head { flex-direction: row-reverse; }
+        .hub-name-btn { background: none; border: none; padding: 0; cursor: pointer; font-family: var(--font-heading); font-size: 0.76rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--mlab-blue); }
+        .hub-name-btn:hover { text-decoration: underline; }
+        .hub-time { font-size: 0.65rem; color: var(--mlab-grey-lt); }
+        .hub-bubble { position: relative; background: var(--mlab-bg); border: 1px solid var(--mlab-border); border-left: 4px solid var(--mlab-blue); padding: 8px 12px; font-size: 0.85rem; color: var(--mlab-blue); max-width: 100%; overflow-wrap: anywhere; }
+        .hub-bubble--own { background: var(--mlab-light-blue); border-left: 1px solid var(--mlab-border); border-right: 4px solid var(--mlab-green); }
+        .hub-meta { font-size: 0.68rem; color: var(--mlab-grey); margin-bottom: 4px; display: flex; align-items: center; gap: 4px; }
+        .hub-quote { border-left: 3px solid var(--mlab-green); background: var(--mlab-green-bg); padding: 4px 8px; margin-bottom: 6px; font-size: 0.72rem; color: var(--mlab-grey); }
+        .hub-quote strong { color: var(--mlab-blue); }
+        .hub-chip-link { display: flex; align-items: center; gap: 6px; font-size: 0.72rem; color: var(--mlab-blue); background: var(--mlab-white); border: 1px solid var(--mlab-border); border-left: 3px solid var(--mlab-green); padding: 4px 8px; text-decoration: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+        .hub-chip-link:hover { background: var(--mlab-light-blue); }
+
+        /* ── Slack-style live URL unfurl card ── */
+        .hub-unfurl { display: flex; align-items: stretch; justify-content: space-between; gap: 12px; background: var(--mlab-white); border: 1px solid var(--mlab-border); border-left: 4px solid var(--mlab-green); border-radius: 8px; padding: 8px 12px; margin-top: 6px; max-width: 460px; box-shadow: 0 1px 3px rgba(5,46,58,0.06); animation: hub-pop-sm 0.18s cubic-bezier(.2,.8,.2,1) both; }
+        .hub-unfurl-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+        .hub-unfurl-site { display: flex; align-items: center; gap: 6px; font-family: var(--font-heading); font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--mlab-grey); }
+        .hub-unfurl-dismiss { margin-left: auto; background: none; border: none; color: var(--mlab-grey); cursor: pointer; padding: 2px; display: flex; border-radius: 4px; }
+        .hub-unfurl-dismiss:hover { background: var(--mlab-light-blue); color: var(--mlab-blue); }
+        .hub-unfurl-title { font-size: 0.83rem; font-weight: 700; color: #0369a1 !important; text-decoration: none; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+        .hub-unfurl-title:hover { text-decoration: underline; }
+        .hub-unfurl-desc { margin: 0; font-size: 0.76rem; line-height: 1.4; color: var(--mlab-grey) !important; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+        .hub-unfurl-media { margin-top: 6px; display: block; border-radius: 6px; overflow: hidden; border: 1px solid var(--mlab-border); max-height: 190px; }
+        .hub-unfurl-media img { width: 100%; height: 100%; max-height: 190px; object-fit: cover; display: block; }
+        .hub-unfurl-thumb { width: 72px; height: 56px; flex-shrink: 0; border-radius: 6px; overflow: hidden; border: 1px solid var(--mlab-border); align-self: center; }
+        .hub-unfurl-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .hub-unfurl-logo { width: 52px; height: 52px; flex-shrink: 0; border-radius: 8px; border: 1px solid var(--mlab-border); background: var(--mlab-bg); display: flex; align-items: center; justify-content: center; padding: 8px; align-self: center; transition: transform 0.15s, border-color 0.15s; }
+        .hub-unfurl-logo:hover { transform: scale(1.04); border-color: var(--mlab-green); }
+        .hub-unfurl-logo img { width: 100%; height: 100%; object-fit: contain; display: block; }
+        .hub-file { display: flex; align-items: center; gap: 8px; background: var(--mlab-white); border: 1px solid var(--mlab-border); border-left: 3px solid var(--mlab-green); padding: 6px 10px; font-size: 0.75rem; color: var(--mlab-blue); }
+        .hub-file button { background: none; border: none; cursor: pointer; color: var(--mlab-blue); font-weight: 700; text-align: left; padding: 0; font-family: var(--font-body); }
+        .hub-file a { color: var(--mlab-blue); display: flex; }
+        .hub-file-size { color: var(--mlab-grey-lt); }
+        .hub-hover-bar { position: absolute; top: -16px; display: flex; gap: 2px; background: var(--mlab-white); border: 2px solid var(--mlab-blue); padding: 2px; z-index: 5; }
+        .hub-hover-bar button { background: none; border: none; cursor: pointer; color: var(--mlab-blue); padding: 2px 4px; font-size: 0.9rem; display: flex; align-items: center; }
+        .hub-hover-bar button:hover { background: var(--mlab-light-blue); }
+        .hub-reaction { background: var(--mlab-white); color: var(--mlab-blue); border: 1px solid var(--mlab-border); padding: 1px 8px; font-size: 0.72rem; cursor: pointer; border-radius: 0; }
+        .hub-reaction.mine { background: var(--mlab-green-bg); border-color: var(--mlab-green); }
+        .hub-divider-new { display: flex; align-items: center; gap: 10px; margin: 10px 0; color: var(--mlab-red); font-family: var(--font-heading); font-size: 0.66rem; font-weight: 700; letter-spacing: 0.16em; }
+        .hub-divider-new::before, .hub-divider-new::after { content: ""; flex: 1; height: 2px; background: var(--mlab-red); opacity: 0.35; }
+        .hub-float-btn { position: absolute; left: 50%; transform: translateX(-50%); z-index: 6; background: var(--mlab-blue); color: var(--mlab-white); border: 1px solid var(--mlab-green); padding: 4px 12px; font-family: var(--font-heading); font-size: 0.66rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; cursor: pointer; display: flex; align-items: center; gap: 4px; border-radius: 0; }
+        .hub-float-btn svg { color: var(--mlab-green); }
+        .hub-empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: var(--mlab-grey); gap: 0.5rem; }
+        .hub-empty-icon { width: 60px; height: 60px; background: var(--mlab-light-blue); border: 2px solid var(--mlab-blue); border-bottom: 4px solid var(--mlab-green); display: flex; align-items: center; justify-content: center; color: var(--mlab-blue); }
+        .hub-empty strong { font-family: var(--font-heading); letter-spacing: 0.08em; text-transform: uppercase; font-size: 0.95rem; color: var(--mlab-blue); }
+        .hub-empty span { font-size: 0.8rem; }
+
+        /* ── composer ── */
+        .hub-composer { border-top: 2px solid var(--mlab-border); padding: 0.9rem 1.25rem; background: var(--mlab-bg); position: relative; flex-shrink: 0; }
+        .hub-editor-frame { border: 2px solid var(--mlab-blue); background: var(--mlab-white); position: relative; }
+        .hub-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 4px 8px; background: var(--mlab-bg); border-bottom: 1px solid var(--mlab-border); }
+        .hub-toolbar-sep { width: 1px; height: 16px; background: var(--mlab-border); margin: 0 4px; }
+        .hub-tool { background: none; border: none; padding: 4px 6px; cursor: pointer; color: var(--mlab-blue); display: inline-flex; align-items: center; border-radius: 0; transition: background 0.15s; }
+        .hub-tool:hover:not(:disabled) { background: var(--mlab-light-blue); }
+        .hub-tool.active { background: var(--mlab-blue); color: var(--mlab-green); }
+        .hub-tool:disabled { opacity: 0.4; cursor: not-allowed; }
+        .hub-editor-row { display: flex; align-items: flex-end; gap: 8px; padding: 8px 10px; }
+        .hub-hint { text-align: right; font-size: 0.65rem; color: var(--mlab-grey); margin-top: 6px; }
+        .hub-popover { background: var(--mlab-white); border: 2px solid var(--mlab-blue); box-shadow: 0 6px 20px rgba(5,46,58,0.18); z-index: 30; }
+        .hub-popover-item { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: none; background: var(--mlab-white); color: var(--mlab-blue); cursor: pointer; text-align: left; font-size: 0.82rem; font-family: var(--font-body); border-left: 4px solid transparent; }
+        .hub-popover-item.active, .hub-popover-item:hover { background: var(--mlab-light-blue); border-left-color: var(--mlab-green); }
+        .hub-emoji-btn { background: none; border: none; cursor: pointer; font-size: 1.05rem; padding: 3px 5px; }
+        .hub-emoji-btn:hover { background: var(--mlab-light-blue); }
+
+        /* ── lists inside modals ── */
+        .hub-member-row { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.6rem 0.85rem; background: var(--mlab-bg); border: 1px solid var(--mlab-border); border-left: 4px solid var(--mlab-green); margin-bottom: 8px; }
+        .hub-member-name { font-size: 0.85rem; font-weight: 700; color: var(--mlab-blue); }
+        .hub-member-role { font-family: var(--font-heading); font-size: 0.62rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--mlab-grey); }
+        .hub-list-btn { width: 100%; display: flex; align-items: center; gap: 8px; padding: 0.65rem 0.85rem; border: 1px solid var(--mlab-border); border-left: 4px solid var(--mlab-green); background: var(--mlab-bg); color: var(--mlab-blue); font-weight: 700; cursor: pointer; margin-bottom: 6px; font-size: 0.85rem; text-align: left; border-radius: 0; }
+        .hub-list-btn:hover { background: var(--mlab-light-blue); }
+        .hub-pick-panel { max-height: 220px; overflow-y: auto; border: 1px solid var(--mlab-border); background: var(--mlab-bg); padding: 0.5rem; }
+
+        /* ── profile drawer ── */
+        .hub-drawer { width: 300px; flex-shrink: 0; border-left: 2px solid var(--mlab-blue); background: var(--mlab-white); display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+        .hub-drawer-body { flex: 1; overflow-y: auto; padding: 1.25rem; display: flex; flex-direction: column; gap: 1.1rem; }
+        .hub-drawer-label { font-family: var(--font-heading); font-size: 0.64rem; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--mlab-grey); }
+
+        /* ── markdown inside bubbles ── */
+        .mlab-md, .mlab-md p, .mlab-md li, .mlab-md ul, .mlab-md ol,
+        .mlab-md h1, .mlab-md h2, .mlab-md h3, .mlab-md h4, .mlab-md h5, .mlab-md h6,
+        .mlab-md blockquote, .mlab-md strong, .mlab-md em, .mlab-md del, .mlab-md td, .mlab-md th { color: var(--mlab-blue) !important; }
+        .mlab-md ul, .mlab-md ol { padding-left: 22px !important; margin: 4px 0 !important; }
+        .mlab-md blockquote { border-left: 3px solid var(--mlab-green) !important; background: var(--mlab-green-bg) !important; color: var(--mlab-grey) !important; margin: 4px 0 !important; padding: 2px 10px !important; }
+        .mlab-md code { background: var(--mlab-light-blue) !important; color: var(--mlab-blue) !important; padding: 1px 5px !important; border-radius: 0 !important; }
+        .mlab-md a { color: #0369a1 !important; }
+        .mlab-md hr { border: none !important; border-top: 1px solid var(--mlab-border) !important; }
+        .mlab-md table { border-collapse: collapse !important; margin: 6px 0 !important; }
+        .mlab-md th, .mlab-md td { border: 1px solid var(--mlab-border) !important; padding: 4px 8px !important; }
+        .mlab-md th { background: var(--mlab-light-blue) !important; }
+        .mlab-md img { max-width: 100% !important; height: auto !important; }
+        .hub-mention { background: var(--mlab-light-blue); color: var(--mlab-blue); border-bottom: 2px solid var(--mlab-green); padding: 0 4px; font-weight: 700; }
+
+        /* ── code blocks (dark surface, mLab frame) ── */
+        .mlab-codeblock { background: #0d1117 !important; border: 1px solid #30363d; border-left: 4px solid var(--mlab-green); margin: 8px 0; width: 100%; text-align: left; overflow: hidden; border-radius: 0; }
+        .mlab-codeblock pre, .mlab-codeblock code { background: #0d1117 !important; color: #c9d1d9 !important; }
+        .mlab-cb-bar { background: #161b22 !important; color: #8b949e !important; display: flex; justify-content: space-between; align-items: center; padding: 6px 12px; font-family: var(--font-heading); font-size: 0.66rem; letter-spacing: 0.1em; text-transform: uppercase; }
+        .mlab-cb-bar--top { border-bottom: 1px solid #30363d; }
+        .mlab-cb-bar--bottom { border-top: 1px solid #30363d; justify-content: center; }
+        .hub-code-btn { background: rgba(255,255,255,0.08); border: none; color: #c9d1d9; cursor: pointer; font-family: var(--font-heading); font-size: 0.62rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; padding: 3px 8px; display: flex; align-items: center; gap: 4px; border-radius: 0; }
+        .hub-code-btn:hover { background: rgba(255,255,255,0.16); }
+        .hub-code-btn.ok { background: #238636; color: #fff; }
+        .hub-code-link { background: transparent; border: none; color: #58a6ff; cursor: pointer; font-family: var(--font-heading); font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; display: flex; align-items: center; gap: 5px; }
+
+        /* ── WYSIWYG composer editor ── */
+        .mlab-composer-editor { background: var(--mlab-white) !important; color: var(--mlab-blue) !important; font-family: var(--font-body); flex: 1 1 auto !important; min-width: 0; min-height: 22px; max-height: 120px; overflow-y: auto; outline: none; white-space: pre-wrap; word-break: break-word; font-size: 0.88rem; line-height: 1.45; }
+        .mlab-composer-editor:empty::before { content: attr(data-placeholder); color: var(--mlab-grey-lt); pointer-events: none; }
+        .mlab-composer-editor[contenteditable="false"] { cursor: not-allowed; opacity: 0.6; }
+        .mlab-composer-editor code { background: var(--mlab-light-blue); padding: 1px 5px; border-radius: 0; font-family: Consolas, Monaco, monospace; font-size: 0.85em; }
+        .mlab-composer-editor pre { background: #0d1117 !important; color: #e6edf3 !important; font-family: Consolas, Monaco, "Courier New", monospace; font-size: 0.8rem; line-height: 1.4; padding: 8px 10px; border-radius: 0; border-left: 4px solid var(--mlab-green); margin: 4px 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+        .mlab-composer-editor ul, .mlab-composer-editor ol { padding-left: 22px; margin: 4px 0; }
+        .mlab-composer-editor ul { list-style-type: disc; }
+        .mlab-composer-editor ol { list-style-type: decimal; }
+        .mlab-composer-editor blockquote { border-left: 3px solid var(--mlab-green); background: var(--mlab-green-bg); padding: 3px 10px; margin: 4px 0; color: var(--mlab-blue); }
+        .mlab-composer-editor a { color: #0369a1; text-decoration: underline; }
+
+        /* ═══════════════════════════════════════════════════════════
+           SOFT-CORNER + MOTION LAYER
+           Same tokens, same Oswald/Trebuchet language and blue/green
+           accents — corners are now gently rounded and everything
+           eases instead of snapping. Scoped to the hub + its modals so
+           LearnerFormModal elsewhere is untouched.
+           ═══════════════════════════════════════════════════════════ */
+        @keyframes hub-fade { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes hub-pop { from { opacity: 0; transform: translateY(10px) scale(0.97); } to { opacity: 1; transform: none; } }
+        @keyframes hub-pop-sm { from { opacity: 0; transform: translateY(4px) scale(0.96); } to { opacity: 1; transform: none; } }
+        @keyframes hub-slide-in { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+        @keyframes hub-msg-in { from { opacity: 0; transform: translate(-10px, 6px); } to { opacity: 1; transform: none; } }
+        @keyframes hub-msg-in-r { from { opacity: 0; transform: translate(10px, 6px); } to { opacity: 1; transform: none; } }
+        @keyframes hub-badge-pop { 0% { transform: scale(0.4); } 70% { transform: scale(1.18); } 100% { transform: scale(1); } }
+        @keyframes hub-react-bump { 0% { transform: scale(1); } 40% { transform: scale(1.35); } 100% { transform: scale(1); } }
+        @media (prefers-reduced-motion: reduce) {
+            .mlab-hub-root *, .hub-modal-scope * { animation: none !important; transition: none !important; }
+        }
+
+        /* buttons + inputs */
+        .mlab-hub-root .lfm-btn, .hub-modal-scope .lfm-btn { border-radius: 6px; transition: background 0.15s, color 0.15s, border-color 0.15s, transform 0.12s cubic-bezier(.2,.8,.2,1), box-shadow 0.15s; }
+        .mlab-hub-root .lfm-btn:hover:not(:disabled), .hub-modal-scope .lfm-btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 3px 8px rgba(5,46,58,0.18); }
+        .mlab-hub-root .lfm-btn:active:not(:disabled), .hub-modal-scope .lfm-btn:active:not(:disabled) { transform: translateY(0) scale(0.98); box-shadow: none; }
+        .mlab-hub-root .lfm-input, .hub-modal-scope .lfm-input { border-radius: 6px; transition: border-color 0.15s, box-shadow 0.15s; }
+        .mlab-hub-root .lfm-input:focus, .hub-modal-scope .lfm-input:focus { box-shadow: 0 0 0 3px rgba(148,199,61,0.3); }
+        .mlab-hub-root .lfm-flags-panel, .hub-modal-scope .lfm-flags-panel { border-radius: 8px; }
+        .mlab-hub-root .lfm-error-banner, .hub-modal-scope .lfm-error-banner { border-radius: 8px; }
+        .mlab-hub-root .lfm-tab:first-child, .hub-modal-scope .lfm-tab:first-child { border-top-left-radius: 8px; }
+        .mlab-hub-root .lfm-tab:last-child, .hub-modal-scope .lfm-tab:last-child { border-top-right-radius: 8px; }
+        .mlab-skeleton { border-radius: 6px; }
+
+        /* modals */
+        .hub-modal-scope.lfm-overlay { animation: hub-fade 0.18s ease both; }
+        .hub-modal-scope .lfm-modal { border-radius: 14px; box-shadow: 0 24px 60px rgba(5,46,58,0.4); animation: hub-pop 0.24s cubic-bezier(.2,.8,.2,1) both; }
+        .hub-modal-scope .lfm-close-btn { border-radius: 6px; transition: background 0.15s, color 0.15s; }
+        .hub-modal-scope .lfm-close-btn:hover:not(:disabled) { background: rgba(255,255,255,0.12); }
+
+        /* workspace chrome */
+        .mlab-hub-root .hub-chip { border-radius: 6px; }
+        .mlab-hub-root .hub-cohort { border-radius: 8px; overflow: hidden; }
+        .mlab-hub-root .hub-add-btn { border-radius: 6px; transition: background 0.15s, transform 0.12s; }
+        .mlab-hub-root .hub-add-btn:hover { transform: rotate(90deg); }
+        .mlab-hub-root .hub-collapse { display: inline-flex; align-items: center; gap: 0.5rem; background: none; border: none; padding: 0; cursor: pointer; font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; }
+        .mlab-hub-root .hub-collapse .hub-chev { transition: transform 0.2s cubic-bezier(.2,.8,.2,1); color: var(--mlab-grey); }
+        .mlab-hub-root .hub-collapse.collapsed .hub-chev { transform: rotate(-90deg); }
+        .mlab-hub-root .hub-bar-sub { font-family: var(--font-body); font-size: 0.68rem; font-weight: 400; letter-spacing: 0; text-transform: none; color: rgba(255,255,255,0.7); padding-left: 0.6rem; margin-left: 0.2rem; border-left: 1px solid rgba(255,255,255,0.25); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+        /* nav rows → pill rows with a green indicator */
+        .mlab-hub-root .hub-nav-item { border-radius: 8px; border-left: none; padding-left: 0.8rem; margin: 1px 0; position: relative; transition: background 0.15s, transform 0.15s cubic-bezier(.2,.8,.2,1); }
+        .mlab-hub-root .hub-nav-item:hover:not(.active) { transform: translateX(2px); }
+        .mlab-hub-root .hub-nav-item::before { content: ""; position: absolute; left: 0; top: 50%; width: 3px; height: 0; background: var(--mlab-green); border-radius: 0 3px 3px 0; transform: translateY(-50%); transition: height 0.18s cubic-bezier(.2,.8,.2,1); }
+        .mlab-hub-root .hub-nav-item.active::before { height: 60%; }
+        .mlab-hub-root .hub-badge { border-radius: 999px; padding: 1px 7px; animation: hub-badge-pop 0.3s cubic-bezier(.2,.8,.2,1); }
+
+        /* avatars + tags */
+        .mlab-hub-root .hub-avatar { border-radius: 8px; transition: transform 0.15s cubic-bezier(.2,.8,.2,1), box-shadow 0.15s; }
+        .mlab-hub-root button.hub-avatar:hover { transform: scale(1.06); box-shadow: 0 2px 8px rgba(5,46,58,0.25); }
+        .mlab-hub-root .hub-drawer .hub-avatar { border-radius: 18px; }
+        .mlab-hub-root .hub-presence { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--mlab-white); right: -2px; bottom: -2px; }
+        .mlab-hub-root .hub-presence.on { animation: none; box-shadow: 0 0 0 0 rgba(148,199,61,0.6); }
+        .mlab-hub-root .hub-tag { border-radius: 4px; }
+
+        /* messages: top-aligned avatar, grouped follow-ups, soft bubbles */
+        .mlab-hub-root .hub-msg-row { align-items: flex-start; padding: 8px 0 2px; }
+        .mlab-hub-root .hub-msg-row--grouped { padding-top: 1px; }
+        .mlab-hub-root .hub-msg-row.mlab-fade-in { animation: hub-msg-in 0.26s cubic-bezier(.2,.8,.2,1) both; }
+        .mlab-hub-root .hub-msg-row--own.mlab-fade-in { animation-name: hub-msg-in-r; }
+        .mlab-hub-root .hub-pending .hub-bubble { opacity: 0.6; }
+        .hub-avatar-spacer { width: 34px; flex-shrink: 0; position: relative; }
+        .hub-ghost-time { position: absolute; top: 7px; right: 0; font-size: 0.58rem; color: var(--mlab-grey-lt); white-space: nowrap; opacity: 0; transition: opacity 0.15s; }
+        .hub-msg-row--own .hub-ghost-time { right: auto; left: 0; }
+        .hub-msg-row:hover .hub-ghost-time { opacity: 1; }
+        .mlab-hub-root .hub-bubble { background: var(--mlab-white); border: 1px solid var(--mlab-border); border-radius: 4px 14px 14px 14px; box-shadow: inset 3px 0 0 var(--mlab-blue), 0 1px 2px rgba(5,46,58,0.05); padding: 8px 14px 8px 15px; transition: box-shadow 0.15s; }
+        .mlab-hub-root .hub-bubble--own { background: var(--mlab-light-blue); border-radius: 14px 4px 14px 14px; box-shadow: inset -3px 0 0 var(--mlab-green), 0 1px 2px rgba(5,46,58,0.05); padding: 8px 15px 8px 14px; }
+        .mlab-hub-root .hub-bubble--grouped { border-radius: 14px; }
+        .mlab-hub-root .hub-quote, .mlab-hub-root .hub-chip-link, .mlab-hub-root .hub-file { border-radius: 8px; }
+        .mlab-hub-root .hub-chip-link { transition: background 0.15s, transform 0.15s; }
+        .mlab-hub-root .hub-chip-link:hover { transform: translateX(2px); }
+        .mlab-hub-root .hub-mention { border-radius: 4px; border-bottom: none; background: rgba(148,199,61,0.28); }
+
+        /* hover action bar + quick reactions */
+        .mlab-hub-root .hub-hover-bar { top: -18px; border: 1px solid var(--mlab-border); border-radius: 10px; padding: 3px; gap: 1px; box-shadow: 0 6px 18px rgba(5,46,58,0.18); animation: hub-pop-sm 0.14s cubic-bezier(.2,.8,.2,1) both; align-items: center; }
+        .mlab-hub-root .hub-hover-bar button { border-radius: 7px; min-width: 28px; height: 28px; justify-content: center; transition: background 0.12s, transform 0.12s; }
+        .mlab-hub-root .hub-hover-bar button:hover { background: var(--mlab-light-blue); transform: scale(1.15); }
+        .mlab-hub-root .hub-hover-bar button.on { background: var(--mlab-green-bg); }
+        .mlab-hub-root .hub-hover-bar button.danger { width: auto; padding: 0 8px; background: #fef2f2; color: #991b1b; font-family: var(--font-heading); font-size: 0.64rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; transform: none; }
+        .hub-hover-sep { width: 1px; height: 16px; background: var(--mlab-border); margin: 0 3px; }
+        .hub-react-picker { position: absolute; top: calc(100% + 6px); right: 0; background: var(--mlab-white); border: 1px solid var(--mlab-border); border-radius: 12px; padding: 6px; display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; box-shadow: 0 10px 28px rgba(5,46,58,0.22); animation: hub-pop-sm 0.16s cubic-bezier(.2,.8,.2,1) both; z-index: 40; }
+        .hub-msg-row--own .hub-react-picker { right: auto; left: 0; }
+        .mlab-hub-root .hub-react-picker button { font-size: 1.1rem; min-width: 30px; height: 30px; }
+
+        /* reactions + who-reacted tooltip */
+        .hub-reactions { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
+        .hub-react-wrap { position: relative; display: inline-flex; }
+        .mlab-hub-root .hub-reaction { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 2px 9px 2px 7px; background: var(--mlab-white); transition: background 0.15s, border-color 0.15s, transform 0.12s cubic-bezier(.2,.8,.2,1), box-shadow 0.15s; }
+        .mlab-hub-root .hub-reaction:hover { border-color: var(--mlab-green); background: var(--mlab-green-bg); transform: translateY(-2px); box-shadow: 0 3px 8px rgba(5,46,58,0.15); }
+        .mlab-hub-root .hub-reaction.mine { background: var(--mlab-green-bg); border-color: var(--mlab-green); box-shadow: inset 0 0 0 1px var(--mlab-green); }
+        .mlab-hub-root .hub-reaction--add { padding: 3px 7px; color: var(--mlab-grey); border-style: dashed; opacity: 0; transition: opacity 0.15s, background 0.15s, transform 0.12s; }
+        .hub-msg-row:hover .hub-reaction--add { opacity: 1; }
+        .hub-react-emoji { font-size: 0.95rem; line-height: 1; }
+        .hub-react-count { font-family: var(--font-heading); font-weight: 600; font-size: 0.72rem; color: var(--mlab-blue); display: inline-block; animation: hub-react-bump 0.28s cubic-bezier(.2,.8,.2,1); }
+        .hub-react-tip { position: absolute; bottom: calc(100% + 9px); left: 50%; transform: translateX(-50%); background: var(--mlab-blue-dark); color: #fff; border-radius: 10px; padding: 8px 12px; min-width: 120px; max-width: 240px; width: max-content; text-align: center; box-shadow: 0 10px 28px rgba(5,46,58,0.4); z-index: 50; pointer-events: none; animation: hub-pop-sm 0.14s cubic-bezier(.2,.8,.2,1) both; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+        .hub-react-tip::after { content: ""; position: absolute; top: 100%; left: 50%; margin-left: -6px; border: 6px solid transparent; border-top-color: var(--mlab-blue-dark); }
+        .hub-react-tip-emoji { font-size: 1.7rem; line-height: 1.1; }
+        .hub-react-tip-names { font-size: 0.78rem; font-weight: 700; line-height: 1.35; color: var(--mlab-white); overflow-wrap: anywhere; }
+        .hub-react-tip-sub { font-family: var(--font-heading); font-size: 0.6rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--mlab-green); }
+
+        /* date separators + jump-to-latest */
+        .hub-date-sep { display: flex; align-items: center; gap: 12px; margin: 16px 0 8px; }
+        .hub-date-sep::before, .hub-date-sep::after { content: ""; flex: 1; height: 1px; background: var(--mlab-border); }
+        .hub-date-sep span { font-family: var(--font-heading); font-size: 0.62rem; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--mlab-grey); background: var(--mlab-white); border: 1px solid var(--mlab-border); border-radius: 999px; padding: 3px 14px; box-shadow: 0 1px 3px rgba(5,46,58,0.08); }
+        .mlab-hub-root .hub-float-btn { border-radius: 999px; box-shadow: 0 6px 16px rgba(5,46,58,0.3); animation: hub-pop-sm 0.18s cubic-bezier(.2,.8,.2,1) both; }
+        .hub-jump { position: absolute; right: 18px; bottom: 14px; width: 38px; height: 38px; border-radius: 50%; background: var(--mlab-blue); color: var(--mlab-white); border: 2px solid var(--mlab-green); display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 6; box-shadow: 0 6px 16px rgba(5,46,58,0.3); animation: hub-pop-sm 0.18s cubic-bezier(.2,.8,.2,1) both; transition: transform 0.15s; }
+        .hub-jump:hover { transform: translateY(-2px); }
+        .hub-jump svg { color: var(--mlab-green); }
+        .mlab-hub-root .hub-empty-icon { border-radius: 18px; animation: hub-pop 0.3s cubic-bezier(.2,.8,.2,1) both; }
+
+        /* composer */
+        .mlab-hub-root .hub-composer { padding: 0.8rem 1.1rem 0.9rem; }
+        .mlab-hub-root .hub-editor-frame { border-radius: 12px; transition: box-shadow 0.18s, border-color 0.18s; }
+        .mlab-hub-root .hub-editor-frame:focus-within { box-shadow: 0 0 0 4px rgba(148,199,61,0.28); }
+        .mlab-hub-root .hub-toolbar { border-radius: 10px 10px 0 0; }
+        .mlab-hub-root .hub-tool { border-radius: 6px; transition: background 0.12s, transform 0.12s; }
+        .mlab-hub-root .hub-tool:hover:not(:disabled) { transform: translateY(-1px); }
+        .mlab-hub-root .hub-popover { border-radius: 12px; border-width: 1px; border-color: var(--mlab-border); box-shadow: 0 10px 28px rgba(5,46,58,0.22); animation: hub-pop-sm 0.16s cubic-bezier(.2,.8,.2,1) both; overflow: hidden; }
+        .mlab-hub-root .hub-popover-item { border-left: none; transition: background 0.12s; }
+        .mlab-hub-root .hub-emoji-btn { border-radius: 6px; transition: transform 0.12s, background 0.12s; }
+        .mlab-hub-root .hub-emoji-btn:hover { transform: scale(1.25); }
+
+        /* code blocks, lists, drawer */
+        .mlab-codeblock { border-radius: 8px; }
+        .hub-code-btn, .hub-code-link { border-radius: 5px; }
+        .hub-modal-scope .hub-member-row, .hub-modal-scope .hub-list-btn, .hub-modal-scope .hub-pick-panel, .mlab-hub-root .hub-member-row { border-radius: 8px; transition: background 0.15s, transform 0.15s; }
+        .hub-modal-scope .hub-list-btn:hover { transform: translateX(3px); }
+        .mlab-hub-root .hub-drawer { animation: hub-slide-in 0.26s cubic-bezier(.2,.8,.2,1) both; }
+        .mlab-composer-editor pre { border-radius: 8px; }
+        .mlab-composer-editor code, .mlab-md code { border-radius: 4px !important; }
+        .mlab-hub-root .lfm-section-hdr .hub-add-btn svg { color: var(--mlab-blue); }
+        .mlab-hub-root .hub-jump { background: var(--mlab-blue); border: 2px solid var(--mlab-green); }
+        .mlab-hub-root .hub-jump svg { color: white; }
+    `}</style>
+));
+
+/* ============================================================
+   SKELETONS + LOAD GATE
+   ============================================================ */
 
 const SkeletonBlock: React.FC<{
-    width: string | number;
-    height: string | number;
-    borderRadius?: string | number;
-    className?: string;
-    style?: React.CSSProperties;
-}> = ({ width, height, borderRadius = '4px', className = 'mlab-skeleton', style }) => (
-    <div className={className} style={{ width, height, borderRadius, ...style }} />
+    width: string | number; height: string | number; style?: React.CSSProperties;
+}> = ({ width, height, style }) => (
+    <div className="mlab-skeleton" style={{ width, height, flexShrink: 0, ...style }} />
 );
 
-const MessageSkeletonRow: React.FC<{ isOwn?: boolean; widthVariance?: number }> = ({
-    isOwn = false,
-    widthVariance = 1,
-}) => {
-    const bubbleWidth = Math.round((isOwn ? 220 : 280) * widthVariance);
-    return (
-        <div
-            style={{
-                display: 'flex',
-                gap: '14px',
-                flexDirection: isOwn ? 'row-reverse' : 'row',
-                alignItems: 'flex-end',
-                padding: '4px 0',
-                minHeight: '90px',
-            }}
-        >
-            <SkeletonBlock width="32px" height="32px" borderRadius="50%" />
-            <div
-                style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '6px',
-                    maxWidth: '82%',
-                    alignItems: isOwn ? 'flex-end' : 'flex-start',
-                }}
-            >
-                <div
-                    style={{
-                        display: 'flex',
-                        gap: '8px',
-                        alignItems: 'baseline',
-                        flexDirection: isOwn ? 'row-reverse' : 'row',
-                    }}
-                >
-                    <SkeletonBlock width="110px" height="12px" />
-                    <SkeletonBlock width="40px" height="10px" />
-                </div>
-                <SkeletonBlock
-                    width={`${bubbleWidth}px`}
-                    height="52px"
-                    borderRadius="14px"
-                    style={{
-                        borderBottomRightRadius: isOwn ? '3px' : '14px',
-                        borderBottomLeftRadius: isOwn ? '14px' : '3px',
-                    }}
-                />
+const MessageSkeletonRow: React.FC<{ isOwn?: boolean; widthVariance?: number }> = ({ isOwn = false, widthVariance = 1 }) => (
+    <div className={`hub-msg-row ${isOwn ? 'hub-msg-row--own' : ''}`} style={{ minHeight: 90 }}>
+        <SkeletonBlock width="34px" height="34px" />
+        <div className="hub-msg-col">
+            <div className="hub-msg-head">
+                <SkeletonBlock width="110px" height="12px" />
+                <SkeletonBlock width="40px" height="10px" />
             </div>
+            <SkeletonBlock width={`${Math.round((isOwn ? 220 : 280) * widthVariance)}px`} height="52px" />
         </div>
-    );
-};
+    </div>
+);
 
 const ChannelSkeletonItem: React.FC = () => (
-    <div
-        style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            padding: '10px 12px',
-            marginBottom: '4px',
-            borderRadius: '6px',
-        }}
-    >
-        <SkeletonBlock width="16px" height="16px" borderRadius="3px" />
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', marginBottom: 4 }}>
+        <SkeletonBlock width="16px" height="16px" />
         <SkeletonBlock width="120px" height="11px" />
     </div>
 );
 
 const DmSkeletonItem: React.FC = () => (
-    <div
-        style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            padding: '8px 10px',
-            marginBottom: '2px',
-            borderRadius: '6px',
-        }}
-    >
-        <SkeletonBlock width="24px" height="24px" borderRadius="50%" />
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', marginBottom: 2 }}>
+        <SkeletonBlock width="24px" height="24px" />
         <SkeletonBlock width="130px" height="10px" />
     </div>
 );
 
 const MemberRowSkeleton: React.FC = () => (
-    <div
-        style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            padding: '10px 14px',
-            background: '#ffffff',
-            borderRadius: '6px',
-            border: '1px solid #e2e8f0',
-            boxShadow: '0 1px 2px rgba(0,0,0,0.02)',
-            marginBottom: '8px',
-        }}
-    >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <SkeletonBlock width="32px" height="32px" borderRadius="50%" />
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+    <div className="hub-member-row">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <SkeletonBlock width="32px" height="32px" />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <SkeletonBlock width="120px" height="10px" />
                 <SkeletonBlock width="70px" height="8px" />
             </div>
         </div>
-        <SkeletonBlock width="82px" height="28px" borderRadius="5px" />
+        <SkeletonBlock width="82px" height="28px" />
     </div>
 );
 
 const KpiSkeleton: React.FC<{ width: string }> = ({ width }) => (
-    <SkeletonBlock width={width} height="14px" borderRadius="3px" />
+    <SkeletonBlock width={width} height="14px" />
 );
 
-// ============================================================================
-// CODE BLOCK
-// ============================================================================
+const LoadGate: React.FC<{
+    status: LoadStatus;
+    onRetry: () => void;
+    skeleton: React.ReactNode;
+    errorLabel: string;
+    children: React.ReactNode;
+}> = ({ status, onRetry, skeleton, errorLabel, children }) => {
+    if (status === 'loading') return <>{skeleton}</>;
+    if (status === 'timeout' || status === 'error') {
+        return (
+            <div role="alert" style={{ padding: '1rem' }}>
+                <div className="lfm-error-banner">
+                    <WifiOff size={16} />
+                    <span>
+                        {status === 'timeout'
+                            ? 'This is taking longer than expected. Check your connection and try again.'
+                            : `We couldn’t load ${errorLabel}.`}
+                    </span>
+                </div>
+                <button type="button" className="lfm-btn lfm-btn--ghost lfm-btn--sm" onClick={onRetry} style={{ marginTop: '0.75rem' }}>
+                    <RefreshCw size={12} /> Retry
+                </button>
+            </div>
+        );
+    }
+    return <>{children}</>;
+};
+
+/* ============================================================
+   CODE BLOCK (syntax highlighter is lazy-loaded)
+   ============================================================ */
+
+interface HighlighterProps { code: string; language: string; showLineNumbers?: boolean; padding?: number }
+
+const LazyHighlighter = lazy<React.ComponentType<HighlighterProps>>(async () => {
+    const [{ Prism }, styleMod] = await Promise.all([
+        import('react-syntax-highlighter'),
+        // @ts-ignore – deep import of a single theme
+        import('react-syntax-highlighter/dist/esm/styles/prism/vsc-dark-plus'),
+    ]);
+    const style = (styleMod as any).default;
+    const Highlighter: React.FC<HighlighterProps> = ({ code, language, showLineNumbers, padding = 12 }) => (
+        <Prism
+            style={style}
+            language={language}
+            PreTag="div"
+            showLineNumbers={showLineNumbers}
+            customStyle={{ margin: 0, padding, background: '#0d1117', fontSize: '0.85rem', lineHeight: '1.4', fontFamily: 'Consolas, Monaco, "Courier New", monospace' }}
+        >
+            {code}
+        </Prism>
+    );
+    return { default: Highlighter };
+});
+
+const CodeFallback: React.FC<{ code: string; padding?: number }> = ({ code, padding = 12 }) => (
+    <pre style={{ margin: 0, padding, background: '#0d1117', color: '#c9d1d9', fontSize: '0.85rem', lineHeight: 1.4, fontFamily: 'Consolas, Monaco, "Courier New", monospace', whiteSpace: 'pre', overflowX: 'auto' }}>{code}</pre>
+);
+
+const HighlightedCode: React.FC<HighlighterProps> = props => (
+    <Suspense fallback={<CodeFallback code={props.code} padding={props.padding} />}>
+        <LazyHighlighter {...props} />
+    </Suspense>
+);
 
 interface ChatCodeBlockProps {
     language: string;
     codeString: string;
-    isCopied: boolean;
-    onCopy: () => void;
     onOpenModal: (code: string, language: string, lineCount: number) => void;
 }
 
-const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({
-    language,
-    codeString,
-    isCopied,
-    onCopy,
-    onOpenModal,
-}) => {
+const ChatCodeBlock: React.FC<ChatCodeBlockProps> = memo(({ language, codeString, onOpenModal }) => {
     const [isExpanded, setIsExpanded] = useState(false);
+    const [isCopied, setIsCopied] = useState(false);
     const lineCount = codeString.split('\n').length;
-
     const isMedium = lineCount > 12 && lineCount <= 26;
-    const isVeryLarge = lineCount > 26;
     const isClipped = lineCount > 12 && !isExpanded;
 
+    useEffect(() => {
+        if (!isCopied) return;
+        const t = setTimeout(() => setIsCopied(false), 2000);
+        return () => clearTimeout(t);
+    }, [isCopied]);
+
+    const copy = () => {
+        navigator.clipboard.writeText(codeString).then(() => setIsCopied(true)).catch(() => { });
+    };
+
     return (
-        <div
-            style={{
-                borderRadius: '6px',
-                overflow: 'hidden',
-                border: '1px solid #30363d',
-                background: '#0d1117',
-                margin: '8px 0',
-                width: '100%',
-                textAlign: 'left',
-            }}
-        >
-            <div
-                style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    background: '#161b22',
-                    padding: '6px 12px',
-                    borderBottom: '1px solid #30363d',
-                    fontSize: '0.7rem',
-                    color: '#8b949e',
-                    fontFamily: 'monospace',
-                }}
-            >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ fontWeight: 700 }}>{language.toUpperCase()}</span>
-                    <span style={{ fontSize: '0.65rem', color: '#6e7681' }}>({lineCount} lines)</span>
+        <div className="mlab-codeblock">
+            <div className="mlab-cb-bar mlab-cb-bar--top">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontWeight: 700 }}>{language}</span>
+                    <span style={{ opacity: 0.7 }}>({lineCount} lines)</span>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     {lineCount > 12 && (
-                        <button
-                            type="button"
-                            onClick={() => onOpenModal(codeString, language, lineCount)}
-                            title="Expand in Modal"
-                            style={{
-                                background: 'rgba(255,255,255,0.08)',
-                                border: 'none',
-                                borderRadius: '4px',
-                                color: '#c9d1d9',
-                                cursor: 'pointer',
-                                fontSize: '0.68rem',
-                                padding: '3px 8px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                            }}
-                        >
+                        <button type="button" className="hub-code-btn" onClick={() => onOpenModal(codeString, language, lineCount)} title="Expand in modal">
                             <Maximize2 size={11} /> Expand
                         </button>
                     )}
-                    <button
-                        type="button"
-                        onClick={onCopy}
-                        style={{
-                            background: isCopied ? '#238636' : 'rgba(255,255,255,0.08)',
-                            border: 'none',
-                            borderRadius: '4px',
-                            color: '#ffffff',
-                            cursor: 'pointer',
-                            fontSize: '0.7rem',
-                            padding: '3px 8px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            transition: 'background 0.2s ease',
-                        }}
-                    >
+                    <button type="button" className={`hub-code-btn ${isCopied ? 'ok' : ''}`} onClick={copy}>
                         {isCopied && <Check size={12} />}
-                        {isCopied ? 'Copied!' : 'Copy'}
+                        {isCopied ? 'Copied' : 'Copy'}
                     </button>
                 </div>
             </div>
 
-            <div
-                style={{
-                    position: 'relative',
-                    maxHeight: isClipped ? '240px' : 'none',
-                    overflow: isClipped ? 'hidden' : 'visible',
-                }}
-            >
+            <div style={{ position: 'relative', maxHeight: isClipped ? 240 : 'none', overflow: isClipped ? 'hidden' : 'visible' }}>
                 <div style={{ overflowX: 'auto' }}>
-                    <SyntaxHighlighter
-                        style={vscDarkPlus as any}
-                        language={language}
-                        PreTag="div"
-                        customStyle={{
-                            margin: 0,
-                            padding: '12px',
-                            background: '#0d1117',
-                            fontSize: '0.85rem',
-                            lineHeight: '1.4',
-                            fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                        }}
-                    >
-                        {codeString}
-                    </SyntaxHighlighter>
+                    <HighlightedCode code={codeString} language={language} />
                 </div>
-
                 {isClipped && (
-                    <div
-                        style={{
-                            position: 'absolute',
-                            bottom: 0,
-                            left: 0,
-                            right: 0,
-                            height: '65px',
-                            background: 'linear-gradient(to bottom, transparent, #0d1117)',
-                            pointerEvents: 'none',
-                        }}
-                    />
+                    <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 65, background: 'linear-gradient(to bottom, transparent, #0d1117)', pointerEvents: 'none' }} />
                 )}
             </div>
 
             {lineCount > 12 && (
-                <div
-                    style={{
-                        padding: '6px 12px',
-                        background: '#161b22',
-                        borderTop: '1px solid #30363d',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                    }}
-                >
+                <div className="mlab-cb-bar mlab-cb-bar--bottom">
                     {isMedium ? (
-                        <button
-                            type="button"
-                            onClick={() => setIsExpanded((prev) => !prev)}
-                            style={{
-                                background: 'transparent',
-                                border: 'none',
-                                color: '#58a6ff',
-                                cursor: 'pointer',
-                                fontSize: '0.75rem',
-                                fontWeight: 600,
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                            }}
-                        >
-                            {isExpanded ? (
-                                <>
-                                    <ChevronUp size={13} /> Collapse
-                                </>
-                            ) : (
-                                <>
-                                    <ChevronDown size={13} /> Show more ({lineCount - 12} more lines)
-                                </>
-                            )}
+                        <button type="button" className="hub-code-link" onClick={() => setIsExpanded(p => !p)}>
+                            {isExpanded ? <><ChevronUp size={13} /> Collapse</> : <><ChevronDown size={13} /> Show more ({lineCount - 12} more lines)</>}
                         </button>
                     ) : (
-                        <button
-                            type="button"
-                            onClick={() => onOpenModal(codeString, language, lineCount)}
-                            style={{
-                                background: 'transparent',
-                                border: 'none',
-                                color: '#58a6ff',
-                                cursor: 'pointer',
-                                fontSize: '0.75rem',
-                                fontWeight: 600,
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '5px',
-                            }}
-                        >
+                        <button type="button" className="hub-code-link" onClick={() => onOpenModal(codeString, language, lineCount)}>
                             <Maximize2 size={12} /> View all {lineCount} lines in modal
                         </button>
                     )}
@@ -526,395 +1141,1491 @@ const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({
             )}
         </div>
     );
+});
+
+/* ============================================================
+   SHARED MODAL SHELL (LearnerFormModal anatomy: overlay → modal → header/body/footer)
+   ============================================================ */
+
+const ModalShell: React.FC<{
+    title: React.ReactNode;
+    onClose: () => void;
+    width?: number;
+    height?: number | string;
+    footer?: React.ReactNode;
+    children: React.ReactNode;
+}> = ({ title, onClose, width = 520, height, footer, children }) => {
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [onClose]);
+
+    return createPortal(
+        <div className="lfm-overlay hub-modal-scope" onClick={onClose} style={{ zIndex: 9999 }}>
+            <div
+                role="dialog"
+                aria-modal="true"
+                className="lfm-modal"
+                onClick={e => e.stopPropagation()}
+                style={{ maxWidth: width, height }}
+            >
+                <div className="lfm-header">
+                    <h2 className="lfm-header__title">{title}</h2>
+                    <button type="button" className="lfm-close-btn" onClick={onClose} aria-label="Close"><X size={20} /></button>
+                </div>
+                <div className="lfm-body" style={{ minHeight: 0 }}>{children}</div>
+                {footer && <div className="lfm-footer">{footer}</div>}
+            </div>
+        </div>,
+        document.body
+    );
 };
 
-// ============================================================================
-// MAIN COMPONENT
-// ============================================================================
+const getRoleBadge = (role: string) => {
+    const r = (role || '').toLowerCase();
+    if (r === 'facilitator') return <span className="hub-tag hub-tag--facilitator"><ShieldCheck size={10} /> Facilitator</span>;
+    if (r === 'assessor' || r === 'moderator') return <span className="hub-tag hub-tag--assessor"><Bot size={10} /> Assessor</span>;
+    if (r === 'admin') return <span className="hub-tag hub-tag--admin">Admin</span>;
+    return <span className="hub-tag">Learner</span>;
+};
 
-export const CommunityHub: React.FC<CommunityHubProps> = ({
-    cohortId,
-    user,
-    cohorts = [],
-    onCohortChange,
+/* ============================================================
+   SLACK-STYLE LIVE LINK UNFURLED PREVIEW CARD
+   ============================================================ */
+
+const LinkPreviewCard: React.FC<{
+    url: string;
+    compact?: boolean;
+    showRawUrlToggle?: boolean;
+    rawUrlVisible?: boolean;
+    onToggleRawUrl?: () => void;
+    onResolved?: (hasPreview: boolean) => void;
+    onDismiss?: () => void;
+}> = memo(({
+    url,
+    compact = false,
+    showRawUrlToggle = false,
+    rawUrlVisible = false,
+    onToggleRawUrl,
+    onResolved,
+    onDismiss,
 }) => {
-    // ---------- Channel / Message state ----------
+    const [data, setData] = useState<LinkPreviewData | null>(() =>
+        linkPreviewCache.has(url) ? (linkPreviewCache.get(url) ?? null) : buildFallbackPreview(url)
+    );
+    const [loading, setLoading] = useState<boolean>(() => !linkPreviewCache.has(url));
+    const [imgFailed, setImgFailed] = useState(false);
+    const [logoFailed, setLogoFailed] = useState(false);
+
+    useEffect(() => {
+        let cancelled = false;
+        setImgFailed(false);
+        setLogoFailed(false);
+        if (linkPreviewCache.has(url)) {
+            const cached = linkPreviewCache.get(url) ?? null;
+            setData(cached);
+            setLoading(false);
+            onResolved?.(!!cached);
+            return;
+        }
+        setLoading(true);
+        fetchLinkPreview(url).then(res => {
+            if (cancelled) return;
+            setData(res);
+            setLoading(false);
+            onResolved?.(!!res);
+        });
+        return () => { cancelled = true; };
+    }, [url, onResolved]);
+
+    if (!data) return null;
+
+    const hasBanner = Boolean(data.image && !imgFailed);
+    const hasLogo = Boolean(data.favicon && !logoFailed);
+
+    return (
+        <div className="hub-unfurl">
+            <div className="hub-unfurl-body">
+                <div className="hub-unfurl-site">
+                    {hasLogo && (
+                        <img
+                            src={data.favicon}
+                            alt=""
+                            width={16}
+                            height={16}
+                            style={{ flexShrink: 0, borderRadius: 3, objectFit: 'contain' }}
+                            onError={() => setLogoFailed(true)}
+                        />
+                    )}
+                    <span>{data.siteName || url}</span>
+                    {loading && <Loader2 size={11} className="lfm-spin" style={{ marginLeft: 4 }} />}
+                    {showRawUrlToggle && onToggleRawUrl && (
+                        <button
+                            type="button"
+                            onClick={onToggleRawUrl}
+                            className="hub-unfurl-dismiss"
+                            style={{ marginLeft: onDismiss ? 4 : 'auto', fontSize: '0.62rem', fontFamily: 'var(--font-heading)', letterSpacing: '0.06em', textTransform: 'uppercase', padding: '1px 6px' }}
+                        >
+                            {rawUrlVisible ? 'Hide URL' : 'Show URL'}
+                        </button>
+                    )}
+                    {onDismiss && (
+                        <button
+                            type="button"
+                            onClick={onDismiss}
+                            aria-label="Dismiss link preview"
+                            title="Remove link preview"
+                            className="hub-unfurl-dismiss"
+                        >
+                            <X size={13} />
+                        </button>
+                    )}
+                </div>
+
+                <a
+                    href={url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hub-unfurl-title"
+                >
+                    {data.title}
+                </a>
+
+                {!compact && data.description && (
+                    <p className="hub-unfurl-desc">{data.description}</p>
+                )}
+
+                {!compact && hasBanner && (
+                    <a href={url} target="_blank" rel="noopener noreferrer" className="hub-unfurl-media">
+                        <img
+                            src={data.image}
+                            alt={data.title}
+                            loading="lazy"
+                            onError={() => setImgFailed(true)}
+                        />
+                    </a>
+                )}
+            </div>
+
+            {compact && hasBanner ? (
+                <a href={url} target="_blank" rel="noopener noreferrer" className="hub-unfurl-thumb">
+                    <img
+                        src={data.image}
+                        alt={data.title}
+                        loading="lazy"
+                        onError={() => setImgFailed(true)}
+                    />
+                </a>
+            ) : !hasBanner && hasLogo ? (
+                <a
+                    href={url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hub-unfurl-logo"
+                    title={data.siteName || data.title}
+                >
+                    <img
+                        src={data.favicon}
+                        alt={`${data.siteName || 'Website'} logo`}
+                        loading="lazy"
+                        onError={() => setLogoFailed(true)}
+                    />
+                </a>
+            ) : null}
+        </div>
+    );
+});
+
+/* ============================================================
+   MEMOISED ROWS
+   ============================================================ */
+
+interface MessageRowProps {
+    msg: ChatMessage;
+    isOwn: boolean;
+    grouped: boolean;
+    showNewDivider: boolean;
+    canDelete: boolean;
+    myUid: string;
+    myName: string;
+    nameByUid: Map<string, string>;
+    photoByUid: Map<string, string>;
+    registerEl: (id: string, el: HTMLDivElement | null) => void;
+    onToggleReaction: (messageId: string, emoji: string, hasReacted: boolean) => void;
+    onReply: (msg: ChatMessage) => void;
+    onForward: (msg: ChatMessage) => void;
+    onDelete: (messageId: string) => void;
+    onPreview: (att: AttachmentItem) => void;
+    onOpenCode: (code: string, language: string, lineCount: number) => void;
+    onInspectProfile: (uid: string, fallbackName: string, fallbackRole: string) => void;
+}
+
+const NEEDS_MARKDOWN = /[`*_#>[\]~|]|^\s*([-+]|\d+\.)\s/m;
+
+/** Reaction pill. Hovering shows who reacted (names resolved from the roster, current user = "You"). */
+const ReactionChip: React.FC<{
+    emoji: string;
+    uids: string[];
+    mine: boolean;
+    myUid: string;
+    nameByUid: Map<string, string>;
+    onClick: () => void;
+}> = ({ emoji, uids, mine, myUid, nameByUid, onClick }) => {
+    const [open, setOpen] = useState(false);
+    const safeUids = Array.isArray(uids) ? uids : [];
+    const names = useMemo(() => {
+        const list = safeUids.filter(u => u !== myUid).map(u => nameByUid.get(u) || pseudonymFor(u));
+        return safeUids.includes(myUid) ? ['You', ...list] : list;
+    }, [safeUids, myUid, nameByUid]);
+
+    return (
+        <span className="hub-react-wrap"
+            onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}
+            onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}>
+            <button type="button" className={`hub-reaction ${mine ? 'mine' : ''}`} onClick={onClick}
+                aria-label={`${emoji} reacted by ${joinNames(names)}. ${mine ? 'Click to remove your reaction' : 'Click to add yours'}`}>
+                <span className="hub-react-emoji">{emoji}</span>
+                <span key={uids.length} className="hub-react-count">{uids.length}</span>
+            </button>
+            {open && (
+                <span role="tooltip" className="hub-react-tip">
+                    <span className="hub-react-tip-emoji">{emoji}</span>
+                    <span className="hub-react-tip-names">{joinNames(names)}</span>
+                    <span className="hub-react-tip-sub">reacted with {emoji}</span>
+                </span>
+            )}
+        </span>
+    );
+};
+
+const MessageRowInner: React.FC<MessageRowProps> = ({
+    msg, isOwn, grouped, showNewDivider, canDelete, myUid, myName, nameByUid, photoByUid,
+    registerEl, onToggleReaction, onReply, onForward, onDelete, onPreview, onOpenCode, onInspectProfile
+}) => {
+    const [hovered, setHovered] = useState(false);
+    const [pickerOpen, setPickerOpen] = useState(false);
+    const [confirmDelete, setConfirmDelete] = useState(false);
+    const [previewReady, setPreviewReady] = useState(true);
+    const [showRawUrl, setShowRawUrl] = useState(false);
+    const name = safeName(msg.senderName, msg.senderId);
+    const avatarUrl = photoByUid.get(msg.senderId);
+    const safeText = typeof msg.text === 'string' ? msg.text : '';
+    const urls = useMemo(() => extractUrls(safeText), [safeText]);
+    const linkOnly = useMemo(() => isLinkOnlyMessage(safeText, urls), [safeText, urls]);
+    const hideRawLinkText = linkOnly && previewReady && !showRawUrl;
+
+    // Strip lines that consist solely of a previewed URL so commentary ("helow rodl") sits cleanly above the card
+    const displayText = useMemo(() => {
+        if (!safeText || hideRawLinkText) return '';
+        if (!previewReady || showRawUrl || urls.length === 0) return safeText;
+        const previewSet = new Set(urls.slice(0, 2));
+        return safeText
+            .split('\n')
+            .filter(line => !previewSet.has(line.trim()))
+            .join('\n')
+            .trim();
+    }, [safeText, hideRawLinkText, previewReady, showRawUrl, urls]);
+    const reactions = Object.entries(msg.reactions || {}).filter(
+        ([, uids]) => Array.isArray(uids) && uids.length > 0
+    );
+    const timeLabel = msg.createdAt ? formatTime(getMsgTimeMs(msg)) : 'sending…';
+
+    useEffect(() => {
+        if (!hovered) { setPickerOpen(false); setConfirmDelete(false); }
+    }, [hovered]);
+    useEffect(() => {
+        if (!confirmDelete) return;
+        const t = setTimeout(() => setConfirmDelete(false), 3000);
+        return () => clearTimeout(t);
+    }, [confirmDelete]);
+
+    const mentionNames = useMemo(() => {
+        const out: string[] = [];
+        const list = Array.isArray(msg.mentions) ? msg.mentions : [];
+        list.forEach(uid => {
+            if (uid === myUid) out.push(myName);
+            else { const n = nameByUid.get(uid); if (n) out.push(n); }
+        });
+        return out;
+    }, [msg.mentions, nameByUid, myUid, myName]);
+
+    const markdownComponents = useMemo(() => ({
+        a: ({ href, children }: any) => {
+            if (href === '#mention') return <span className="hub-mention">{children}</span>;
+            const childStr = Array.isArray(children) ? children.join('') : String(children ?? '');
+            const displayLabel = href && childStr === href ? formatShortUrlLabel(href) : children;
+            return (
+                <a href={href} title={href} target="_blank" rel="noopener noreferrer">
+                    {displayLabel}
+                </a>
+            );
+        },
+        code: ({ inline, className, children }: any) => {
+            const codeString = String(children).replace(/\n$/, '');
+            const match = /language-(\w+)/.exec(className || '');
+            const isBlock = inline === false || !!match || codeString.includes('\n');
+            if (!isBlock) {
+                return <code style={{ fontFamily: 'Consolas, monospace', fontSize: '0.85em' }}>{children}</code>;
+            }
+            return <ChatCodeBlock language={match ? match[1] : 'text'} codeString={codeString} onOpenModal={onOpenCode} />;
+        },
+        pre: ({ children }: any) => <>{children}</>,
+        p: ({ children }: any) => <p style={{ margin: '0 0 4px' }}>{children}</p>
+    }), [onOpenCode]);
+
+    const body = useMemo(() => {
+        if (!displayText) return null;
+        if (mentionNames.length === 0 && !NEEDS_MARKDOWN.test(displayText) && urls.length === 0) {
+            return <div className="mlab-md" style={{ whiteSpace: 'pre-wrap' }}>{displayText}</div>;
+        }
+        return (
+            <div className="mlab-md">
+                <ReactMarkdown components={markdownComponents as any}>
+                    {formatChatText(displayText, mentionNames)}
+                </ReactMarkdown>
+            </div>
+        );
+    }, [displayText, urls.length, mentionNames, markdownComponents]);
+
+    return (
+        <>
+            {showNewDivider && <div className="hub-divider-new">NEW MESSAGES</div>}
+            <div
+                className={`hub-msg-row mlab-fade-in ${isOwn ? 'hub-msg-row--own' : ''} ${grouped ? 'hub-msg-row--grouped' : ''} ${!msg.createdAt ? 'hub-pending' : ''}`}
+                data-msg-id={msg.id}
+                ref={el => registerEl(msg.id, el)}
+                onMouseEnter={() => setHovered(true)}
+                onMouseLeave={() => setHovered(false)}
+                onTouchStart={() => setHovered(true)}
+            >
+                {grouped ? (
+                    <div className="hub-avatar-spacer" aria-hidden><span className="hub-ghost-time">{timeLabel}</span></div>
+                ) : (
+                    <button
+                        type="button"
+                        className={`hub-avatar ${isOwn ? 'hub-avatar--own' : ''}`}
+                        onClick={() => onInspectProfile(msg.senderId, name, msg.senderRole)}
+                        title={`View ${name}'s profile`}
+                        style={{ width: 34, height: 34, fontSize: '0.72rem', cursor: 'pointer' }}
+                    >
+                        {avatarUrl ? <img src={avatarUrl} alt={name} /> : initials(name)}
+                    </button>
+                )}
+
+                <div className="hub-msg-col">
+                    {!grouped && (
+                        <div className="hub-msg-head">
+                            <button type="button" className="hub-name-btn" onClick={() => onInspectProfile(msg.senderId, name, msg.senderRole)}>
+                                {isOwn ? 'You' : name}
+                            </button>
+                            {msg.senderRole?.toLowerCase() !== 'learner' && getRoleBadge(msg.senderRole)}
+                            <span className="hub-time">{timeLabel}</span>
+                        </div>
+                    )}
+
+                    <div className={`hub-bubble ${isOwn ? 'hub-bubble--own' : ''} ${grouped ? 'hub-bubble--grouped' : ''}`}>
+                        {msg.forwardedFrom && (
+                            <div className="hub-meta">
+                                <Share2 size={11} /> Forwarded from {safeName(msg.forwardedFrom.originalSender, '')} in {msg.forwardedFrom.channelName}
+                            </div>
+                        )}
+                        {msg.replyTo && (
+                            <div className="hub-quote">
+                                <strong>{safeName(msg.replyTo.senderName, '')}</strong>
+                                <div style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 320 }}>{redactDigits(msg.replyTo.text)}</div>
+                            </div>
+                        )}
+
+                        {body}
+
+                        {urls.length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: hideRawLinkText ? 0 : 4 }}>
+                                {urls.slice(0, 2).map((u, idx) => (
+                                    <LinkPreviewCard
+                                        key={u}
+                                        url={u}
+                                        showRawUrlToggle={idx === 0 && displayText !== safeText}
+                                        rawUrlVisible={showRawUrl}
+                                        onToggleRawUrl={() => setShowRawUrl(v => !v)}
+                                        onResolved={idx === 0 ? setPreviewReady : undefined}
+                                    />
+                                ))}
+                            </div>
+                        )}
+
+                        {(msg.attachments || []).filter(a => isSafeHttpUrl(a.url)).map(att => {
+                            const isImage = att.type?.startsWith('image/');
+                            return (
+                                <div key={att.url} style={{ marginTop: 6 }}>
+                                    {isImage && (
+                                        <img src={att.url} alt={att.name} loading="lazy" decoding="async" onClick={() => onPreview(att)}
+                                            style={{ maxWidth: 260, maxHeight: 200, cursor: 'zoom-in', display: 'block', marginBottom: 4, border: '1px solid var(--mlab-border)', borderRadius: 8 }} />
+                                    )}
+                                    <div className="hub-file">
+                                        {isImage ? <ImageIcon size={14} /> : <FileText size={14} />}
+                                        <button type="button" onClick={() => onPreview(att)}>{att.name}</button>
+                                        <span className="hub-file-size">{formatBytes(att.size)}</span>
+                                        <a href={att.url} target="_blank" rel="noopener noreferrer" download aria-label={`Download ${att.name}`}><Download size={13} /></a>
+                                    </div>
+                                </div>
+                            );
+                        })}
+
+                        {hovered && (
+                            <div className="hub-hover-bar" style={{ [isOwn ? 'left' : 'right']: 8 }}>
+                                {QUICK_REACTIONS.map(emo => {
+                                    const raw = msg.reactions?.[emo];
+                                    const has = Array.isArray(raw) && raw.includes(myUid);
+                                    return (
+                                        <button key={emo} type="button" className={has ? 'on' : ''} aria-label={`React ${emo}`}
+                                            onClick={() => onToggleReaction(msg.id, emo, has)}>{emo}</button>
+                                    );
+                                })}
+                                <button type="button" title="Add reaction" aria-label="Add reaction" onClick={() => setPickerOpen(p => !p)}><SmilePlus size={15} /></button>
+                                <span className="hub-hover-sep" />
+                                <button type="button" title="Reply" aria-label="Reply" onClick={() => onReply(msg)}><CornerUpLeft size={14} /></button>
+                                <button type="button" title="Forward" aria-label="Forward" onClick={() => onForward(msg)}><Share2 size={14} /></button>
+                                {canDelete && (confirmDelete ? (
+                                    <button type="button" className="danger" onClick={() => onDelete(msg.id)}>Delete?</button>
+                                ) : (
+                                    <button type="button" title="Delete message" aria-label="Delete message" onClick={() => setConfirmDelete(true)}><Trash2 size={14} /></button>
+                                ))}
+                                {pickerOpen && (
+                                    <div className="hub-react-picker">
+                                        {PICKER_EMOJIS.map(emo => {
+                                            const raw = msg.reactions?.[emo];
+                                            const has = Array.isArray(raw) && raw.includes(myUid);
+                                            return (
+                                                <button key={emo} type="button" onClick={() => {
+                                                    onToggleReaction(msg.id, emo, has);
+                                                    setPickerOpen(false);
+                                                }}>{emo}</button>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </div>
+
+                    {reactions.length > 0 && (
+                        <div className="hub-reactions">
+                            {reactions.map(([emoji, uids]) => (
+                                <ReactionChip key={emoji} emoji={emoji} uids={uids} mine={uids.includes(myUid)} myUid={myUid}
+                                    nameByUid={nameByUid} onClick={() => onToggleReaction(msg.id, emoji, uids.includes(myUid))} />
+                            ))}
+                            <button type="button" className="hub-reaction hub-reaction--add" aria-label="Add reaction"
+                                onClick={() => { setHovered(true); setPickerOpen(true); }}>
+                                <SmilePlus size={13} />
+                            </button>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </>
+    );
+};
+
+const MessageRow = memo(MessageRowInner, (p, n) =>
+    p.msg.id === n.msg.id &&
+    p.msg.text === n.msg.text &&
+    (p.msg.createdAt == null) === (n.msg.createdAt == null) &&
+    JSON.stringify(p.msg.reactions || {}) === JSON.stringify(n.msg.reactions || {}) &&
+    (p.msg.attachments?.length || 0) === (n.msg.attachments?.length || 0) &&
+    p.isOwn === n.isOwn &&
+    p.grouped === n.grouped &&
+    p.canDelete === n.canDelete &&
+    p.showNewDivider === n.showNewDivider &&
+    p.nameByUid === n.nameByUid &&
+    p.photoByUid === n.photoByUid &&
+    p.myName === n.myName &&
+    p.onToggleReaction === n.onToggleReaction &&
+    p.onDelete === n.onDelete &&
+    p.onOpenCode === n.onOpenCode &&
+    p.onInspectProfile === n.onInspectProfile
+);
+
+interface DmRowProps {
+    person: Person;
+    dmId: string;
+    active: boolean;
+    online: boolean;
+    unread: number;
+    onOpen: (p: Person) => void;
+    onInspect: (p: Person) => void;
+}
+
+const DmRow = memo<DmRowProps>(({ person, active, online, unread, onOpen, onInspect }) => (
+    <div className={`hub-nav-item hub-dm-row ${active ? 'active' : ''} ${unread ? 'unread' : ''}`}>
+        <button type="button" className="hub-dm-main" onClick={() => onOpen(person)}>
+            <span className="hub-avatar" style={{ width: 24, height: 24, fontSize: '0.62rem' }}>
+                {person.photoURL ? <img src={person.photoURL} alt={person.fullName} /> : initials(person.fullName)}
+                <span className={`hub-presence ${online ? 'on' : ''}`} aria-label={online ? 'Online' : 'Offline'} />
+            </span>
+            <span className="hub-nav-label">{person.fullName}</span>
+            {unread > 0 && !active && <span className="hub-badge">{unread > 99 ? '99+' : unread}</span>}
+        </button>
+        <button type="button" className="hub-dm-info" onClick={() => onInspect(person)}
+            title={`View ${person.fullName}'s profile`} aria-label={`View ${person.fullName}'s profile`}>
+            <UserIcon size={13} />
+        </button>
+    </div>
+));
+
+/* ============================================================
+   PROFILE INSPECTOR DRAWER
+   ============================================================ */
+
+interface ProfileInspectorProps {
+    person: Person;
+    isOnline: boolean;
+    cohortName: string;
+    isSelf: boolean;
+    canSeeEmail: boolean;
+    onClose: () => void;
+    onMessageUser: (p: Person) => void;
+}
+
+const ProfileInspectorDrawer: React.FC<ProfileInspectorProps> = memo(({
+    person, isOnline, cohortName, isSelf, canSeeEmail, onClose, onMessageUser
+}) => (
+    <aside aria-label="Member profile" className="hub-drawer">
+        <div className="lfm-header hub-bar">
+            <h2 className="lfm-header__title"><UserIcon size={14} /> Profile</h2>
+            <button type="button" className="lfm-close-btn" onClick={onClose} aria-label="Close profile panel"><X size={18} /></button>
+        </div>
+
+        <div className="hub-drawer-body">
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', paddingBottom: '1rem', borderBottom: '2px solid var(--mlab-border)' }}>
+                <div className="hub-avatar hub-avatar--own" style={{ width: 88, height: 88, fontSize: '1.6rem', borderWidth: 2, borderBottom: '4px solid var(--mlab-green)', marginBottom: '0.75rem' }}>
+                    {person.photoURL ? <img src={person.photoURL} alt={person.fullName} /> : initials(person.fullName)}
+                </div>
+
+                <div style={{ fontFamily: 'var(--font-heading)', fontSize: '1.05rem', fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: 'var(--mlab-blue)' }}>
+                    {person.fullName} {isSelf && '(You)'}
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                    {getRoleBadge(person.role)}
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontFamily: 'var(--font-heading)', fontSize: '0.68rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: isOnline ? 'var(--mlab-green-dark)' : 'var(--mlab-grey)' }}>
+                        <span style={{ width: 8, height: 8, background: isOnline ? 'var(--mlab-green)' : 'var(--mlab-grey-lt)', display: 'inline-block' }} />
+                        {isOnline ? 'Active now' : 'Offline'}
+                    </span>
+                </div>
+            </div>
+
+            {!isSelf && (
+                <button type="button" className="lfm-btn lfm-btn--primary lfm-btn--block" onClick={() => onMessageUser(person)}>
+                    <MessageSquare size={14} color="var(--mlab-green)" /> Direct Message
+                </button>
+            )}
+
+            <div>
+                <div className="lfm-section-hdr"><FileText size={13} /> About / Bio</div>
+                <div className="lfm-flags-panel" style={{ fontSize: '0.84rem', lineHeight: 1.5, color: person.bio ? 'var(--mlab-blue)' : 'var(--mlab-grey)', fontStyle: person.bio ? 'normal' : 'italic' }}>
+                    {person.bio || 'No bio added yet.'}
+                </div>
+            </div>
+
+            <div>
+                <div className="lfm-section-hdr"><Layers size={13} /> Cohort &amp; Info</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                    <div className="lfm-flags-panel" style={{ gap: '0.2rem' }}>
+                        <span className="hub-drawer-label">Assigned Cohort</span>
+                        <span style={{ fontWeight: 700, color: 'var(--mlab-blue)', fontSize: '0.88rem' }}>
+                            {person.cohortName || cohortName || 'Active Cohort'}
+                        </span>
+                    </div>
+
+                    {canSeeEmail && person.email && (
+                        <div className="lfm-flags-panel" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <Mail size={13} color="var(--mlab-blue)" style={{ flexShrink: 0 }} />
+                            <span style={{ color: 'var(--mlab-blue)', fontSize: '0.82rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{person.email}</span>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    </aside>
+));
+
+/* ============================================================
+   SMALL SHARED UI
+   ============================================================ */
+
+const CohortSelect: React.FC<{
+    cohorts: Array<{ id: string; name: string }>;
+    value: string;
+    onChange: (id: string) => void;
+}> = ({ cohorts, value, onChange }) => (
+    <label className="hub-cohort">
+        <span>Cohort:</span>
+        <select aria-label="Select cohort" className="lfm-select mlab-hub-input" value={value} onChange={e => onChange(e.target.value)}>
+            {cohorts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+    </label>
+);
+
+/* ============================================================
+   ERROR BOUNDARY
+   ============================================================ */
+
+class HubErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean }> {
+    state = { hasError: false };
+    static getDerivedStateFromError() { return { hasError: true }; }
+    componentDidCatch(err: unknown) { console.error('[CommunityHub] render crash:', err); }
+    render() {
+        if (this.state.hasError) {
+            return (
+                <div role="alert" style={{ padding: '2rem' }}>
+                    <div className="lfm-error-banner">
+                        <AlertCircle size={16} />
+                        <span>Something went wrong loading the Community Hub.</span>
+                    </div>
+                    <button type="button" className="lfm-btn lfm-btn--primary" onClick={() => this.setState({ hasError: false })} style={{ marginTop: '1rem' }}>
+                        <RefreshCw size={13} /> Try again
+                    </button>
+                </div>
+            );
+        }
+        return this.props.children;
+    }
+}
+
+/* ============================================================
+   MAIN COMPONENT
+   ============================================================ */
+
+const CommunityHubInner: React.FC<CommunityHubProps> = ({ cohortId, user, cohorts = [], onCohortChange }) => {
+    const [initialUrl] = useState<HubUrlState>(readHubUrlState);
+    const [localCohortId, setLocalCohortId] = useState<string>(initialUrl.cohort || cohortId || '');
+    const effectiveCohortId = localCohortId || cohortId || '';
+    const urlChannelRef = useRef(initialUrl.channel);
+    const urlDmRef = useRef(initialUrl.dm);
+
+    /* The cohort in the URL is authoritative on first load. The parent page often re-applies its own
+       default cohort after mounting (once its cohort list loads), which used to overwrite the one in the
+       address bar. So: remember the URL cohort as "pending", keep local state on it, and (re)ask the parent
+       to adopt it until it does. Capped retries so a parent that refuses can't cause a loop. */
+    const urlCohortRef = useRef(initialUrl.cohort);
+    const urlCohortTriesRef = useRef(0);
+    useEffect(() => {
+        const want = urlCohortRef.current;
+        if (want) {
+            if (cohortId === want) {
+                urlCohortRef.current = ''; // parent adopted it — done
+            } else if (cohorts.length > 0 && !cohorts.some(c => c.id === want)) {
+                urlCohortRef.current = ''; // not one of this user's cohorts — ignore the URL value
+            } else if (urlCohortTriesRef.current < 6) {
+                urlCohortTriesRef.current += 1;
+                try { onCohortChange?.(want); } catch (err) { console.error('[CommunityHub] onCohortChange threw:', err); }
+                return; // keep local on the URL cohort for now
+            } else {
+                urlCohortRef.current = ''; // parent keeps refusing — fall back to its choice
+            }
+        }
+        if (cohortId && cohortId !== localCohortId) setLocalCohortId(cohortId);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [cohortId, cohorts]);
+
+    useEffect(() => {
+        if (cohorts.length === 0) return;
+        const ids = cohorts.map(c => c.id);
+        if (ids.includes(effectiveCohortId)) return;
+        const target = ids.includes(cohortId) ? cohortId : ids[0];
+        dlog('cohort not in list, correcting →', target);
+        urlChannelRef.current = '';
+        urlDmRef.current = '';
+        urlCohortRef.current = '';
+        setLocalCohortId(target);
+        if (target !== cohortId) { try { onCohortChange?.(target); } catch { /* ignore */ } }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [cohorts, effectiveCohortId, cohortId]);
+
+    const myName = safeName(user.fullName, user.uid);
+    const isStaff = STAFF_ROLES.includes(user.role?.toLowerCase());
+
+    /* ── Core data state ── */
     const [channels, setChannels] = useState<Channel[]>([]);
+    const [channelsStatus, setChannelsStatus] = useState<LoadStatus>('loading');
+    const [channelsRetryNonce, setChannelsRetryNonce] = useState(0);
+    const channelsRef = useRef<Channel[]>([]);
+    useEffect(() => { channelsRef.current = channels; }, [channels]);
+
     const [activeChannel, setActiveChannel] = useState<string>('');
-    const [messages, setMessages] = useState<ChatMessage[]>([]);
-    const [newMessage, setNewMessage] = useState('');
-    const [isLoadingFeed, setIsLoadingFeed] = useState(false);
-    const [hasInitiallyLoadedChannels, setHasInitiallyLoadedChannels] = useState(false);
-    const [hasInitiallyLoadedCohortUsers, setHasInitiallyLoadedCohortUsers] = useState(false);
-    const [hasInitiallyLoadedCohortMessages, setHasInitiallyLoadedCohortMessages] = useState(false);
+    const [activeDmUser, setActiveDmUser] = useState<Person | null>(null);
+
+    const PAGE_SIZE = 35;
+    const [liveMessages, setLiveMessages] = useState<ChatMessage[]>([]);
+    const [olderMessages, setOlderMessages] = useState<ChatMessage[]>([]);
+    const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+    const [hasMoreHistory, setHasMoreHistory] = useState(false);
+    const oldestCursorRef = useRef<QueryDocumentSnapshot | null>(null);
+    const loadingOlderLockRef = useRef(false);
+    const scrollRestoreRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+
+    // Merge paginated older messages + real-time tail without duplicates
+    const messages = useMemo(() => {
+        if (olderMessages.length === 0) return liveMessages;
+        const liveIds = new Set(liveMessages.map(m => m.id));
+        const filteredOlder = olderMessages.filter(m => !liveIds.has(m.id));
+        return [...filteredOlder, ...liveMessages];
+    }, [olderMessages, liveMessages]);
+
+    const [feedStatus, setFeedStatus] = useState<LoadStatus>('loading');
+    const [feedRetryNonce, setFeedRetryNonce] = useState(0);
+
+    const [rosterStatus, setRosterStatus] = useState<LoadStatus>('loading');
+    const [rosterRetryNonce, setRosterRetryNonce] = useState(0);
+    const [cohortUsers, setCohortUsers] = useState<Person[]>([]);
+    const [cohortStaff, setCohortStaff] = useState<Person[]>([]);
+    const [staffLoaded, setStaffLoaded] = useState(false);
+    const rosterLoadedAtRef = useRef(0);
+    const [rosterPartial, setRosterPartial] = useState(false);
+
+    const [unreadStubs, setUnreadStubs] = useState<UnreadStub[]>([]);
+    const [bgEnabled, setBgEnabled] = useState(false);
+    const [readTick, setReadTick] = useState(0);
+    const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
+
+    /* ── Composer state ── */
+    const [hasDraft, setHasDraft] = useState(false);
+    const [draftPreviewUrl, setDraftPreviewUrl] = useState<string | null>(null);
+    const [dismissedPreviewUrls, setDismissedPreviewUrls] = useState<Set<string>>(new Set());
     const [isSending, setIsSending] = useState(false);
-    const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
-
-    // ---------- Error + retry ----------
-    const [cohortUsersError, setCohortUsersError] = useState<string | null>(null);
-    const [messagesError, setMessagesError] = useState<string | null>(null);
-    const [channelsError, setChannelsError] = useState<string | null>(null);
-    const [reloadCohortUsersKey, setReloadCohortUsersKey] = useState(0);
-    const [reloadMessagesKey, setReloadMessagesKey] = useState(0);
-    const [reloadChannelsKey, setReloadChannelsKey] = useState(0);
-
-    // ---------- Channel creation modal ----------
-    const [showCreateModal, setShowCreateModal] = useState(false);
-    const [newChannelName, setNewChannelName] = useState('');
-    const [isNewChannelPrivate, setIsNewChannelPrivate] = useState(false);
-    const [isCreatingChannel, setIsCreatingChannel] = useState(false);
-
-    // ---------- Cohort roster ----------
-    const [cohortUsers, setCohortUsers] = useState<{ uid: string; fullName: string; role: string }[]>([]);
-    const [cohortStaff, setCohortStaff] = useState<{ uid: string; fullName: string; role: string }[]>([]);
-    const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
-    const [showManageMembersModal, setShowManageMembersModal] = useState(false);
-    const [memberSearchQuery, setMemberSearchQuery] = useState('');
-    const [memberFilterTab, setMemberFilterTab] = useState<'all' | 'in_channel' | 'available'>('all');
-    const [updatingMemberId, setUpdatingMemberId] = useState<string | null>(null);
-    const [isLoadingCohortUsers, setIsLoadingCohortUsers] = useState(false);
-
-    // ---------- Attachment staging ----------
+    const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
     const [stagedAttachment, setStagedAttachment] = useState<File | null>(null);
     const [isUploadingAttachment, setIsUploadingAttachment] = useState(false);
     const [uploadProgress, setUploadProgress] = useState(0);
     const [attachmentError, setAttachmentError] = useState<string | null>(null);
-    const fileInputRef = useRef<HTMLInputElement>(null);
-
-    // ---------- Modals ----------
-    const [previewFile, setPreviewFile] = useState<AttachmentItem | null>(null);
-    const [activeCodeModal, setActiveCodeModal] = useState<{
-        code: string;
-        language: string;
-        lineCount: number;
-    } | null>(null);
-    const [activeDmUser, setActiveDmUser] = useState<{
-        uid: string;
-        fullName: string;
-        role: string;
-    } | null>(null);
-
-    // ---------- Presence ----------
-    const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
-
-    // ---------- Mentions ----------
     const [mentionSearch, setMentionSearch] = useState<string | null>(null);
-    const [mentionCursorIndex, setMentionCursorIndex] = useState<number>(-1);
+    const [showEmojiPopover, setShowEmojiPopover] = useState(false);
+    const [activeFormats, setActiveFormats] = useState({
+        bold: false, italic: false, strike: false, ul: false, ol: false, quote: false, code: false, codeBlock: false,
+    });
     const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
 
-    // ---------- Reactions / replies / forwards ----------
-    const [hoveredMsgId, setHoveredMsgId] = useState<string | null>(null);
-    const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
-    const [forwardingMsg, setForwardingMsg] = useState<ChatMessage | null>(null);
-    const [showForwardModal, setShowForwardModal] = useState(false);
+    /* ── UI & Profile Drawer state ── */
+    const [isChatFullscreen, setIsChatFullscreen] = useState(false);
+    const [inspectedPerson, setInspectedPerson] = useState<Person | null>(null);
+    const [dmSearch, setDmSearch] = useState(initialUrl.q);
+    const [showJump, setShowJump] = useState(false);
+    const [channelsCollapsed, setChannelsCollapsed] = useState(false);
+    const [dmsCollapsed, setDmsCollapsed] = useState(false);
+    const [dmVisibleCount, setDmVisibleCount] = useState(DM_PAGE_SIZE);
 
-    // ---------- Snippet modal ----------
+    const [showCreateModal, setShowCreateModal] = useState(false);
+    const [newChannelName, setNewChannelName] = useState('');
+    const [isNewChannelPrivate, setIsNewChannelPrivate] = useState(false);
+    const [isCreatingChannel, setIsCreatingChannel] = useState(false);
+    const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
+
+    const [showManageMembersModal, setShowManageMembersModal] = useState(false);
+    const [memberSearchQuery, setMemberSearchQuery] = useState('');
+    const [memberFilterTab, setMemberFilterTab] = useState<'all' | 'in_channel' | 'available'>('all');
+    const [updatingMemberId, setUpdatingMemberId] = useState<string | null>(null);
+
+    const [forwardingMsg, setForwardingMsg] = useState<ChatMessage | null>(null);
+    const [previewFile, setPreviewFile] = useState<AttachmentItem | null>(null);
+    const [activeCodeModal, setActiveCodeModal] = useState<{ code: string; language: string; lineCount: number } | null>(null);
+
     const [showSnippetModal, setShowSnippetModal] = useState(false);
     const [snippetLanguage, setSnippetLanguage] = useState('html');
     const [snippetCode, setSnippetCode] = useState('');
     const [snippetComment, setSnippetComment] = useState('');
 
-    // ---------- Unread tracking ----------
+    useEffect(() => {
+        if (!isChatFullscreen) return;
+        const prevOverflow = document.body.style.overflow;
+        document.body.style.overflow = 'hidden';
+
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (
+                e.key === 'Escape' &&
+                !showCreateModal && !showManageMembersModal && !forwardingMsg &&
+                !showSnippetModal && !activeCodeModal && !previewFile
+            ) {
+                setIsChatFullscreen(false);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => {
+            document.body.style.overflow = prevOverflow;
+            window.removeEventListener('keydown', onKeyDown);
+        };
+    }, [isChatFullscreen, showCreateModal, showManageMembersModal, forwardingMsg, showSnippetModal, activeCodeModal, previewFile]);
+
+    /* ── Unread state ── */
     const [unreadIds, setUnreadIds] = useState<Set<string>>(new Set());
     const [initialUnreadId, setInitialUnreadId] = useState<string | null>(null);
     const [unreadAboveCount, setUnreadAboveCount] = useState(0);
     const [unreadBelowCount, setUnreadBelowCount] = useState(0);
-    const [allCohortMessages, setAllCohortMessages] = useState<ChatMessage[]>([]);
-    const messageElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
 
-    const messagesEndRef = useRef<HTMLDivElement>(null);
+    /* ── Refs ── */
+    const fileInputRef = useRef<HTMLInputElement>(null);
     const feedContainerRef = useRef<HTMLDivElement>(null);
-    const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const editorRef = useRef<HTMLDivElement>(null);
+    const mentionRangeRef = useRef<{ node: Text; start: number; end: number } | null>(null);
+    const messageElementsRef = useRef(new Map<string, HTMLDivElement>());
+    const activeChannelRef = useRef<string>(activeChannel);
+    useEffect(() => { activeChannelRef.current = activeChannel; }, [activeChannel]);
+    const nearBottomRef = useRef(true);
+    const initialScrollPendingRef = useRef(true);
+    const prevLastIdRef = useRef<string | null>(null);
+    const scrollRafRef = useRef<number | null>(null);
+    const lastSendAtRef = useRef(0);
+    const dmCreatedRef = useRef<Set<string>>(new Set());
 
-    // Staff role
-    const isStaff = ['admin', 'facilitator', 'assessor', 'moderator'].includes(
-        user.role?.toLowerCase()
+    /* ── Derived ── */
+    const activeCohortName = useMemo(
+        () => cohorts.find(c => c.id === effectiveCohortId)?.name || `Cohort #${effectiveCohortId.slice(0, 8).toUpperCase()}`,
+        [cohorts, effectiveCohortId]
+    );
+    const activeChannelData = channels.find(c => c.id === activeChannel);
+    const rosterReady = rosterStatus === 'ready';
+    const feedReady = feedStatus === 'ready';
+    const visibleChannels = useMemo(() => channels.filter(c => !c.isDirect), [channels]);
+
+    const allMentionableUsers = useMemo(() => {
+        const seen = new Set<string>();
+        const out: Person[] = [];
+        [...cohortStaff, ...cohortUsers].forEach(p => {
+            if (p.uid === user.uid || seen.has(p.uid)) return;
+            seen.add(p.uid);
+            out.push(p);
+        });
+        return out;
+    }, [cohortStaff, cohortUsers, user.uid]);
+
+    const personByUid = useMemo(() => {
+        const m = new Map<string, Person>();
+        allMentionableUsers.forEach(p => m.set(p.uid, p));
+        const selfProf = profileCache.get(user.uid);
+        m.set(user.uid, {
+            uid: user.uid,
+            fullName: myName,
+            role: user.role || 'learner',
+            photoURL: selfProf?.photoURL,
+            bio: selfProf?.bio,
+            email: selfProf?.email,
+        });
+        return m;
+    }, [allMentionableUsers, user.uid, user.role, myName]);
+
+    const nameByUid = useMemo(() => {
+        const m = new Map<string, string>();
+        allMentionableUsers.forEach(p => m.set(p.uid, p.fullName));
+        return m;
+    }, [allMentionableUsers]);
+
+    const photoByUid = useMemo(() => {
+        const m = new Map<string, string>();
+        personByUid.forEach((p, uid) => { if (p.photoURL) m.set(uid, p.photoURL); });
+        return m;
+    }, [personByUid]);
+
+    const filteredMentionUsers = useMemo(
+        () => (mentionSearch !== null && rosterReady)
+            ? allMentionableUsers.filter(u => u.fullName.toLowerCase().includes(mentionSearch.toLowerCase())).slice(0, 8)
+            : [],
+        [mentionSearch, allMentionableUsers, rosterReady]
     );
 
-    // ============================================================================
-    // PRESENCE — heartbeat + cohort listener
-    // ============================================================================
+    const cohortMemberCount = cohortUsers.length + cohortStaff.filter(s => !cohortUsers.some(u => u.uid === s.uid)).length + 1;
+    const cohortOnlineCount = useMemo(() => {
+        const ids = new Set<string>([...cohortUsers, ...cohortStaff].map(u => u.uid));
+        ids.add(user.uid);
+        let n = 0;
+        onlineUserIds.forEach(id => { if (ids.has(id)) n++; });
+        return n;
+    }, [onlineUserIds, cohortUsers, cohortStaff, user.uid]);
+
+    const filteredDmUsers = useMemo(() => {
+        const q = dmSearch.trim().toLowerCase();
+        return q ? cohortUsers.filter(u => u.fullName.toLowerCase().includes(q)) : cohortUsers;
+    }, [cohortUsers, dmSearch]);
+
+    /* ── Read-timestamp helpers ── */
+    const readMapKey = `mlab_last_read_${user.uid}`;
+    const loadReadMap = (key: string): Record<string, number> => {
+        try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch { return {}; }
+    };
+    const lastReadRef = useRef<Record<string, number> | null>(null);
+    if (lastReadRef.current === null) lastReadRef.current = loadReadMap(readMapKey);
+    useEffect(() => { lastReadRef.current = loadReadMap(readMapKey); setReadTick(t => t + 1); }, [readMapKey]);
+    const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const getLastReadTimestamp = useCallback((channelId: string): number => lastReadRef.current?.[channelId] || 0, []);
+
+    const setLastReadTimestamp = useCallback((channelId: string, time: number) => {
+        const map = lastReadRef.current!;
+        if ((map[channelId] || 0) >= time - 1000) return;
+        map[channelId] = time;
+        setReadTick(t => t + 1);
+        if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = setTimeout(() => {
+            try { localStorage.setItem(readMapKey, JSON.stringify(map)); } catch { /* ignore */ }
+        }, 600);
+    }, [readMapKey]);
+
+    useEffect(() => () => { if (persistTimerRef.current) clearTimeout(persistTimerRef.current); }, []);
+
+    const unreadByChannel = useMemo(() => {
+        const map = lastReadRef.current || {};
+        const counts: Record<string, number> = {};
+        unreadStubs.forEach(m => {
+            if (m.senderId === user.uid) return;
+            if (m.ms > (map[m.channelId] || 0)) counts[m.channelId] = (counts[m.channelId] || 0) + 1;
+        });
+        return counts;
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [unreadStubs, readTick, user.uid]);
+
+    const scrollToBottom = useCallback((smooth = true) => {
+        const el = feedContainerRef.current;
+        if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    }, []);
+
+    const getDmChannelId = useCallback((targetUid: string) => {
+        const sorted = [user.uid, targetUid].sort();
+        return `dm_${sorted[0]}_${sorted[1]}`;
+    }, [user.uid]);
+
+    /* ============================================================
+       EFFECTS
+       ============================================================ */
 
     useEffect(() => {
         if (!user.uid) return;
+        getProfiles([user.uid]).catch(() => { });
         const userRef = doc(db, 'users', user.uid);
-
-        const markOnline = () => {
-            setDoc(
-                userRef,
-                { isOnline: true, lastActiveAt: serverTimestamp() },
-                { merge: true }
-            ).catch(() => { });
+        const mark = (isOnline: boolean) => {
+            setDoc(userRef, { isOnline, lastActiveAt: serverTimestamp() }, { merge: true }).catch(() => { });
         };
-        const markOffline = () => {
-            setDoc(
-                userRef,
-                { isOnline: false, lastActiveAt: serverTimestamp() },
-                { merge: true }
-            ).catch(() => { });
-        };
-
-        markOnline();
-
-        const handleVisibilityChange = () => {
-            if (document.visibilityState === 'hidden') markOffline();
-            else markOnline();
-        };
-
-        window.addEventListener('beforeunload', markOffline);
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-
+        mark(true);
+        const interval = setInterval(() => { if (document.visibilityState === 'visible') mark(true); }, PRESENCE_HEARTBEAT_MS);
+        const onVis = () => mark(document.visibilityState === 'visible');
+        const onUnload = () => mark(false);
+        window.addEventListener('beforeunload', onUnload);
+        document.addEventListener('visibilitychange', onVis);
         return () => {
-            markOffline();
-            window.removeEventListener('beforeunload', markOffline);
-            document.removeEventListener('visibilitychange', handleVisibilityChange);
+            clearInterval(interval);
+            mark(false);
+            window.removeEventListener('beforeunload', onUnload);
+            document.removeEventListener('visibilitychange', onVis);
         };
     }, [user.uid]);
 
+    // Presence — a light poll instead of a live listener on EVERY online user platform-wide
+    // (that listener re-fired on every heartbeat from every user and downloaded their full profile docs).
     useEffect(() => {
-        const q = query(collection(db, 'users'), where('isOnline', '==', true));
-        const unsubscribe = onSnapshot(q, (snapshot) => {
-            const onlineSet = new Set<string>();
-            snapshot.docs.forEach((docSnap) => onlineSet.add(docSnap.id));
-            setOnlineUserIds(onlineSet);
-        });
-        return () => unsubscribe();
-    }, []);
-
-    // ============================================================================
-    // UNREAD HELPERS
-    // ============================================================================
-
-    const getLastReadTimestamp = useCallback(
-        (channelId: string): number => {
+        if (!rosterReady) return;
+        let cancelled = false;
+        const poll = async () => {
+            if (document.visibilityState !== 'visible') return;
             try {
-                const raw = localStorage.getItem(`mlab_last_read_${user.uid}`);
-                if (raw) return JSON.parse(raw)[channelId] || 0;
-            } catch { }
-            return 0;
-        },
-        [user.uid]
-    );
-
-    const setLastReadTimestamp = useCallback(
-        (channelId: string, time: number) => {
-            try {
-                const raw = localStorage.getItem(`mlab_last_read_${user.uid}`);
-                const map = raw ? JSON.parse(raw) : {};
-                map[channelId] = time;
-                localStorage.setItem(`mlab_last_read_${user.uid}`, JSON.stringify(map));
-            } catch { }
-        },
-        [user.uid]
-    );
-
-    const getMsgTimeMs = (msg: ChatMessage): number => {
-        if (!msg.createdAt) return 0;
-        if (typeof msg.createdAt.toDate === 'function') return msg.createdAt.toDate().getTime();
-        if (msg.createdAt.seconds) return msg.createdAt.seconds * 1000;
-        const parsed = new Date(msg.createdAt).getTime();
-        return isNaN(parsed) ? 0 : parsed;
-    };
-
-    // ============================================================================
-    // ESC closes active modal
-    // ============================================================================
-
-    useEffect(() => {
-        const handleEscape = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') {
-                if (activeCodeModal) setActiveCodeModal(null);
-                else if (previewFile) setPreviewFile(null);
-            }
+                const snap = await timed('presence', getDocs(query(collection(db, 'users'), where('isOnline', '==', true))), 10000);
+                if (cancelled) return;
+                const now = Date.now();
+                const set = new Set<string>();
+                snap.docs.forEach(d => {
+                    const la = d.get('lastActiveAt');
+                    if (!la || now - toMs(la) < PRESENCE_STALE_MS) set.add(d.id);
+                });
+                setOnlineUserIds(prev => (sameSet(prev, set) ? prev : set));
+            } catch { /* presence is non-critical */ }
         };
-        window.addEventListener('keydown', handleEscape);
-        return () => window.removeEventListener('keydown', handleEscape);
-    }, [previewFile, activeCodeModal]);
+        poll();
+        const interval = setInterval(poll, PRESENCE_POLL_MS);
+        const onVis = () => { if (document.visibilityState === 'visible') poll(); };
+        document.addEventListener('visibilitychange', onVis);
+        return () => { cancelled = true; clearInterval(interval); document.removeEventListener('visibilitychange', onVis); };
+    }, [rosterReady]);
 
-    // Auto-hide the "NEW MESSAGES" divider
     useEffect(() => {
         if (unreadIds.size === 0 && initialUnreadId !== null) {
-            const timer = setTimeout(() => setInitialUnreadId(null), 1500);
-            return () => clearTimeout(timer);
+            const t = setTimeout(() => setInitialUnreadId(null), 1500);
+            return () => clearTimeout(t);
         }
     }, [unreadIds.size, initialUnreadId]);
 
-    // ============================================================================
-    // DM HELPERS
-    // ============================================================================
+    useLayoutEffect(() => {
+        dlog('reset for cohort', effectiveCohortId);
+        const cachedRoster = rosterCache.get(effectiveCohortId);
+        const cachedStaff = staffCache.get(effectiveCohortId);
 
-    const getDmChannelId = (targetUid: string) => {
-        const sortedUids = [user.uid, targetUid].sort();
-        return `dm_${sortedUids[0]}_${sortedUids[1]}`;
-    };
+        setActiveChannel(
+            urlDmRef.current ? '' : (urlChannelRef.current || (effectiveCohortId ? `${effectiveCohortId}_general` : ''))
+        );
+        setActiveDmUser(null);
+        setInspectedPerson(null);
+        setChannels([]);
+        setChannelsStatus('loading');
+        setCohortUsers(cachedRoster ? cachedRoster.members : []);
+        setRosterStatus(cachedRoster ? 'ready' : 'loading');
+        setRosterPartial(false);
+        setCohortStaff(cachedStaff ? cachedStaff.staff : []);
+        setStaffLoaded(!!cachedStaff);
+        setUnreadStubs([]);
+        setBgEnabled(false);
+        setLiveMessages([]);
+        setOlderMessages([]);
+        setFeedStatus('loading');
+        setUnreadIds(new Set());
+        setInitialUnreadId(null);
+        setUnreadAboveCount(0);
+        setUnreadBelowCount(0);
+        setReplyingTo(null);
+        setDmSearch('');
+        setDmVisibleCount(DM_PAGE_SIZE);
+        initialScrollPendingRef.current = true;
+        prevLastIdRef.current = null;
+    }, [effectiveCohortId]);
 
-    const openDirectMessage = async (targetUser: {
-        uid: string;
-        fullName: string;
-        role: string;
-    }) => {
-        const dmId = getDmChannelId(targetUser.uid);
-        const existingChannel = channels.find((c) => c.id === dmId);
-
-        if (!existingChannel) {
-            try {
-                const channelRef = doc(db, 'community_channels', dmId);
-                await updateDoc(channelRef, {
-                    cohortId,
-                    name: sanitizeDisplayName(targetUser.fullName, targetUser.uid),
-                    isPrivate: true,
-                    isDirect: true,
-                    members: [user.uid, targetUser.uid],
-                    createdBy: user.uid,
-                    createdAt: serverTimestamp(),
-                }).catch(async () => {
-                    await setDoc(channelRef, {
-                        cohortId,
-                        name: sanitizeDisplayName(targetUser.fullName, targetUser.uid),
-                        isPrivate: true,
-                        isDirect: true,
-                        members: [user.uid, targetUser.uid],
-                        createdBy: user.uid,
-                        createdAt: serverTimestamp(),
-                    });
-                });
-            } catch (err) {
-                // Non-fatal: DM channel will fall back to the existing record
-            }
-        }
-
-        setActiveDmUser(targetUser);
-        setActiveChannel(dmId);
-    };
-
-    // ============================================================================
-    // REACTIONS / FORWARD / MEMBER TOGGLE
-    // ============================================================================
-
-    const toggleReaction = async (messageId: string, emoji: string) => {
-        const msg = messages.find((m) => m.id === messageId);
-        if (!msg) return;
-        const currentUids = msg.reactions?.[emoji] || [];
-        const hasReacted = currentUids.includes(user.uid);
-        const msgRef = doc(db, 'community_messages', messageId);
-        await updateDoc(msgRef, {
-            [`reactions.${emoji}`]: hasReacted ? arrayRemove(user.uid) : arrayUnion(user.uid),
-        });
-    };
-
-    const executeForward = async (destinationChannelId: string) => {
-        if (!forwardingMsg) return;
-        const currentChannelName = activeChannelData?.name || 'chat';
-        await addDoc(collection(db, 'community_messages'), {
-            cohortId,
-            channelId: destinationChannelId,
-            text: forwardingMsg.text,
-            senderId: user.uid,
-            senderName: sanitizeDisplayName(user.fullName, user.uid),
-            senderRole: user.role || 'learner',
-            createdAt: serverTimestamp(),
-            attachments: forwardingMsg.attachments || [],
-            forwardedFrom: {
-                channelName: currentChannelName,
-                originalSender: sanitizeDisplayName(forwardingMsg.senderName, forwardingMsg.senderId),
-            },
-        });
-        setShowForwardModal(false);
-        setForwardingMsg(null);
-    };
-
-    const toggleMember = async (memberId: string, isCurrentlyMember: boolean) => {
-        if (!activeChannel) return;
-        setUpdatingMemberId(memberId);
-        const channelRef = doc(db, 'community_channels', activeChannel);
-        try {
-            await updateDoc(channelRef, {
-                members: isCurrentlyMember ? arrayRemove(memberId) : arrayUnion(memberId),
-            });
-        } catch (error) {
-            console.error('Failed to update members', error);
-        } finally {
-            setUpdatingMemberId(null);
-        }
-    };
-
-    // ============================================================================
-    // SCROLL HELPERS
-    // ============================================================================
-
-    const scrollToBottom = (smooth = true) => {
-        messagesEndRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
-    };
-
-    // ============================================================================
-    // COHORT-WIDE MESSAGE SNAPSHOT (unread badge source)
-    // ============================================================================
+    useEffect(() => { setDmVisibleCount(DM_PAGE_SIZE); }, [dmSearch]);
 
     useEffect(() => {
-        if (!cohortId) return;
+        const t = setTimeout(() => setBgEnabled(true), 4000);
+        return () => clearTimeout(t);
+    }, [effectiveCohortId]);
+
+    useEffect(() => {
+        const t = setTimeout(() => {
+            const pendingChannel = urlChannelRef.current;
+            const pendingDm = urlDmRef.current;
+            writeHubUrlParams({
+                cohort: effectiveCohortId,
+                channel: pendingChannel
+                    || (!pendingDm && !activeDmUser && activeChannel && !activeChannel.startsWith('dm_') ? activeChannel : ''),
+                dm: pendingDm || (activeDmUser ? activeDmUser.uid : ''),
+                q: dmSearch,
+            });
+        }, 250);
+        return () => clearTimeout(t);
+    }, [effectiveCohortId, activeChannel, activeDmUser, dmSearch]);
+
+    const accessibleChannelIdsKey = useMemo(
+        () => channels.map(c => c.id).sort().join(','),
+        [channels]
+    );
+
+    useEffect(() => {
+        if (!effectiveCohortId || !bgEnabled || !accessibleChannelIdsKey) {
+            setUnreadStubs([]);
+            return;
+        }
+        const channelIds = accessibleChannelIdsKey.split(',').filter(Boolean);
+        if (channelIds.length === 0) return;
+
+        let cancelled = false;
+        const stubsByChunk = new Map<number, UnreadStub[]>();
+        const unsubs: Array<() => void> = [];
+
+        const emitMerged = () => {
+            if (cancelled) return;
+            const merged: UnreadStub[] = [];
+            stubsByChunk.forEach(list => merged.push(...list));
+            setUnreadStubs(merged);
+        };
+
+        chunk(channelIds, 30).forEach((idsChunk, idx) => {
+            const q = query(
+                collection(db, 'community_messages'),
+                where('cohortId', '==', effectiveCohortId),
+                where('channelId', 'in', idsChunk),
+                limit(150)
+            );
+            const unsub = onSnapshot(q, snap => {
+                stubsByChunk.set(idx, snap.docs.map(d => ({
+                    channelId: d.get('channelId') as string,
+                    senderId: d.get('senderId') as string,
+                    ms: toMs(d.get('createdAt')),
+                })));
+                emitMerged();
+            }, err => {
+                console.warn('[CommunityHub] unread chunk skipped:', err?.message);
+            });
+            unsubs.push(unsub);
+        });
+
+        return () => {
+            cancelled = true;
+            unsubs.forEach(fn => fn());
+        };
+    }, [effectiveCohortId, bgEnabled, accessibleChannelIdsKey]);
+
+    // Channels
+    useEffect(() => {
+        if (!effectiveCohortId) return;
+        let cancelled = false;
+        setChannelsStatus(prev => (channelsRef.current.length > 0 ? prev : 'loading'));
+
+        const watchdog = setTimeout(() => {
+            if (!cancelled) setChannelsStatus(prev => (prev === 'loading' ? 'timeout' : prev));
+        }, LOAD_TIMEOUT_MS);
+
+        const publicMap = new Map<string, Channel>();
+        const memberMap = new Map<string, Channel>();
+        let publicLoaded = false;
+        let memberLoaded = false;
+
+        const reconcile = () => {
+            if (cancelled || !publicLoaded || !memberLoaded) return;
+            const merged = new Map<string, Channel>([...publicMap, ...memberMap]);
+            const accessible = Array.from(merged.values()).filter(c =>
+                c.isDirect
+                    ? !!c.members?.includes(user.uid)
+                    : (!c.isPrivate || !!c.members?.includes(user.uid) || isStaff)
+            );
+
+            if (!accessible.some(c => c.name === 'general')) {
+                setDoc(doc(db, 'community_channels', `${effectiveCohortId}_general`), {
+                    cohortId: effectiveCohortId, name: 'general', isPrivate: false, isDirect: false, members: [], createdBy: 'system', createdAt: serverTimestamp()
+                }, { merge: true }).catch(() => { });
+
+                accessible.unshift({
+                    id: `${effectiveCohortId}_general`,
+                    name: 'general',
+                    isPrivate: false,
+                    isDirect: false,
+                    members: [],
+                    createdBy: 'system',
+                });
+            }
+
+            clearTimeout(watchdog);
+            accessible.sort((a, b) => collator.compare(a.name, b.name));
+            setChannels(accessible);
+            setChannelsStatus('ready');
+
+            const current = activeChannelRef.current;
+            if (!accessible.some(c => c.id === current) && !current.startsWith('dm_') && !urlDmRef.current) {
+                const general = accessible.find(c => c.name === 'general');
+                setActiveChannel(general ? general.id : (accessible[0]?.id || ''));
+            }
+            urlChannelRef.current = '';
+        };
+
+        const onErr = (err: any) => {
+            if (cancelled) return;
+            clearTimeout(watchdog);
+            console.error('[CommunityHub] channels failed:', err?.message);
+            setChannelsStatus('error');
+        };
+
+        // 1. Public channels (or all non-DM channels for staff)
+        const unsubPublic = onSnapshot(
+            query(
+                collection(db, 'community_channels'),
+                where('cohortId', '==', effectiveCohortId),
+                where('isPrivate', '==', false)
+            ),
+            snap => {
+                publicMap.clear();
+                snap.docs.forEach(d => publicMap.set(d.id, { id: d.id, ...d.data() } as Channel));
+                publicLoaded = true;
+                reconcile();
+            },
+            onErr
+        );
+
+        // 2. Private channels & DMs where current user is a member
+        const unsubMember = onSnapshot(
+            query(
+                collection(db, 'community_channels'),
+                where('cohortId', '==', effectiveCohortId),
+                where('members', 'array-contains', user.uid)
+            ),
+            snap => {
+                memberMap.clear();
+                snap.docs.forEach(d => memberMap.set(d.id, { id: d.id, ...d.data() } as Channel));
+                memberLoaded = true;
+                reconcile();
+            },
+            onErr
+        );
+
+        return () => {
+            cancelled = true;
+            clearTimeout(watchdog);
+            unsubPublic();
+            unsubMember();
+        };
+    }, [effectiveCohortId, user.uid, isStaff, channelsRetryNonce]);
+
+    // Cohort staff
+    useEffect(() => {
+        if (!effectiveCohortId) return;
+        const cached = staffCache.get(effectiveCohortId);
+        if (cached && Date.now() - cached.at < ROSTER_TTL_MS) return;
+        let cancelled = false;
+        loadStaff(effectiveCohortId)
+            .then(staff => {
+                if (cancelled) return;
+                staffCache.set(effectiveCohortId, { staff, at: Date.now() });
+                setCohortStaff(staff);
+            })
+            .catch(err => console.warn('[CommunityHub] staff fetch failed:', err?.message))
+            .finally(() => { if (!cancelled) setStaffLoaded(true); });
+        return () => { cancelled = true; };
+    }, [effectiveCohortId]);
+
+    // Active channel messages (live tail + cursor setup for older pages)
+    useEffect(() => {
+        if (!effectiveCohortId || !activeChannel) {
+            setLiveMessages([]);
+            setOlderMessages([]);
+            setHasMoreHistory(false);
+            oldestCursorRef.current = null;
+            setUnreadIds(new Set());
+            setInitialUnreadId(null);
+            return;
+        }
+        let cancelled = false;
+        setFeedStatus('loading');
+        setLiveMessages([]);
+        setOlderMessages([]);
+        setHasMoreHistory(false);
+        oldestCursorRef.current = null;
+        loadingOlderLockRef.current = false;
+        scrollRestoreRef.current = null;
+        setUnreadIds(new Set());
+        setInitialUnreadId(null);
+        setUnreadAboveCount(0);
+        setUnreadBelowCount(0);
+        initialScrollPendingRef.current = true;
+        prevLastIdRef.current = null;
+        nearBottomRef.current = true;
+        setShowJump(false);
+
+        const watchdog = setTimeout(() => {
+            if (!cancelled) setFeedStatus(prev => (prev === 'loading' ? 'timeout' : prev));
+        }, LOAD_TIMEOUT_MS);
+
         const q = query(
             collection(db, 'community_messages'),
-            where('cohortId', '==', cohortId),
-            limit(150)
+            where('cohortId', '==', effectiveCohortId),
+            where('channelId', '==', activeChannel),
+            orderBy('createdAt', 'desc'),
+            limit(PAGE_SIZE)
         );
-        const unsubscribe = onSnapshot(
-            q,
-            (snapshot) => {
-                const fetched = snapshot.docs.map((d) => ({ id: d.id, ...d.data() })) as ChatMessage[];
-                setAllCohortMessages(fetched);
-                setHasInitiallyLoadedCohortMessages(true);
-            },
-            (error) => {
-                console.error('CommunityHub - cohort message snapshot failed:', error);
-                setHasInitiallyLoadedCohortMessages(true);
-            }
-        );
-        return () => unsubscribe();
-    }, [cohortId]);
 
-    // ============================================================================
-    // VISIBILITY OBSERVER (auto-clears unread when scrolled into view)
-    // ============================================================================
+        let firstSnapshot = true;
+        const unsub = onSnapshot(q, snapshot => {
+            if (cancelled) return;
+            clearTimeout(watchdog);
+            const lastRead = getLastReadTimestamp(activeChannel);
+            const docs = snapshot.docs;
+            const chronological = (docs.map(d => ({ id: d.id, ...d.data() })) as ChatMessage[]).reverse();
+
+            // Set initial pagination cursor from the oldest doc in the first snapshot
+            if (firstSnapshot) {
+                oldestCursorRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
+                setHasMoreHistory(docs.length === PAGE_SIZE);
+            }
+
+            const unread = new Set<string>();
+            let firstUnread: string | null = null;
+            chronological.forEach(m => {
+                if (m.senderId !== user.uid && getMsgTimeMs(m) > lastRead) {
+                    unread.add(m.id);
+                    if (!firstUnread) firstUnread = m.id;
+                }
+            });
+
+            setLiveMessages(chronological);
+            setUnreadIds(unread);
+            if (firstSnapshot) setInitialUnreadId(firstUnread);
+            setFeedStatus('ready');
+            if (firstSnapshot) { setBgEnabled(true); firstSnapshot = false; }
+        }, err => {
+            if (cancelled) return;
+            clearTimeout(watchdog);
+            console.error('[CommunityHub] messages failed:', err?.message);
+            setFeedStatus('error');
+        });
+
+        return () => { cancelled = true; clearTimeout(watchdog); unsub(); };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [effectiveCohortId, activeChannel, feedRetryNonce]);
+
+    // Fetch next page of older messages using startAfter cursor
+    const loadOlderMessages = useCallback(async () => {
+        if (
+            !effectiveCohortId ||
+            !activeChannel ||
+            !hasMoreHistory ||
+            !oldestCursorRef.current ||
+            loadingOlderLockRef.current
+        ) return;
+
+        loadingOlderLockRef.current = true;
+        setIsLoadingOlder(true);
+
+        try {
+            const q = query(
+                collection(db, 'community_messages'),
+                where('cohortId', '==', effectiveCohortId),
+                where('channelId', '==', activeChannel),
+                orderBy('createdAt', 'desc'),
+                startAfter(oldestCursorRef.current),
+                limit(PAGE_SIZE)
+            );
+            const snap = await getDocs(q);
+            const docs = snap.docs;
+
+            if (docs.length > 0) {
+                oldestCursorRef.current = docs[docs.length - 1];
+                const olderBatch = (docs.map(d => ({ id: d.id, ...d.data() })) as ChatMessage[]).reverse();
+
+                const el = feedContainerRef.current;
+                if (el) {
+                    scrollRestoreRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+                }
+                setOlderMessages(prev => [...olderBatch, ...prev]);
+            }
+            setHasMoreHistory(docs.length === PAGE_SIZE);
+        } catch (err) {
+            console.error('[CommunityHub] failed to load older messages:', err);
+        } finally {
+            loadingOlderLockRef.current = false;
+            setIsLoadingOlder(false);
+        }
+    }, [effectiveCohortId, activeChannel, hasMoreHistory]);
+
+    // Restore exact scroll offset after prepending older messages so the view doesn't jump
+    useLayoutEffect(() => {
+        const pending = scrollRestoreRef.current;
+        const el = feedContainerRef.current;
+        if (pending && el) {
+            const delta = el.scrollHeight - pending.prevHeight;
+            el.scrollTop = pending.prevTop + delta;
+            scrollRestoreRef.current = null;
+        }
+    }, [olderMessages]);
+
+    useLayoutEffect(() => {
+        if (feedStatus !== 'ready') return;
+        const last = messages[messages.length - 1];
+        if (initialScrollPendingRef.current) {
+            scrollToBottom(false);
+            initialScrollPendingRef.current = false;
+        } else if (last && last.id !== prevLastIdRef.current && (nearBottomRef.current || last.senderId === user.uid)) {
+            scrollToBottom(true);
+        }
+        prevLastIdRef.current = last?.id ?? null;
+    }, [messages, feedStatus, scrollToBottom, user.uid]);
+
+    // Roster — two phases so a slow profile lookup can never block the screen:
+    //   1) enrollments → members usable immediately (cached / stored names or pseudonyms; never IDs)
+    //   2) profile + idNumber enrichment in the background (names, avatars, bios)
+    useEffect(() => {
+        if (!effectiveCohortId) return;
+        let cancelled = false;
+        const cached = rosterCache.get(effectiveCohortId);
+        const fresh = !!cached && Date.now() - cached.at < ROSTER_TTL_MS;
+        if (fresh && rosterRetryNonce === 0) { rosterLoadedAtRef.current = cached!.at; return; }
+        if (!cached) setRosterStatus('loading');
+
+        (async () => {
+            let draft: RosterDraft;
+            try {
+                draft = await timed('roster:enrollments', fetchEnrollmentDraft(effectiveCohortId, user.uid), ENROLLMENT_TIMEOUT_MS);
+            } catch (err: any) {
+                if (!cancelled && !cached) setRosterStatus(err?.message === 'TIMEOUT' ? 'timeout' : 'error');
+                return;
+            }
+            if (cancelled) return;
+
+            if (!cached) {
+                setCohortUsers(draftToPeople(draft));
+                setRosterStatus('ready');
+            }
+
+            try {
+                const full = await timed('roster:profiles', enrichDraft(draft, user.uid), ENRICH_TIMEOUT_MS);
+                if (cancelled) return;
+                const at = Date.now();
+                rosterCache.set(effectiveCohortId, { members: full, at });
+                rosterLoadedAtRef.current = at;
+                setCohortUsers(full);
+                setRosterStatus('ready');
+                setRosterPartial(false);
+            } catch {
+                if (!cancelled) setRosterPartial(true); // list is usable; names/avatars still loading
+            }
+        })();
+
+        return () => { cancelled = true; };
+    }, [effectiveCohortId, user.uid, rosterRetryNonce]);
+
+    useEffect(() => {
+        const onVis = () => {
+            if (document.visibilityState === 'visible' && rosterLoadedAtRef.current && Date.now() - rosterLoadedAtRef.current > ROSTER_TTL_MS) {
+                setRosterRetryNonce(n => n + 1);
+            }
+        };
+        document.addEventListener('visibilitychange', onVis);
+        return () => document.removeEventListener('visibilitychange', onVis);
+    }, []);
+
+    const openDirectMessage = useCallback((target: Person) => {
+        urlChannelRef.current = '';
+        const dmId = getDmChannelId(target.uid);
+        if (!dmCreatedRef.current.has(dmId) && !channelsRef.current.some(c => c.id === dmId)) {
+            dmCreatedRef.current.add(dmId);
+            setDoc(doc(db, 'community_channels', dmId), {
+                cohortId: effectiveCohortId, name: target.fullName, isPrivate: true, isDirect: true,
+                members: [user.uid, target.uid], createdBy: user.uid, createdAt: serverTimestamp()
+            }, { merge: true }).catch(err => {
+                dmCreatedRef.current.delete(dmId);
+                console.error('[CommunityHub] failed to establish DM channel:', err);
+            });
+        }
+        setActiveDmUser(target);
+        setActiveChannel(dmId);
+        setInspectedPerson(target);
+        setReplyingTo(null);
+    }, [effectiveCohortId, user.uid, getDmChannelId]);
+
+    useEffect(() => {
+        const wantUid = urlDmRef.current;
+        if (!wantUid || rosterStatus === 'loading' || !staffLoaded) return;
+        urlDmRef.current = '';
+        const person = rosterStatus === 'ready' ? [...cohortStaff, ...cohortUsers].find(p => p.uid === wantUid) : undefined;
+        if (person) {
+            openDirectMessage(person);
+        } else {
+            writeHubUrlParams({ dm: '' });
+            setActiveChannel(urlChannelRef.current || `${effectiveCohortId}_general`);
+        }
+    }, [rosterStatus, staffLoaded, cohortUsers, cohortStaff, openDirectMessage, effectiveCohortId]);
 
     useEffect(() => {
         const container = feedContainerRef.current;
         if (!container || !activeChannel || messages.length === 0) return;
-
-        const observer = new IntersectionObserver(
-            (entries) => {
-                const readBatch: string[] = [];
-                entries.forEach((entry) => {
-                    if (entry.isIntersecting) {
-                        const msgId = entry.target.getAttribute('data-msg-id');
-                        if (msgId) readBatch.push(msgId);
-                    }
-                });
-
-                if (readBatch.length > 0) {
-                    setUnreadIds((prev) => {
-                        const next = new Set(prev);
-                        let changed = false;
-                        readBatch.forEach((id) => {
-                            if (next.has(id)) {
-                                next.delete(id);
-                                changed = true;
-                            }
-                        });
-                        return changed ? next : prev;
-                    });
-                    setLastReadTimestamp(activeChannel, Date.now());
+        const observer = new IntersectionObserver(entries => {
+            const batch: string[] = [];
+            entries.forEach(e => {
+                if (e.isIntersecting) {
+                    const id = e.target.getAttribute('data-msg-id');
+                    if (id) batch.push(id);
                 }
-            },
-            { root: container, threshold: 0.1 }
-        );
-
-        messageElementsRef.current.forEach((el) => observer.observe(el));
+            });
+            if (batch.length > 0) {
+                setUnreadIds(prev => {
+                    const next = new Set(prev);
+                    let changed = false;
+                    batch.forEach(id => { if (next.delete(id)) changed = true; });
+                    return changed ? next : prev;
+                });
+                setLastReadTimestamp(activeChannel, Date.now());
+            }
+        }, { root: container, threshold: 0.1 });
+        messageElementsRef.current.forEach(el => observer.observe(el));
         return () => observer.disconnect();
     }, [messages, activeChannel, setLastReadTimestamp]);
-
-    // ============================================================================
-    // UNREAD SCROLL POSITIONS
-    // ============================================================================
 
     const updateUnreadScrollPositions = useCallback(() => {
         const container = feedContainerRef.current;
@@ -923,7903 +2634,1292 @@ export const CommunityHub: React.FC<CommunityHubProps> = ({
             setUnreadBelowCount(0);
             return;
         }
-
-        const containerRect = container.getBoundingClientRect();
-        let above = 0;
-        let below = 0;
-
-        unreadIds.forEach((id) => {
+        const rect = container.getBoundingClientRect();
+        let above = 0, below = 0;
+        unreadIds.forEach(id => {
             const el = messageElementsRef.current.get(id);
             if (!el) return;
-            const rect = el.getBoundingClientRect();
-            if (rect.bottom < containerRect.top + 10) above++;
-            else if (rect.top > containerRect.bottom - 10) below++;
+            const r = el.getBoundingClientRect();
+            if (r.bottom < rect.top + 10) above++;
+            else if (r.top > rect.bottom - 10) below++;
         });
-
         setUnreadAboveCount(above);
         setUnreadBelowCount(below);
     }, [unreadIds]);
 
-    useEffect(() => {
-        updateUnreadScrollPositions();
-    }, [updateUnreadScrollPositions]);
+    useEffect(() => { updateUnreadScrollPositions(); }, [unreadIds, messages, updateUnreadScrollPositions]);
+
+    const handleFeedScroll = useCallback(() => {
+        const el = feedContainerRef.current;
+        if (el) {
+            const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+            nearBottomRef.current = near;
+            setShowJump(prev => (prev === !near ? prev : !near));
+
+            if (el.scrollTop < 80 && hasMoreHistory && !loadingOlderLockRef.current) {
+                loadOlderMessages();
+            }
+        }
+        if (scrollRafRef.current != null) return;
+        scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            updateUnreadScrollPositions();
+        });
+    }, [updateUnreadScrollPositions, hasMoreHistory, loadOlderMessages]);
+
+    useEffect(() => () => {
+        if (scrollRafRef.current != null) cancelAnimationFrame(scrollRafRef.current);
+        messageElementsRef.current.clear();
+    }, []);
+
+    /* ============================================================
+       STABLE CALLBACKS
+       ============================================================ */
+
+    const registerEl = useCallback((id: string, el: HTMLDivElement | null) => {
+        if (el) messageElementsRef.current.set(id, el);
+        else messageElementsRef.current.delete(id);
+    }, []);
+
+    const toggleReaction = useCallback(async (messageId: string, emoji: string, hasReacted: boolean) => {
+        try {
+            await updateDoc(doc(db, 'community_messages', messageId), {
+                [`reactions.${emoji}`]: hasReacted ? arrayRemove(user.uid) : arrayUnion(user.uid)
+            });
+        } catch (err) {
+            console.error('[CommunityHub] failed to toggle reaction:', err);
+        }
+    }, [user.uid]);
+
+    const handleReply = useCallback((msg: ChatMessage) => {
+        setReplyingTo(msg);
+        editorRef.current?.focus();
+    }, []);
+    const handleForward = useCallback((msg: ChatMessage) => setForwardingMsg(msg), []);
+    const handleDeleteMessage = useCallback(async (messageId: string) => {
+        try { await deleteDoc(doc(db, 'community_messages', messageId)); }
+        catch (err) { console.error('[CommunityHub] failed to delete message:', err); }
+    }, []);
+    const handlePreview = useCallback((att: AttachmentItem) => setPreviewFile(att), []);
+    const handleOpenCode = useCallback((code: string, language: string, lineCount: number) => {
+        setActiveCodeModal({ code, language, lineCount });
+    }, []);
+    const closeCodeModal = useCallback(() => setActiveCodeModal(null), []);
+    const closePreview = useCallback(() => setPreviewFile(null), []);
+
+    const handleInspectProfileByUid = useCallback((uid: string, fallbackName: string, fallbackRole: string) => {
+        const existing = personByUid.get(uid);
+        if (existing) {
+            setInspectedPerson({ ...existing, cohortName: activeCohortName });
+            return;
+        }
+        setInspectedPerson({
+            uid,
+            fullName: safeName(fallbackName, uid),
+            role: fallbackRole || 'learner',
+            cohortName: activeCohortName,
+        });
+        getProfiles([uid]).then(map => {
+            const prof = map.get(uid);
+            if (prof) {
+                setInspectedPerson(prev => (prev && prev.uid === uid ? {
+                    ...prev,
+                    fullName: safeName(prof.name || prev.fullName, uid),
+                    role: prof.role || prev.role,
+                    photoURL: prof.photoURL,
+                    bio: prof.bio,
+                    email: prof.email,
+                } : prev));
+            }
+        }).catch(() => { });
+    }, [personByUid, activeCohortName]);
+
+    const handleInspectPerson = useCallback((p: Person) => {
+        setInspectedPerson({ ...p, cohortName: activeCohortName });
+    }, [activeCohortName]);
+
+    const handleCohortSelect = useCallback((next: string) => {
+        if (!next || next === effectiveCohortId) return;
+        urlCohortRef.current = '';
+        setLocalCohortId(next);
+        urlChannelRef.current = '';
+        urlDmRef.current = '';
+        try { onCohortChange?.(next); } catch (err) { console.error('[CommunityHub] onCohortChange threw:', err); }
+    }, [effectiveCohortId, onCohortChange]);
+
+    /* ============================================================
+       ACTIONS
+       ============================================================ */
 
     const scrollToFirstUnread = () => {
-        const targetId = initialUnreadId || Array.from(unreadIds)[0];
-        if (targetId) {
-            const el = messageElementsRef.current.get(targetId);
-            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const target = initialUnreadId || Array.from(unreadIds)[0];
+        if (target) messageElementsRef.current.get(target)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+
+    const openChannel = (id: string) => {
+        urlDmRef.current = '';
+        setActiveDmUser(null);
+        setActiveChannel(id);
+        setReplyingTo(null);
+    };
+
+    const executeForward = async (destinationChannelId: string) => {
+        if (!forwardingMsg) return;
+        try {
+            await addDoc(collection(db, 'community_messages'), {
+                cohortId: effectiveCohortId,
+                channelId: destinationChannelId,
+                text: forwardingMsg.text,
+                senderId: user.uid,
+                senderName: myName,
+                senderRole: user.role || 'learner',
+                createdAt: serverTimestamp(),
+                attachments: forwardingMsg.attachments || [],
+                mentions: [],
+                forwardedFrom: {
+                    channelName: activeDmUser ? 'a direct message' : (activeChannelData?.name || 'chat'),
+                    originalSender: safeName(forwardingMsg.senderName, forwardingMsg.senderId)
+                }
+            });
+        } catch (err) {
+            console.error('[CommunityHub] failed to forward message:', err);
+        } finally {
+            setForwardingMsg(null);
         }
     };
 
-    // ============================================================================
-    // CHANNEL SUBSCRIPTION
-    // ============================================================================
-
-    const activeChannelRef = useRef<string>(activeChannel);
-    useEffect(() => {
-        activeChannelRef.current = activeChannel;
-    }, [activeChannel]);
-
-    useEffect(() => {
-        if (!cohortId) return;
-
-        let timeoutId: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-            setChannelsError('Network timed out while loading channels.');
-            setHasInitiallyLoadedChannels(true);
-        }, LOAD_TIMEOUT_MS);
-
-        const q = query(collection(db, 'community_channels'), where('cohortId', '==', cohortId));
-
-        const unsubscribe = onSnapshot(
-            q,
-            (snapshot) => {
-                if (timeoutId) {
-                    clearTimeout(timeoutId);
-                    timeoutId = null;
-                }
-
-                const fetchedChannels = snapshot.docs.map((d) => ({
-                    id: d.id,
-                    ...d.data(),
-                })) as Channel[];
-
-                const accessibleChannels = fetchedChannels.filter(
-                    (c) => !c.isPrivate || (c.members && c.members.includes(user.uid)) || isStaff
-                );
-
-                const hasGeneralChannel = fetchedChannels.some((c) => c.name === 'general');
-                if (!hasGeneralChannel && cohortId) {
-                    const generalDocRef = doc(db, 'community_channels', `${cohortId}_general`);
-                    setDoc(
-                        generalDocRef,
-                        {
-                            cohortId,
-                            name: 'general',
-                            isPrivate: false,
-                            members: [],
-                            createdBy: 'system',
-                            createdAt: serverTimestamp(),
-                        },
-                        { merge: true }
-                    ).catch(() => { });
-                }
-
-                const channelsToShow: Channel[] =
-                    accessibleChannels.length > 0
-                        ? accessibleChannels
-                        : cohortId
-                            ? [
-                                {
-                                    id: `${cohortId}_general`,
-                                    name: 'general',
-                                    isPrivate: false,
-                                    isDirect: false,
-                                    members: [],
-                                    createdBy: 'system',
-                                } as Channel,
-                            ]
-                            : [];
-
-                channelsToShow.sort((a, b) => a.name.localeCompare(b.name));
-                setChannels(channelsToShow);
-                setHasInitiallyLoadedChannels(true);
-                setChannelsError(null);
-
-                const currentActive = activeChannelRef.current;
-                const isValidChannel = channelsToShow.some((c) => c.id === currentActive);
-                const isCurrentDm = currentActive.startsWith('dm_');
-                if (!isValidChannel && !isCurrentDm) {
-                    const generalChannel = channelsToShow.find((c) => c.name === 'general');
-                    setActiveChannel(generalChannel ? generalChannel.id : channelsToShow[0]?.id || '');
-                }
-            },
-            () => {
-                if (timeoutId) {
-                    clearTimeout(timeoutId);
-                    timeoutId = null;
-                }
-                setChannelsError('Could not load channels. Please retry.');
-                setHasInitiallyLoadedChannels(true);
-            }
-        );
-
-        return () => {
-            if (timeoutId) clearTimeout(timeoutId);
-            unsubscribe();
-        };
-    }, [cohortId, user.uid, user.role, isStaff, reloadChannelsKey]);
-
-    // ============================================================================
-    // COHORT CHANGE — synchronous reset before paint
-    // ============================================================================
-
-    useLayoutEffect(() => {
-        const generalChannelId = `${cohortId}_general`;
-        setActiveChannel(generalChannelId);
-        setActiveDmUser(null);
-
-        setChannels([
-            {
-                id: generalChannelId,
-                name: 'general',
-                isPrivate: false,
-                isDirect: false,
-                members: [],
-                createdBy: 'system',
-            } as Channel,
-        ]);
-        setHasInitiallyLoadedChannels(true);
-        setChannelsError(null);
-
-        setCohortUsers([]);
-        setCohortStaff([]);
-        setAllCohortMessages([]);
-        setHasInitiallyLoadedCohortUsers(false);
-        setCohortUsersError(null);
-
-        setMessages([]);
-        setUnreadIds(new Set());
-        setInitialUnreadId(null);
-        setUnreadAboveCount(0);
-        setUnreadBelowCount(0);
-        setMessagesError(null);
-        setIsLoadingFeed(true);
-    }, [cohortId]);
-
-    // ============================================================================
-    // STAFF FETCH
-    // ============================================================================
-
-    useEffect(() => {
-        if (!cohortId) return;
-
-        let cancelled = false;
-
-        const fetchCohortStaff = async () => {
-            try {
-                const cohortDocRef = doc(db, 'cohorts', cohortId);
-                const cohortSnap = await getDoc(cohortDocRef);
-                if (!cohortSnap.exists() || cancelled) return;
-
-                const cData = cohortSnap.data();
-                const staffIds = [
-                    cData.facilitatorId,
-                    cData.assessorId,
-                    cData.moderatorId,
-                ].filter(Boolean);
-
-                const resolvedStaff: { uid: string; fullName: string; role: string }[] = [];
-                for (const sId of staffIds) {
-                    const uSnap = await getDoc(doc(db, 'users', sId));
-                    if (uSnap.exists()) {
-                        const uData = uSnap.data();
-                        resolvedStaff.push({
-                            uid: uSnap.id,
-                            fullName: sanitizeDisplayName(uData.fullName || uData.name, uSnap.id),
-                            role: uData.role || 'facilitator',
-                        });
-                    }
-                }
-                if (!cancelled) setCohortStaff(resolvedStaff);
-            } catch {
-                // Non-fatal
-            }
-        };
-
-        fetchCohortStaff();
-        return () => {
-            cancelled = true;
-        };
-    }, [cohortId]);
-
-    // ============================================================================
-    // MESSAGES SUBSCRIPTION (with timeout + retry)
-    // ============================================================================
-
-    useEffect(() => {
-        if (!cohortId || !activeChannel) {
-            setMessages([]);
-            setUnreadIds(new Set());
-            setInitialUnreadId(null);
-            setUnreadAboveCount(0);
-            setUnreadBelowCount(0);
-            setIsLoadingFeed(false);
-            setMessagesError(null);
-            return;
+    const toggleMember = async (memberId: string, isCurrentlyMember: boolean) => {
+        if (!activeChannel) return;
+        setUpdatingMemberId(memberId);
+        try {
+            await updateDoc(doc(db, 'community_channels', activeChannel), {
+                members: isCurrentlyMember ? arrayRemove(memberId) : arrayUnion(memberId)
+            });
+        } catch (err) {
+            console.error('[CommunityHub] failed to update members:', err);
+        } finally {
+            setUpdatingMemberId(null);
         }
-
-        setIsLoadingFeed(true);
-        setMessagesError(null);
-        setUnreadAboveCount(0);
-        setUnreadBelowCount(0);
-
-        let timeoutId: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-            setMessagesError('Network timed out while loading messages.');
-            setIsLoadingFeed(false);
-        }, LOAD_TIMEOUT_MS);
-
-        const q = query(
-            collection(db, 'community_messages'),
-            where('cohortId', '==', cohortId),
-            where('channelId', '==', activeChannel),
-            orderBy('createdAt', 'desc'),
-            limit(50)
-        );
-
-        const unsubscribe = onSnapshot(
-            q,
-            (snapshot) => {
-                if (timeoutId) {
-                    clearTimeout(timeoutId);
-                    timeoutId = null;
-                }
-                setMessagesError(null);
-
-                const lastReadTime = getLastReadTimestamp(activeChannel);
-                const fetchedMessages = snapshot.docs.map((doc) => ({
-                    id: doc.id,
-                    ...doc.data(),
-                })) as ChatMessage[];
-
-                const chronological = fetchedMessages.reverse();
-                setMessages(chronological);
-                setIsLoadingFeed(false);
-
-                const unreadSet = new Set<string>();
-                let firstUnreadFound: string | null = null;
-
-                chronological.forEach((m) => {
-                    if (m.senderId !== user.uid && getMsgTimeMs(m) > lastReadTime) {
-                        unreadSet.add(m.id);
-                        if (!firstUnreadFound) firstUnreadFound = m.id;
-                    }
-                });
-
-                setUnreadIds(unreadSet);
-                setInitialUnreadId(firstUnreadFound);
-
-                setTimeout(() => {
-                    scrollToBottom(false);
-                    setTimeout(updateUnreadScrollPositions, 150);
-                }, 80);
-            },
-            (error) => {
-                if (timeoutId) {
-                    clearTimeout(timeoutId);
-                    timeoutId = null;
-                }
-                console.error('Community Feed Error:', error);
-                setMessagesError('Could not load messages. Please retry.');
-                setIsLoadingFeed(false);
-            }
-        );
-
-        return () => {
-            if (timeoutId) clearTimeout(timeoutId);
-            unsubscribe();
-        };
-    }, [
-        cohortId,
-        activeChannel,
-        user.uid,
-        reloadMessagesKey,
-        getLastReadTimestamp,
-        updateUnreadScrollPositions,
-    ]);
-
-    // Clean up message refs on unmount
-    useEffect(() => {
-        return () => {
-            messageElementsRef.current.clear();
-        };
-    }, []);
-
-    // ============================================================================
-    // COHORT USERS SUBSCRIPTION (with timeout + retry + sanitisation)
-    // ============================================================================
-
-    useEffect(() => {
-        if (!cohortId) return;
-
-        let cancelled = false;
-        let timeoutId: ReturnType<typeof setTimeout> | null = null;
-
-        setCohortUsersError(null);
-        setIsLoadingCohortUsers(true);
-        setHasInitiallyLoadedCohortUsers(false);
-
-        const q = query(collection(db, 'enrollments'), where('cohortId', '==', cohortId));
-
-        timeoutId = setTimeout(() => {
-            if (cancelled) return;
-            setCohortUsersError('Network timed out while loading cohort members.');
-            setIsLoadingCohortUsers(false);
-            setHasInitiallyLoadedCohortUsers(true);
-        }, LOAD_TIMEOUT_MS);
-
-        const unsubscribe = onSnapshot(
-            q,
-            async (snapshot) => {
-                try {
-                    const userPromises = snapshot.docs.map(async (docSnap) => {
-                        const data = docSnap.data();
-                        const rawLearnerId = data.learnerId || data.authUid || docSnap.id;
-                        const statusStr = String(data.status || '').toLowerCase();
-                        const isWithdrawn =
-                            statusStr.includes('drop') || statusStr.includes('withdrawn');
-
-                        // Only accept real names from the enrollment doc
-                        let resolvedName =
-                            cleanName(data.fullName) ||
-                            cleanName(data.learnerName) ||
-                            cleanName(data.name);
-                        let resolvedAuthUid = rawLearnerId;
-
-                        if (rawLearnerId) {
-                            try {
-                                // Prefer direct user doc (authUid / learnerId as doc id)
-                                const direct = await getDoc(doc(db, 'users', String(rawLearnerId)));
-                                if (direct.exists()) {
-                                    const uData = direct.data();
-                                    resolvedName =
-                                        cleanName(uData.fullName) ||
-                                        cleanName(uData.name) ||
-                                        cleanName(`${uData.firstName || ''} ${uData.lastName || ''}`) ||
-                                        resolvedName;
-                                    resolvedAuthUid = direct.id;
-                                } else {
-                                    // Fallback: lookup by idNumber → real auth UID
-                                    const userQ = query(
-                                        collection(db, 'users'),
-                                        where('idNumber', '==', String(rawLearnerId).trim()),
-                                        limit(1)
-                                    );
-                                    const userSnap = await getDocs(userQ);
-                                    if (!userSnap.empty) {
-                                        const uDoc = userSnap.docs[0];
-                                        const uData = uDoc.data();
-                                        resolvedName =
-                                            cleanName(uData.fullName) ||
-                                            cleanName(uData.name) ||
-                                            cleanName(`${uData.firstName || ''} ${uData.lastName || ''}`) ||
-                                            resolvedName;
-                                        resolvedAuthUid = uDoc.id;
-                                    }
-                                }
-                            } catch {
-                                // Deliberately not logging PII
-                            }
-                        }
-
-                        return {
-                            uid: resolvedAuthUid,
-                            fullName: resolvedName || `Learner ${shortUidTag(resolvedAuthUid)}`,
-                            role: data.role || 'learner',
-                            isWithdrawn,
-                        };
-                    });
-
-                    const settled = await Promise.allSettled(userPromises);
-                    if (cancelled) return;
-
-                    const flat = settled
-                        .filter(
-                            (r): r is PromiseFulfilledResult<{
-                                uid: string;
-                                fullName: string;
-                                role: string;
-                                isWithdrawn: boolean;
-                            }> => r.status === 'fulfilled'
-                        )
-                        .map((r) => r.value)
-                        .filter((u) => u.uid !== user.uid && !u.isWithdrawn);
-
-                    // Deduplicate by uid
-                    const seen = new Set<string>();
-                    const deduped = flat
-                        .filter((u) => {
-                            if (seen.has(u.uid)) return false;
-                            seen.add(u.uid);
-                            return true;
-                        })
-                        .map(({ isWithdrawn, ...rest }) => rest);
-
-                    setCohortUsers(deduped);
-                    setCohortUsersError(null);
-                    setIsLoadingCohortUsers(false);
-                    setHasInitiallyLoadedCohortUsers(true);
-                    if (timeoutId) {
-                        clearTimeout(timeoutId);
-                        timeoutId = null;
-                    }
-                } catch {
-                    if (cancelled) return;
-                    setCohortUsersError('Could not load cohort members. Please retry.');
-                    setIsLoadingCohortUsers(false);
-                    setHasInitiallyLoadedCohortUsers(true);
-                    if (timeoutId) {
-                        clearTimeout(timeoutId);
-                        timeoutId = null;
-                    }
-                }
-            },
-            () => {
-                if (cancelled) return;
-                setCohortUsersError('Could not load cohort members. Please retry.');
-                setIsLoadingCohortUsers(false);
-                setHasInitiallyLoadedCohortUsers(true);
-                if (timeoutId) {
-                    clearTimeout(timeoutId);
-                    timeoutId = null;
-                }
-            }
-        );
-
-        return () => {
-            cancelled = true;
-            if (timeoutId) clearTimeout(timeoutId);
-            unsubscribe();
-        };
-    }, [cohortId, user.uid, reloadCohortUsersKey]);
-
-    // ============================================================================
-    // MEMOS — mentionable users, display name map, cohort counts
-    // ============================================================================
-
-    const allMentionableUsers = useMemo(
-        () =>
-            [...cohortStaff, ...cohortUsers].filter(
-                (person, idx, self) =>
-                    idx === self.findIndex((p) => p.uid === person.uid) && person.uid !== user.uid
-            ),
-        [cohortStaff, cohortUsers, user.uid]
-    );
-
-    const filteredMentionUsers = useMemo(
-        () =>
-            mentionSearch !== null
-                ? allMentionableUsers.filter((u) =>
-                    u.fullName.toLowerCase().includes(mentionSearch.toLowerCase())
-                )
-                : [],
-        [mentionSearch, allMentionableUsers]
-    );
-
-    // Single source of truth for "who is in this cohort"
-    const cohortMemberUids = useMemo(() => {
-        const set = new Set<string>();
-        cohortUsers.forEach((u) => set.add(u.uid));
-        cohortStaff.forEach((u) => set.add(u.uid));
-        if (user.uid) set.add(user.uid);
-        return set;
-    }, [cohortUsers, cohortStaff, user.uid]);
-
-    const totalMemberCount = cohortMemberUids.size;
-
-    // Online count is scoped to THIS cohort, not platform-wide
-    const onlineCohortCount = useMemo(() => {
-        let n = 0;
-        cohortMemberUids.forEach((uid) => {
-            if (onlineUserIds.has(uid)) n += 1;
-        });
-        return n;
-    }, [cohortMemberUids, onlineUserIds]);
-
-    // UID → safe display name for historical messages
-    const displayNameByUid = useMemo(() => {
-        const map = new Map<string, string>();
-        map.set(user.uid, sanitizeDisplayName(user.fullName, user.uid));
-        cohortStaff.forEach((u) => map.set(u.uid, sanitizeDisplayName(u.fullName, u.uid)));
-        cohortUsers.forEach((u) => map.set(u.uid, sanitizeDisplayName(u.fullName, u.uid)));
-        return map;
-    }, [cohortStaff, cohortUsers, user.uid]);
-
-    // ============================================================================
-    // FILE HANDLERS
-    // ============================================================================
+    };
 
     const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         setAttachmentError(null);
         if (!file) return;
-
+        const ext = (file.name.split('.').pop() || '').toLowerCase();
+        if (BLOCKED_EXTENSIONS.has(ext)) {
+            setAttachmentError(`.${ext} files can’t be shared here.`);
+            if (fileInputRef.current) fileInputRef.current.value = '';
+            return;
+        }
         if (file.size > MAX_ATTACHMENT_SIZE_BYTES) {
             setAttachmentError(`File size exceeds 10MB limit (${formatBytes(file.size)})`);
+            if (fileInputRef.current) fileInputRef.current.value = '';
             return;
         }
         setStagedAttachment(file);
     };
 
-    // ============================================================================
-    // MENTION AUTOCOMPLETE
-    // ============================================================================
-
-    const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-        const val = e.target.value;
-        const cursor = e.target.selectionStart;
-        setNewMessage(val);
-
-        const textBeforeCursor = val.slice(0, cursor);
-        const match = textBeforeCursor.match(/@([a-zA-Z0-9_\s]*)$/);
-
-        if (match) {
-            setMentionSearch(match[1]);
-            setMentionCursorIndex(cursor - match[0].length);
-            setMentionSelectedIdx(0);
-        } else {
-            setMentionSearch(null);
-            setMentionCursorIndex(-1);
+    /* ── WYSIWYG composer ── */
+    const isSelectionInTag = (tagName: string): boolean => {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return false;
+        let node: Node | null = sel.anchorNode;
+        while (node && node !== editorRef.current) {
+            if (node.nodeType === Node.ELEMENT_NODE && (node as HTMLElement).tagName.toLowerCase() === tagName) return true;
+            node = node.parentNode;
         }
+        return false;
+    };
+
+    const updateActiveFormats = useCallback(() => {
+        const next = {
+            bold: document.queryCommandState('bold'),
+            italic: document.queryCommandState('italic'),
+            strike: document.queryCommandState('strikeThrough'),
+            ul: document.queryCommandState('insertUnorderedList'),
+            ol: document.queryCommandState('insertOrderedList'),
+            quote: isSelectionInTag('blockquote'),
+            code: isSelectionInTag('code'),
+            codeBlock: isSelectionInTag('pre'),
+        };
+        setActiveFormats(prev =>
+            prev.bold === next.bold && prev.italic === next.italic && prev.strike === next.strike &&
+                prev.ul === next.ul && prev.ol === next.ol && prev.quote === next.quote &&
+                prev.code === next.code && prev.codeBlock === next.codeBlock
+                ? prev : next
+        );
+    }, []);
+
+    const draftUrlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(() => () => { if (draftUrlTimerRef.current) clearTimeout(draftUrlTimerRef.current); }, []);
+
+    const syncEditorState = useCallback(() => {
+        const el = editorRef.current;
+        if (!el) return;
+        if (el.innerHTML === '<br>') el.innerHTML = '';
+        const rawText = el.textContent || '';
+        setHasDraft(!!rawText.trim());
+        updateActiveFormats();
+
+        if (draftUrlTimerRef.current) clearTimeout(draftUrlTimerRef.current);
+        draftUrlTimerRef.current = setTimeout(() => {
+            const md = editorRef.current ? htmlToMarkdown(editorRef.current) : rawText;
+            const found = extractUrls(md).find(u => !dismissedPreviewUrls.has(u)) || null;
+            setDraftPreviewUrl(found);
+        }, 350);
+
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+            const range = sel.getRangeAt(0);
+            if (range.startContainer.nodeType === Node.TEXT_NODE) {
+                const textNode = range.startContainer as Text;
+                const beforeCaret = (textNode.textContent || '').slice(0, range.startOffset);
+                const match = beforeCaret.match(/@([a-zA-Z0-9_\s]*)$/);
+                if (match) {
+                    setMentionSearch(match[1]);
+                    mentionRangeRef.current = { node: textNode, start: range.startOffset - match[0].length, end: range.startOffset };
+                    setMentionSelectedIdx(0);
+                    return;
+                }
+            }
+        }
+        setMentionSearch(null);
+        mentionRangeRef.current = null;
+    }, [updateActiveFormats]);
+
+    const unwrapPre = (preEl: HTMLElement) => {
+        const parent = preEl.parentNode;
+        if (!parent) return;
+        const text = (preEl.innerText || preEl.textContent || '').replace(/\u00A0/g, ' ').replace(/\n+$/, '');
+        const lines = text.length ? text.split('\n') : [''];
+        const frag = document.createDocumentFragment();
+        const inserted: HTMLElement[] = [];
+        lines.forEach(line => {
+            const d = document.createElement('div');
+            if (line) d.textContent = line;
+            else d.appendChild(document.createElement('br'));
+            frag.appendChild(d);
+            inserted.push(d);
+        });
+        parent.replaceChild(frag, preEl);
+        const sel = window.getSelection();
+        if (sel && inserted.length) {
+            const r = document.createRange();
+            r.setStartBefore(inserted[0]);
+            r.setEndAfter(inserted[inserted.length - 1]);
+            sel.removeAllRanges();
+            sel.addRange(r);
+        }
+    };
+
+    const applyFormatting = (format: 'bold' | 'italic' | 'strike' | 'ul' | 'ol' | 'quote' | 'link' | 'clear' | 'code') => {
+        const el = editorRef.current;
+        if (!el || !feedReady) return;
+        el.focus();
+
+        if (format === 'bold' || format === 'italic') {
+            document.execCommand(format, false);
+            syncEditorState();
+            return;
+        }
+        if (format === 'strike') { document.execCommand('strikeThrough', false); syncEditorState(); return; }
+        if (format === 'ul') { document.execCommand('insertUnorderedList', false); syncEditorState(); return; }
+        if (format === 'ol') { document.execCommand('insertOrderedList', false); syncEditorState(); return; }
+        if (format === 'quote') {
+            document.execCommand('formatBlock', false, isSelectionInTag('blockquote') ? 'div' : 'blockquote');
+            syncEditorState();
+            return;
+        }
+        if (format === 'link') {
+            const url = window.prompt('Enter link URL (https://...):', 'https://');
+            if (url && isSafeHttpUrl(url.trim())) {
+                const sel = window.getSelection();
+                if (sel && sel.isCollapsed) {
+                    document.execCommand('insertHTML', false, `<a href="${url.trim()}">${url.trim()}</a>`);
+                } else {
+                    document.execCommand('createLink', false, url.trim());
+                }
+                syncEditorState();
+            }
+            return;
+        }
+        if (format === 'clear') {
+            document.execCommand('removeFormat', false);
+            document.execCommand('formatBlock', false, 'div');
+            syncEditorState();
+            return;
+        }
+
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return;
+        const range = sel.getRangeAt(0);
+
+        let blockAncestor: Node | null = range.commonAncestorContainer;
+        while (blockAncestor && blockAncestor !== el) {
+            if (blockAncestor.nodeType === Node.ELEMENT_NODE && (blockAncestor as HTMLElement).tagName.toLowerCase() === 'pre') {
+                unwrapPre(blockAncestor as HTMLElement);
+                syncEditorState();
+                return;
+            }
+            blockAncestor = blockAncestor.parentNode;
+        }
+
+        if (range.toString().includes('\n')) {
+            const preEl = document.createElement('pre');
+            preEl.appendChild(range.extractContents());
+            range.insertNode(preEl);
+            const raw = (preEl.innerText || preEl.textContent || '').replace(/\u00A0/g, ' ');
+            preEl.textContent = raw.replace(/\n+$/, '') || 'code';
+            const newRange = document.createRange();
+            newRange.selectNodeContents(preEl);
+            sel.removeAllRanges();
+            sel.addRange(newRange);
+            syncEditorState();
+            return;
+        }
+
+        let ancestor: Node | null = range.commonAncestorContainer;
+        while (ancestor && ancestor !== el) {
+            if (ancestor.nodeType === Node.ELEMENT_NODE && (ancestor as HTMLElement).tagName.toLowerCase() === 'code') {
+                const parent = ancestor.parentNode;
+                if (parent) {
+                    const textNode = document.createTextNode(ancestor.textContent || '');
+                    parent.replaceChild(textNode, ancestor);
+                    const newRange = document.createRange();
+                    newRange.selectNodeContents(textNode);
+                    sel.removeAllRanges();
+                    sel.addRange(newRange);
+                }
+                syncEditorState();
+                return;
+            }
+            ancestor = ancestor.parentNode;
+        }
+
+        const codeEl = document.createElement('code');
+        const selectedText = range.toString();
+        codeEl.textContent = selectedText || 'code';
+        range.deleteContents();
+        range.insertNode(codeEl);
+
+        const newRange = document.createRange();
+        if (selectedText) { newRange.setStartAfter(codeEl); newRange.collapse(true); }
+        else newRange.selectNodeContents(codeEl);
+        sel.removeAllRanges();
+        sel.addRange(newRange);
+        syncEditorState();
     };
 
     const insertMention = (person: { uid: string; fullName: string }) => {
-        if (mentionCursorIndex === -1) return;
-        const textarea = textareaRef.current;
-        const mentionText = `@${person.fullName} `;
-        const before = newMessage.slice(0, mentionCursorIndex);
-        const after = newMessage.slice(textarea?.selectionStart || mentionCursorIndex);
-        const combined = before + mentionText + after;
+        const info = mentionRangeRef.current;
+        if (!info) return;
+        const range = document.createRange();
+        range.setStart(info.node, info.start);
+        range.setEnd(info.node, info.end);
+        range.deleteContents();
 
-        setNewMessage(combined);
-        setMentionSearch(null);
-        setMentionCursorIndex(-1);
+        const mentionNode = document.createTextNode(`@${person.fullName} `);
+        range.insertNode(mentionNode);
 
-        setTimeout(() => {
-            if (textarea) {
-                textarea.focus();
-                textarea.selectionStart = textarea.selectionEnd =
-                    before.length + mentionText.length;
-            }
-        }, 10);
-    };
-
-    const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-        if (mentionSearch !== null && filteredMentionUsers.length > 0) {
-            if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setMentionSelectedIdx((prev) => (prev + 1) % filteredMentionUsers.length);
-                return;
-            }
-            if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setMentionSelectedIdx(
-                    (prev) =>
-                        (prev - 1 + filteredMentionUsers.length) % filteredMentionUsers.length
-                );
-                return;
-            }
-            if (e.key === 'Enter' || e.key === 'Tab') {
-                e.preventDefault();
-                insertMention(filteredMentionUsers[mentionSelectedIdx]);
-                return;
-            }
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                setMentionSearch(null);
-                return;
-            }
+        const sel = window.getSelection();
+        if (sel) {
+            const after = document.createRange();
+            after.setStartAfter(mentionNode);
+            after.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(after);
         }
 
+        setMentionSearch(null);
+        mentionRangeRef.current = null;
+        editorRef.current?.focus();
+        syncEditorState();
+    };
+
+    const handleEditorPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        const text = e.clipboardData.getData('text/plain');
+        document.execCommand('insertText', false, text);
+        syncEditorState();
+    };
+
+    const handleSendMessage = async (e?: React.FormEvent) => {
+        e?.preventDefault();
+        const text = editorRef.current ? htmlToMarkdown(editorRef.current).trim() : '';
+        if ((!text && !stagedAttachment) || !effectiveCohortId || !user.uid || !activeChannel || isSending) return;
+
+        if (text.length > MAX_MESSAGE_LENGTH) {
+            setAttachmentError(`Message is too long (${text.length}/${MAX_MESSAGE_LENGTH} characters).`);
+            return;
+        }
+        const now = Date.now();
+        if (now - lastSendAtRef.current < MIN_SEND_INTERVAL_MS) return;
+        lastSendAtRef.current = now;
+
+        setAttachmentError(null);
+        setIsSending(true);
+        try {
+            const uploaded: AttachmentItem[] = [];
+            if (stagedAttachment) {
+                setIsUploadingAttachment(true);
+                const fileRef = ref(storage, `community_attachments/${effectiveCohortId}/${activeChannel}/${Date.now()}_${sanitizeFileName(stagedAttachment.name)}`);
+                const task = uploadBytesResumable(fileRef, stagedAttachment);
+                const url = await new Promise<string>((resolve, reject) => {
+                    task.on('state_changed',
+                        snap => setUploadProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)),
+                        err => reject(err),
+                        async () => resolve(await getDownloadURL(task.snapshot.ref))
+                    );
+                });
+                uploaded.push({ name: stagedAttachment.name, url, size: stagedAttachment.size, type: stagedAttachment.type });
+            }
+
+            const mentions = allMentionableUsers.filter(u => text.includes(`@${u.fullName}`)).map(u => u.uid);
+
+            await addDoc(collection(db, 'community_messages'), {
+                cohortId: effectiveCohortId,
+                channelId: activeChannel,
+                text,
+                senderId: user.uid,
+                senderName: myName,
+                senderRole: user.role || 'learner',
+                createdAt: serverTimestamp(),
+                attachments: uploaded,
+                mentions,
+                replyTo: replyingTo ? {
+                    id: replyingTo.id,
+                    senderName: safeName(replyingTo.senderName, replyingTo.senderId),
+                    text: redactDigits(replyingTo.text).slice(0, 100)
+                } : null
+            });
+
+            if (editorRef.current) editorRef.current.innerHTML = '';
+            setHasDraft(false);
+            setDraftPreviewUrl(null);
+            setDismissedPreviewUrls(new Set());
+            setActiveFormats({ bold: false, italic: false, strike: false, ul: false, ol: false, quote: false, code: false, codeBlock: false });
+            setReplyingTo(null);
+            setStagedAttachment(null);
+            setUploadProgress(0);
+            if (fileInputRef.current) fileInputRef.current.value = '';
+
+            const unique = Array.from(new Set(mentions)).filter(uid => uid !== user.uid);
+            if (unique.length > 0) {
+                const label = activeDmUser ? 'a direct message' : `#${activeChannelData?.name || 'channel'}`;
+                const snippet = redactDigits(text);
+                Promise.all(unique.map(uid =>
+                    addDoc(collection(db, 'notifications'), {
+                        userId: uid,
+                        recipientId: uid,
+                        title: `${myName} mentioned you`,
+                        message: `${myName} mentioned you in ${label}: "${snippet.slice(0, 90)}${snippet.length > 90 ? '...' : ''}"`,
+                        type: 'community_mention',
+                        channelId: activeChannel,
+                        cohortId: effectiveCohortId,
+                        read: false,
+                        senderId: user.uid,
+                        senderName: myName,
+                        createdAt: serverTimestamp()
+                    })
+                )).catch(err => console.warn('[CommunityHub] mention notification failed:', err?.message));
+            }
+        } catch (err) {
+            console.error('[CommunityHub] send failed:', err);
+            setAttachmentError('Message failed to send. Please try again.');
+        } finally {
+            setIsUploadingAttachment(false);
+            setIsSending(false);
+        }
+    };
+
+    const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+        if (mentionSearch !== null && filteredMentionUsers.length > 0) {
+            if (e.key === 'ArrowDown') { e.preventDefault(); setMentionSelectedIdx(p => (p + 1) % filteredMentionUsers.length); return; }
+            if (e.key === 'ArrowUp') { e.preventDefault(); setMentionSelectedIdx(p => (p - 1 + filteredMentionUsers.length) % filteredMentionUsers.length); return; }
+            if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); insertMention(filteredMentionUsers[mentionSelectedIdx]); return; }
+            if (e.key === 'Escape') { e.preventDefault(); setMentionSearch(null); return; }
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+            const k = e.key.toLowerCase();
+            if (k === 'b') { e.preventDefault(); applyFormatting('bold'); return; }
+            if (k === 'i') { e.preventDefault(); applyFormatting('italic'); return; }
+            if (k === 'e') { e.preventDefault(); applyFormatting('code'); return; }
+        }
+        if (e.key === 'Enter' && !e.shiftKey && isSelectionInTag('pre')) {
+            e.preventDefault();
+            if (!document.execCommand('insertLineBreak')) document.execCommand('insertHTML', false, '<br>');
+            syncEditorState();
+            return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey && (isSelectionInTag('li') || isSelectionInTag('blockquote'))) {
+            setTimeout(syncEditorState, 0);
+            return;
+        }
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
             handleSendMessage();
         }
     };
 
-    // ============================================================================
-    // SEND MESSAGE
-    // ============================================================================
-
-    const handleSendMessage = async (e?: React.FormEvent) => {
-        e?.preventDefault();
-        const trimmedMessage = newMessage.trim();
-        if (
-            (!trimmedMessage && !stagedAttachment) ||
-            !cohortId ||
-            !user.uid ||
-            !activeChannel
-        )
-            return;
-
-        setIsSending(true);
-        try {
-            let uploadedAttachments: AttachmentItem[] = [];
-
-            if (stagedAttachment) {
-                setIsUploadingAttachment(true);
-                const fileRef = ref(
-                    storage,
-                    `community_attachments/${cohortId}/${activeChannel}/${Date.now()}_${stagedAttachment.name
-                    }`
-                );
-                const uploadTask = uploadBytesResumable(fileRef, stagedAttachment);
-
-                const downloadUrl = await new Promise<string>((resolve, reject) => {
-                    uploadTask.on(
-                        'state_changed',
-                        (snap) => {
-                            const pct = Math.round(
-                                (snap.bytesTransferred / snap.totalBytes) * 100
-                            );
-                            setUploadProgress(pct);
-                        },
-                        (err) => reject(err),
-                        async () => {
-                            const url = await getDownloadURL(uploadTask.snapshot.ref);
-                            resolve(url);
-                        }
-                    );
-                });
-
-                uploadedAttachments.push({
-                    name: stagedAttachment.name,
-                    url: downloadUrl,
-                    size: stagedAttachment.size,
-                    type: stagedAttachment.type,
-                });
-            }
-
-            const detectedMentions: string[] = [];
-            allMentionableUsers.forEach((u) => {
-                if (trimmedMessage.includes(`@${u.fullName}`)) {
-                    detectedMentions.push(u.uid);
-                }
-            });
-
-            const safeSenderName = sanitizeDisplayName(user.fullName, user.uid);
-
-            await addDoc(collection(db, 'community_messages'), {
-                cohortId,
-                channelId: activeChannel,
-                text: trimmedMessage,
-                senderId: user.uid,
-                senderName: safeSenderName,
-                senderRole: user.role || 'learner',
-                createdAt: serverTimestamp(),
-                attachments: uploadedAttachments,
-                mentions: detectedMentions,
-                replyTo: replyingTo
-                    ? {
-                        id: replyingTo.id,
-                        senderName: sanitizeDisplayName(
-                            replyingTo.senderName,
-                            replyingTo.senderId
-                        ),
-                        text: replyingTo.text.slice(0, 100),
-                    }
-                    : null,
-            });
-
-            if (detectedMentions.length > 0) {
-                const uniqueMentionedUids = Array.from(new Set(detectedMentions)).filter(
-                    (uid) => uid !== user.uid
-                );
-                const notificationPromises = uniqueMentionedUids.map((recipientUid) => {
-                    return addDoc(collection(db, 'notifications'), {
-                        userId: recipientUid,
-                        recipientId: recipientUid,
-                        title: `@${safeSenderName} mentioned you`,
-                        message: `${safeSenderName} mentioned you in #${activeChannelData?.name || 'channel'
-                            }: "${trimmedMessage.slice(0, 90)}${trimmedMessage.length > 90 ? '...' : ''
-                            }"`,
-                        type: 'community_mention',
-                        channelId: activeChannel,
-                        cohortId,
-                        read: false,
-                        senderId: user.uid,
-                        senderName: safeSenderName,
-                        createdAt: serverTimestamp(),
-                    }).catch(() => { });
-                });
-                await Promise.all(notificationPromises);
-            }
-
-            setNewMessage('');
-            setReplyingTo(null);
-            setStagedAttachment(null);
-            setUploadProgress(0);
-            setIsUploadingAttachment(false);
-            if (fileInputRef.current) fileInputRef.current.value = '';
-            scrollToBottom();
-        } catch (error) {
-            console.error('Failed to send message:', error);
-            setIsUploadingAttachment(false);
-        } finally {
-            setIsSending(false);
-        }
-    };
-
-    // ============================================================================
-    // CREATE CHANNEL
-    // ============================================================================
-
     const handleCreateChannel = async (e: React.FormEvent) => {
         e.preventDefault();
-        const trimmedName = newChannelName.trim().toLowerCase().replace(/\s+/g, '-');
-        if (!trimmedName || !cohortId) return;
-
+        const name = newChannelName.trim().toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-');
+        if (!name || !effectiveCohortId) return;
         setIsCreatingChannel(true);
         try {
             const docRef = await addDoc(collection(db, 'community_channels'), {
-                cohortId,
-                name: trimmedName,
+                cohortId: effectiveCohortId,
+                name,
                 isPrivate: isNewChannelPrivate,
-                members: isNewChannelPrivate ? [user.uid, ...selectedMembers] : [],
+                isDirect: false,
+                members: isNewChannelPrivate ? Array.from(new Set([user.uid, ...selectedMembers])) : [],
                 createdBy: user.uid,
-                createdAt: serverTimestamp(),
+                createdAt: serverTimestamp()
             });
-
             setShowCreateModal(false);
             setNewChannelName('');
             setIsNewChannelPrivate(false);
             setSelectedMembers([]);
-            setActiveChannel(docRef.id);
-        } catch (error) {
-            console.error('Failed to create channel', error);
+            openChannel(docRef.id);
+        } catch (err) {
+            console.error('[CommunityHub] failed to create channel:', err);
         } finally {
             setIsCreatingChannel(false);
         }
     };
 
-    // ============================================================================
-    // SEND SNIPPET
-    // ============================================================================
-
     const handleSendSnippet = async (e: React.FormEvent) => {
         e.preventDefault();
-        const trimmedCode = snippetCode.trim();
-        if (!trimmedCode || !cohortId || !user.uid || !activeChannel) return;
-
+        const code = snippetCode.trim();
+        if (!code || !effectiveCohortId || !user.uid || !activeChannel) return;
+        if (code.length > MAX_MESSAGE_LENGTH * 4) { setAttachmentError('Snippet is too large.'); return; }
         setIsSending(true);
         try {
-            const payloadText = snippetComment.trim()
-                ? `${snippetComment.trim()}\n\n\`\`\`${snippetLanguage}\n${trimmedCode}\n\`\`\``
-                : `\`\`\`${snippetLanguage}\n${trimmedCode}\n\`\`\``;
-
+            const fenced = `\`\`\`${snippetLanguage}\n${code}\n\`\`\``;
             await addDoc(collection(db, 'community_messages'), {
-                cohortId,
+                cohortId: effectiveCohortId,
                 channelId: activeChannel,
-                text: payloadText,
+                text: snippetComment.trim() ? `${snippetComment.trim()}\n\n${fenced}` : fenced,
                 senderId: user.uid,
-                senderName: sanitizeDisplayName(user.fullName, user.uid),
+                senderName: myName,
                 senderRole: user.role || 'learner',
                 createdAt: serverTimestamp(),
                 attachments: [],
-                mentions: [],
+                mentions: []
             });
-
             setShowSnippetModal(false);
             setSnippetCode('');
             setSnippetComment('');
-            scrollToBottom();
-        } catch (error) {
-            console.error('Failed to send snippet:', error);
+        } catch (err) {
+            console.error('[CommunityHub] failed to send snippet:', err);
         } finally {
             setIsSending(false);
         }
     };
 
-    // ============================================================================
-    // FORMATTING + COPY
-    // ============================================================================
+    /* ============================================================
+       RENDER DERIVATIONS
+       ============================================================ */
 
-    const insertFormatting = (
-        prefix: string,
-        suffix: string = prefix,
-        placeholder: string = 'text'
-    ) => {
-        const textarea = textareaRef.current;
-        if (!textarea) return;
+    const activeTitle = activeDmUser
+        ? activeDmUser.fullName
+        : (activeChannelData?.name || (activeChannel.endsWith('_general') ? 'general' : ''));
+    const canManageMembers = !!activeChannelData && activeChannelData.isPrivate && !activeChannelData.isDirect &&
+        (isStaff || activeChannelData.createdBy === user.uid);
 
-        const start = textarea.selectionStart;
-        const end = textarea.selectionEnd;
-        const selected = newMessage.substring(start, end) || placeholder;
+    const retryFeed = () => setFeedRetryNonce(n => n + 1);
 
-        const replacement = `${prefix}${selected}${suffix}`;
-        const updated =
-            newMessage.substring(0, start) + replacement + newMessage.substring(end);
+    const memberList = useMemo(() => {
+        const inChannel = new Set(activeChannelData?.members || []);
+        const q = memberSearchQuery.trim().toLowerCase();
+        return allMentionableUsers
+            .filter(u => !q || u.fullName.toLowerCase().includes(q))
+            .filter(u => memberFilterTab === 'all' ? true : memberFilterTab === 'in_channel' ? inChannel.has(u.uid) : !inChannel.has(u.uid));
+    }, [allMentionableUsers, activeChannelData, memberSearchQuery, memberFilterTab]);
 
-        setNewMessage(updated);
+    const visibleDmUsers = filteredDmUsers.slice(0, dmVisibleCount);
 
-        setTimeout(() => {
-            textarea.focus();
-            textarea.setSelectionRange(
-                start + prefix.length,
-                start + prefix.length + selected.length
-            );
-        }, 10);
+    // Slack/Teams-style feed: date separators + consecutive messages from one sender collapse together
+    const feedItems = useMemo(() => {
+        const out: Array<{ msg: ChatMessage; grouped: boolean; dateLabel: string | null }> = [];
+        let prev: ChatMessage | null = null;
+        let prevDay = '';
+        messages.forEach(m => {
+            const ms = getMsgTimeMs(m);
+            const dayKey = new Date(ms).toDateString();
+            const dateLabel = dayKey !== prevDay ? formatDayLabel(ms) : null;
+            const grouped = !!prev && !dateLabel && prev.senderId === m.senderId &&
+                ms - getMsgTimeMs(prev) < GROUP_WINDOW_MS && !m.replyTo && !m.forwardedFrom;
+            out.push({ msg: m, grouped, dateLabel });
+            prev = m;
+            prevDay = dayKey;
+        });
+        return out;
+    }, [messages]);
+
+    const headerSub = activeDmUser
+        ? (onlineUserIds.has(activeDmUser.uid) ? 'Active now' : 'Offline')
+        : activeChannelData?.isPrivate
+            ? `Private · ${activeChannelData.members?.length || 0} member${(activeChannelData.members?.length || 0) === 1 ? '' : 's'}`
+            : `Everyone in ${activeCohortName}`;
+
+    const drawerPerson = inspectedPerson || activeDmUser || personByUid.get(user.uid) || {
+        uid: user.uid, fullName: myName, role: user.role || 'learner', cohortName: activeCohortName,
     };
 
-    const handleCopyCode = (code: string, id: string) => {
-        navigator.clipboard.writeText(code);
-        setCopiedCodeId(id);
-        setTimeout(() => setCopiedCodeId(null), 2000);
-    };
+    const toolbarGroups: Array<Array<{ key: 'bold' | 'italic' | 'strike' | 'link' | 'ul' | 'ol' | 'quote' | 'code' | 'clear'; title: string; icon: React.ReactNode; on: boolean }>> = [
+        [
+            { key: 'bold', title: 'Bold (Ctrl+B)', icon: <Bold size={14} />, on: activeFormats.bold },
+            { key: 'italic', title: 'Italic (Ctrl+I)', icon: <Italic size={14} />, on: activeFormats.italic },
+            { key: 'strike', title: 'Strikethrough', icon: <Strikethrough size={14} />, on: activeFormats.strike },
+            { key: 'link', title: 'Insert link', icon: <Link2 size={14} />, on: false },
+        ],
+        [
+            { key: 'ul', title: 'Bulleted list', icon: <List size={14} />, on: activeFormats.ul },
+            { key: 'ol', title: 'Numbered list', icon: <ListOrdered size={14} />, on: activeFormats.ol },
+            { key: 'quote', title: 'Blockquote', icon: <Quote size={14} />, on: activeFormats.quote },
+            { key: 'code', title: 'Inline code / code block (Ctrl+E)', icon: <Code size={14} />, on: activeFormats.code || activeFormats.codeBlock },
+            { key: 'clear', title: 'Clear formatting', icon: <RemoveFormatting size={14} />, on: false },
+        ],
+    ];
 
-    // ============================================================================
-    // ROLE BADGE
-    // ============================================================================
-
-    const getRoleBadge = (role: string) => {
-        const r = role.toLowerCase();
-        if (r === 'facilitator')
-            return (
-                <span
-                    style={{
-                        background: '#e0f2fe',
-                        color: '#0284c7',
-                        padding: '2px 6px',
-                        borderRadius: '4px',
-                        fontSize: '0.6rem',
-                        fontWeight: 800,
-                        textTransform: 'uppercase',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '3px',
-                    }}
-                >
-                    <ShieldCheck size={10} /> Facilitator
-                </span>
-            );
-        if (r === 'assessor' || r === 'moderator')
-            return (
-                <span
-                    style={{
-                        background: '#f3e8ff',
-                        color: '#6d28d9',
-                        padding: '2px 6px',
-                        borderRadius: '4px',
-                        fontSize: '0.6rem',
-                        fontWeight: 800,
-                        textTransform: 'uppercase',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '3px',
-                    }}
-                >
-                    <Bot size={10} /> Assessor
-                </span>
-            );
-        if (r === 'admin')
-            return (
-                <span
-                    style={{
-                        background: '#fee2e2',
-                        color: '#b91c1c',
-                        padding: '2px 6px',
-                        borderRadius: '4px',
-                        fontSize: '0.6rem',
-                        fontWeight: 800,
-                        textTransform: 'uppercase',
-                    }}
-                >
-                    Admin
-                </span>
-            );
-        return null;
-    };
-
-    const activeChannelData = channels.find((c) => c.id === activeChannel);
-
-    // ============================================================================
-    // RENDER
-    // ============================================================================
+    /* ============================================================
+       RENDER
+       ============================================================ */
 
     return (
         <div
-            style={{
-                display: 'flex',
-                flexDirection: 'column',
-                height: 'calc(100vh - 200px)',
-                minHeight: '580px',
-                maxHeight: '860px',
-                gap: '16px',
-            }}
+            className="mlab-hub-root"
+            style={
+                isChatFullscreen
+                    ? { position: 'fixed', inset: 0, width: '100vw', height: '100dvh', zIndex: 9000, display: 'flex', flexDirection: 'column', background: 'var(--mlab-white)' }
+                    : { display: 'flex', flexDirection: 'column', height: 'calc(100vh - 200px)', minHeight: 580, maxHeight: 860, gap: 16 }
+            }
         >
-            <SkeletonStylesInjector />
+            <HubStyles />
 
-            {/* ── PAGE HEADER ── */}
-            <div className="wm-page-header">
-                <div className="wm-page-header__left">
-                    <div className="wm-page-header__icon">
-                        <Users size={22} />
-                    </div>
-                    <div>
-                        <h1 className="wm-page-header__title">Community Hub</h1>
-                        <div
-                            className="wm-page-header__desc"
-                            style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '8px',
-                                marginTop: '2px',
-                            }}
-                        >
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                                {cohortUsersError ? (
-                                    <>— Total Members</>
-                                ) : hasInitiallyLoadedCohortUsers ? (
-                                    <>{totalMemberCount} Total Members</>
-                                ) : (
-                                    <KpiSkeleton width="110px" />
-                                )}
-                            </span>
-                            <span>•</span>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                <span
-                                    style={{
-                                        width: '8px',
-                                        height: '8px',
-                                        borderRadius: '50%',
-                                        background: '#22c55e',
-                                        display: 'inline-block',
-                                    }}
-                                />
-                                <span
-                                    style={{
-                                        fontWeight: 700,
-                                        minWidth: '85px',
-                                        display: 'inline-flex',
-                                    }}
-                                >
-                                    {cohortUsersError ? (
-                                        <>— Online Now</>
-                                    ) : hasInitiallyLoadedCohortUsers ? (
-                                        <>{onlineCohortCount} Online Now</>
-                                    ) : (
-                                        <KpiSkeleton width="85px" />
-                                    )}
+            {/* ── PAGE HEADER (app-level; hidden in full screen) ── */}
+            {!isChatFullscreen && (
+                <div className="wm-page-header">
+                    <div className="wm-page-header__left">
+                        <div className="wm-page-header__icon"><Users size={22} /></div>
+                        <div>
+                            <h1 className="wm-page-header__title">Community Hub</h1>
+                            <div className="wm-page-header__desc" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 2 }}>
+                                <span style={{ display: 'inline-flex', minWidth: 110 }}>
+                                    {rosterReady ? <>{cohortMemberCount} Total Members</> : <KpiSkeleton width="110px" />}
                                 </span>
+                                <span>•</span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    <span style={{ width: 8, height: 8, background: 'var(--mlab-green)', display: 'inline-block' }} />
+                                    <span style={{ fontWeight: 700, minWidth: 85, display: 'inline-flex' }}>
+                                        {rosterReady ? <>{cohortOnlineCount} Online Now</> : <KpiSkeleton width="85px" />}
+                                    </span>
+                                </div>
                             </div>
                         </div>
                     </div>
-                </div>
 
-                <div
-                    style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '10px',
-                        flexWrap: 'wrap',
-                    }}
-                >
-                    <div
-                        style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            background: 'rgba(255, 255, 255, 0.1)',
-                            border: '1px solid rgba(255, 255, 255, 0.2)',
-                            padding: '6px 12px',
-                            borderRadius: '6px',
-                            fontSize: '0.78rem',
-                            color: '#ffffff',
-                            fontWeight: 700,
-                        }}
-                    >
-                        <Hash size={14} color="var(--mlab-green, #94c73d)" />
-                        <span>{channels.length} Channels</span>
-                    </div>
-
-                    <div
-                        style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '8px',
-                            background: '#ffffff',
-                            border: '1px solid rgba(255, 255, 255, 0.3)',
-                            padding: '6px 12px',
-                            borderRadius: '6px',
-                            boxShadow: '0 1px 3px rgba(0,0,0,0.1)',
-                        }}
-                    >
-                        <span
-                            style={{
-                                fontSize: '0.7rem',
-                                fontWeight: 800,
-                                color: '#64748b',
-                                textTransform: 'uppercase',
-                                letterSpacing: '0.05em',
-                            }}
-                        >
-                            Cohort:
+                    <div className="wm-page-header__right" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <span className="hub-chip" style={{ minWidth: 92 }}>
+                            <Hash size={12} />
+                            {channelsStatus === 'ready' ? <>{visibleChannels.length} Channels</> : <KpiSkeleton width="50px" />}
                         </span>
-
-                        {cohorts.length > 0 ? (
-                            <select
-                                value={cohortId}
-                                onChange={(e) => onCohortChange && onCohortChange(e.target.value)}
-                                style={{
-                                    border: 'none',
-                                    background: 'transparent',
-                                    fontSize: '0.85rem',
-                                    fontWeight: 700,
-                                    color: 'var(--mlab-blue, #073f4e)',
-                                    outline: 'none',
-                                    cursor: 'pointer',
-                                    maxWidth: '300px',
-                                }}
-                            >
-                                {cohorts.map((c) => (
-                                    <option key={c.id} value={c.id}>
-                                        {c.name}
-                                    </option>
-                                ))}
-                            </select>
-                        ) : (
-                            <span
-                                style={{
-                                    fontSize: '0.85rem',
-                                    fontWeight: 700,
-                                    color: 'var(--mlab-blue, #073f4e)',
-                                }}
-                            >
-                                {cohortId.substring(0, 8).toUpperCase()}
-                            </span>
-                        )}
-                    </div>
-
-                    <div
-                        style={{
-                            background: 'rgba(255, 255, 255, 0.1)',
-                            border: '1px solid rgba(255, 255, 255, 0.2)',
-                            padding: '6px 10px',
-                            borderRadius: '6px',
-                            fontSize: '0.75rem',
-                            color: '#ffffff',
-                            fontWeight: 700,
-                            fontFamily: 'monospace',
-                        }}
-                    >
-                        #{cohortId.substring(0, 8).toUpperCase()}
+                        {cohorts.length > 0 && <CohortSelect cohorts={cohorts} value={effectiveCohortId} onChange={handleCohortSelect} />}
+                        <span className="hub-chip hub-chip--green">#{effectiveCohortId.slice(0, 8).toUpperCase()}</span>
                     </div>
                 </div>
-            </div>
+            )}
 
-            <div
-                style={{
-                    display: 'flex',
-                    flex: 1,
-                    background: '#ffffff',
-                    border: '1px solid #cbd5e1',
-                    marginTop: -16,
-                    boxShadow:
-                        '0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03)',
-                    overflow: 'hidden',
-                    position: 'relative',
-                }}
-            >
-                {/* ── ATTACHMENT FULL PREVIEW LIGHTBOX ── */}
-                {previewFile &&
-                    createPortal(
-                        <div
-                            onClick={() => setPreviewFile(null)}
-                            style={{
-                                position: 'fixed',
-                                inset: 0,
-                                zIndex: 999999,
-                                background: 'rgba(15, 23, 42, 0.8)',
-                                backdropFilter: 'blur(6px)',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                padding: '24px',
-                            }}
-                        >
-                            <div
-                                onClick={(e) => e.stopPropagation()}
-                                style={{
-                                    width: '92vw',
-                                    maxWidth: '1060px',
-                                    height: '86vh',
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    background: '#ffffff',
-                                    borderRadius: '10px',
-                                    overflow: 'hidden',
-                                    boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)',
-                                    border: '1px solid #334155',
-                                }}
-                            >
-                                <div
-                                    style={{
-                                        padding: '12px 20px',
-                                        background: 'var(--mlab-blue, #073f4e)',
-                                        color: '#ffffff',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'space-between',
-                                        borderBottom: '1px solid rgba(255,255,255,0.1)',
-                                    }}
-                                >
-                                    <div
-                                        style={{
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            gap: '10px',
-                                            minWidth: 0,
-                                        }}
-                                    >
-                                        <FileText size={18} color="#94c73d" />
-                                        <span
-                                            style={{
-                                                fontWeight: 700,
-                                                fontSize: '0.9rem',
-                                                whiteSpace: 'nowrap',
-                                                overflow: 'hidden',
-                                                textOverflow: 'ellipsis',
-                                                maxWidth: '420px',
-                                            }}
-                                        >
-                                            {previewFile.name}
-                                        </span>
-                                        <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                                            ({formatBytes(previewFile.size)})
-                                        </span>
-                                    </div>
+            {/* ── FULL-SCREEN WORKSPACE BAR (same anatomy as the modal header) ── */}
+            {isChatFullscreen && (
+                <div className="lfm-header hub-bar" style={{ flexWrap: 'wrap' }}>
+                    <h2 className="lfm-header__title"><Users size={18} /> Community Hub</h2>
+                    <span className="hub-chip" style={{ border: 'none', background: 'transparent', padding: 0, textTransform: 'none', letterSpacing: 0, fontFamily: 'var(--font-body)', fontWeight: 400, color: 'rgba(255,255,255,0.8)' }}>
+                        {rosterReady ? <>{cohortMemberCount} Members</> : <KpiSkeleton width="80px" />}
+                        <span>•</span>
+                        <span style={{ width: 7, height: 7, background: 'var(--mlab-green)', display: 'inline-block' }} />
+                        <strong style={{ color: '#fff' }}>{rosterReady ? `${cohortOnlineCount} Online` : '…'}</strong>
+                    </span>
+                    <div className="hub-bar-actions" style={{ marginLeft: 'auto' }}>
+                        {cohorts.length > 0 && <CohortSelect cohorts={cohorts} value={effectiveCohortId} onChange={handleCohortSelect} />}
+                        <button type="button" className="lfm-btn lfm-btn--green lfm-btn--sm" onClick={() => setIsChatFullscreen(false)} title="Exit full screen (Esc)">
+                            <Minimize2 size={13} /> Exit Full Screen
+                        </button>
+                    </div>
+                </div>
+            )}
 
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                        <a
-                                            href={previewFile.url}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            style={{
-                                                color: '#ffffff',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '5px',
-                                                fontSize: '0.75rem',
-                                                textDecoration: 'none',
-                                                background: 'rgba(255,255,255,0.12)',
-                                                padding: '5px 10px',
-                                                borderRadius: '5px',
-                                                fontWeight: 600,
-                                            }}
-                                        >
-                                            <ExternalLink size={13} /> Open Tab
-                                        </a>
-                                        <a
-                                            href={previewFile.url}
-                                            download={previewFile.name}
-                                            style={{
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '5px',
-                                                fontSize: '0.75rem',
-                                                textDecoration: 'none',
-                                                background: 'var(--mlab-green, #94c73d)',
-                                                color: 'var(--mlab-blue, #073f4e)',
-                                                fontWeight: 800,
-                                                padding: '5px 12px',
-                                                borderRadius: '5px',
-                                            }}
-                                        >
-                                            <Download size={13} /> Download
-                                        </a>
-                                        <button
-                                            type="button"
-                                            onClick={() => setPreviewFile(null)}
-                                            style={{
-                                                background: 'transparent',
-                                                border: 'none',
-                                                color: '#ffffff',
-                                                cursor: 'pointer',
-                                                padding: '5px',
-                                                display: 'flex',
-                                                marginLeft: '4px',
-                                            }}
-                                            title="Close Preview (Esc)"
-                                        >
-                                            <X size={20} />
-                                        </button>
-                                    </div>
-                                </div>
+            {/* ── 3-COLUMN WORKSPACE ── */}
+            <div style={{ display: 'flex', flex: 1, minHeight: 0, background: 'var(--mlab-white)', border: isChatFullscreen ? 'none' : '2px solid var(--mlab-blue)', borderRadius: isChatFullscreen ? 0 : 12, overflow: 'hidden' }}>
 
-                                <div
-                                    style={{
-                                        flex: 1,
-                                        background: '#0b1120',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        overflow: 'hidden',
-                                    }}
-                                >
-                                    {(() => {
-                                        const lowerName = previewFile.name.toLowerCase();
-                                        const isPdf =
-                                            previewFile.type === 'application/pdf' ||
-                                            lowerName.endsWith('.pdf');
-                                        const isImg =
-                                            previewFile.type.startsWith('image/') ||
-                                            /\.(png|jpe?g|gif|webp|svg)$/i.test(lowerName);
-                                        const isOfficeDoc = /\.(docx?|xlsx?|pptx?)$/i.test(lowerName);
-
-                                        if (isPdf) {
-                                            return (
-                                                <iframe
-                                                    src={`${previewFile.url}#view=FitH`}
-                                                    title={previewFile.name}
-                                                    style={{
-                                                        width: '100%',
-                                                        height: '100%',
-                                                        border: 'none',
-                                                        background: '#ffffff',
-                                                    }}
-                                                />
-                                            );
-                                        }
-
-                                        if (isImg) {
-                                            return (
-                                                <div
-                                                    style={{
-                                                        width: '100%',
-                                                        height: '100%',
-                                                        display: 'flex',
-                                                        alignItems: 'center',
-                                                        justifyContent: 'center',
-                                                        padding: '24px',
-                                                    }}
-                                                >
-                                                    <img
-                                                        src={previewFile.url}
-                                                        alt={previewFile.name}
-                                                        style={{
-                                                            maxWidth: '100%',
-                                                            maxHeight: '100%',
-                                                            objectFit: 'contain',
-                                                            borderRadius: '4px',
-                                                        }}
-                                                    />
-                                                </div>
-                                            );
-                                        }
-
-                                        if (isOfficeDoc) {
-                                            return (
-                                                <iframe
-                                                    src={`https://docs.google.com/viewer?url=${encodeURIComponent(
-                                                        previewFile.url
-                                                    )}&embedded=true`}
-                                                    title={previewFile.name}
-                                                    style={{
-                                                        width: '100%',
-                                                        height: '100%',
-                                                        border: 'none',
-                                                        background: '#ffffff',
-                                                    }}
-                                                />
-                                            );
-                                        }
-
-                                        return (
-                                            <div
-                                                style={{
-                                                    display: 'flex',
-                                                    flexDirection: 'column',
-                                                    alignItems: 'center',
-                                                    gap: '14px',
-                                                    color: '#94a3b8',
-                                                    textAlign: 'center',
-                                                    padding: '40px',
-                                                }}
-                                            >
-                                                <FileText size={60} opacity={0.35} />
-                                                <div>
-                                                    <h4
-                                                        style={{
-                                                            color: '#ffffff',
-                                                            margin: '0 0 6px 0',
-                                                            fontSize: '1.05rem',
-                                                        }}
-                                                    >
-                                                        Direct preview not supported for this file type
-                                                    </h4>
-                                                    <p style={{ margin: 0, fontSize: '0.8rem', color: '#64748b' }}>
-                                                        Please download the file or open it in a new window.
-                                                    </p>
-                                                </div>
-                                            </div>
-                                        );
-                                    })()}
-                                </div>
-                            </div>
-                        </div>,
-                        document.body
-                    )}
-
-                {/* ── EXPANDED CODE SNIPPET MODAL ── */}
-                {activeCodeModal &&
-                    createPortal(
-                        <div
-                            onClick={() => setActiveCodeModal(null)}
-                            style={{
-                                position: 'fixed',
-                                inset: 0,
-                                zIndex: 999999,
-                                background: 'rgba(15, 23, 42, 0.85)',
-                                backdropFilter: 'blur(6px)',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                padding: '24px',
-                            }}
-                        >
-                            <div
-                                onClick={(e) => e.stopPropagation()}
-                                style={{
-                                    width: '92vw',
-                                    maxWidth: '1020px',
-                                    height: '84vh',
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    background: '#0d1117',
-                                    borderRadius: '10px',
-                                    overflow: 'hidden',
-                                    border: '1px solid #30363d',
-                                    boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.5)',
-                                }}
-                            >
-                                <div
-                                    style={{
-                                        padding: '12px 20px',
-                                        background: '#161b22',
-                                        borderBottom: '1px solid #30363d',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'space-between',
-                                        color: '#c9d1d9',
-                                    }}
-                                >
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                        <Terminal size={17} color="#58a6ff" />
-                                        <span
-                                            style={{
-                                                fontWeight: 700,
-                                                fontSize: '0.88rem',
-                                                fontFamily: 'monospace',
-                                            }}
-                                        >
-                                            {activeCodeModal.language.toUpperCase()}
-                                        </span>
-                                        <span style={{ fontSize: '0.72rem', color: '#8b949e' }}>
-                                            ({activeCodeModal.lineCount} lines)
-                                        </span>
-                                    </div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                        <button
-                                            type="button"
-                                            onClick={() =>
-                                                handleCopyCode(activeCodeModal.code, 'modal_code')
-                                            }
-                                            style={{
-                                                background:
-                                                    copiedCodeId === 'modal_code'
-                                                        ? '#238636'
-                                                        : 'rgba(255,255,255,0.08)',
-                                                border: 'none',
-                                                borderRadius: '4px',
-                                                color: '#ffffff',
-                                                cursor: 'pointer',
-                                                fontSize: '0.72rem',
-                                                padding: '4px 10px',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '4px',
-                                            }}
-                                        >
-                                            {copiedCodeId === 'modal_code' && <Check size={12} />}
-                                            {copiedCodeId === 'modal_code' ? 'Copied!' : 'Copy Code'}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => setActiveCodeModal(null)}
-                                            style={{
-                                                background: 'transparent',
-                                                border: 'none',
-                                                color: '#8b949e',
-                                                cursor: 'pointer',
-                                                padding: '4px',
-                                                display: 'flex',
-                                            }}
-                                            title="Close (Esc)"
-                                        >
-                                            <X size={18} />
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <div
-                                    style={{
-                                        flex: 1,
-                                        overflowY: 'auto',
-                                        overflowX: 'auto',
-                                        padding: '16px',
-                                        background: '#0d1117',
-                                    }}
-                                >
-                                    <SyntaxHighlighter
-                                        style={vscDarkPlus as any}
-                                        language={activeCodeModal.language}
-                                        PreTag="div"
-                                        customStyle={{
-                                            margin: 0,
-                                            padding: '12px',
-                                            background: 'transparent',
-                                            fontSize: '0.88rem',
-                                            lineHeight: '1.45',
-                                            fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                                        }}
-                                    >
-                                        {activeCodeModal.code}
-                                    </SyntaxHighlighter>
-                                </div>
-                            </div>
-                        </div>,
-                        document.body
-                    )}
-
-                {/* ── CHANNEL CREATION MODAL ── */}
-                {showCreateModal &&
-                    createPortal(
-                        <div
-                            className="lfm-overlay"
-                            onClick={() => setShowCreateModal(false)}
-                            style={{ zIndex: 99999 }}
-                        >
-                            <div
-                                className="lfm-modal"
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ maxWidth: '420px', padding: 0 }}
-                            >
-                                <div className="lfm-header">
-                                    <h2 className="lfm-header__title">
-                                        <Hash size={16} /> Create Channel
-                                    </h2>
-                                    <button
-                                        className="lfm-close-btn"
-                                        type="button"
-                                        onClick={() => setShowCreateModal(false)}
-                                    >
-                                        <X size={20} />
-                                    </button>
-                                </div>
-                                <form
-                                    onSubmit={handleCreateChannel}
-                                    style={{ display: 'flex', flexDirection: 'column', margin: 0 }}
-                                >
-                                    <div className="lfm-body">
-                                        <div className="lfm-fg lfm-fg--full">
-                                            <label>Channel Name *</label>
-                                            <div
-                                                style={{
-                                                    display: 'flex',
-                                                    alignItems: 'center',
-                                                    background: 'var(--mlab-white)',
-                                                    border: '1px solid var(--mlab-border)',
-                                                    padding: '0 10px',
-                                                    borderRadius: '0',
-                                                }}
-                                            >
-                                                <Hash color="var(--mlab-grey)" size={14} />
-                                                <input
-                                                    type="text"
-                                                    className="lfm-input"
-                                                    value={newChannelName}
-                                                    onChange={(e) =>
-                                                        setNewChannelName(
-                                                            e.target.value.replace(/\s+/g, '-').toLowerCase()
-                                                        )
-                                                    }
-                                                    placeholder="e.g. frontend-help"
-                                                    style={{
-                                                        flex: 1,
-                                                        border: 'none',
-                                                        background: 'transparent',
-                                                        boxShadow: 'none',
-                                                        padding: '10px 10px 10px 6px',
-                                                    }}
-                                                    required
-                                                />
-                                            </div>
-                                        </div>
-                                        <label
-                                            className="lfm-checkbox-row"
-                                            style={{ marginTop: '4px', alignItems: 'flex-start' }}
-                                        >
-                                            <input
-                                                type="checkbox"
-                                                checked={isNewChannelPrivate}
-                                                onChange={(e) => setIsNewChannelPrivate(e.target.checked)}
-                                                style={{ marginTop: '3px' }}
-                                            />
-                                            <div
-                                                style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}
-                                            >
-                                                <span
-                                                    style={{
-                                                        fontSize: '0.85rem',
-                                                        fontWeight: 800,
-                                                        color: 'var(--mlab-blue)',
-                                                    }}
-                                                >
-                                                    Make Private
-                                                </span>
-                                                <span style={{ fontSize: '0.7rem', color: 'var(--mlab-grey)' }}>
-                                                    Only invited members can view and join this group.
-                                                </span>
-                                            </div>
-                                        </label>
-
-                                        {isNewChannelPrivate && (
-                                            <div
-                                                style={{
-                                                    marginTop: '16px',
-                                                    borderTop: '1px solid #e2e8f0',
-                                                    paddingTop: '12px',
-                                                }}
-                                            >
-                                                <span
-                                                    style={{
-                                                        fontSize: '0.75rem',
-                                                        fontWeight: 700,
-                                                        color: '#475569',
-                                                        marginBottom: '8px',
-                                                        display: 'block',
-                                                        textTransform: 'uppercase',
-                                                        letterSpacing: '0.05em',
-                                                    }}
-                                                >
-                                                    Add Members ({selectedMembers.length})
-                                                </span>
-                                                <div
-                                                    style={{
-                                                        maxHeight: '160px',
-                                                        overflowY: 'auto',
-                                                        display: 'flex',
-                                                        flexDirection: 'column',
-                                                        gap: '8px',
-                                                        paddingRight: '4px',
-                                                    }}
-                                                >
-                                                    {cohortUsers.length === 0 ? (
-                                                        <div
-                                                            style={{
-                                                                fontSize: '0.75rem',
-                                                                color: '#94a3b8',
-                                                                fontStyle: 'italic',
-                                                            }}
-                                                        >
-                                                            No other cohort members found.
-                                                        </div>
-                                                    ) : (
-                                                        cohortUsers.map((u) => (
-                                                            <label
-                                                                key={u.uid}
-                                                                style={{
-                                                                    display: 'flex',
-                                                                    alignItems: 'center',
-                                                                    gap: '10px',
-                                                                    cursor: 'pointer',
-                                                                    padding: '4px',
-                                                                    borderRadius: '4px',
-                                                                    transition: 'background 0.2s ease',
-                                                                }}
-                                                                onMouseEnter={(e) =>
-                                                                    (e.currentTarget.style.background = '#f1f5f9')
-                                                                }
-                                                                onMouseLeave={(e) =>
-                                                                    (e.currentTarget.style.background = 'transparent')
-                                                                }
-                                                            >
-                                                                <input
-                                                                    type="checkbox"
-                                                                    checked={selectedMembers.includes(u.uid)}
-                                                                    onChange={(e) => {
-                                                                        if (e.target.checked)
-                                                                            setSelectedMembers((prev) => [...prev, u.uid]);
-                                                                        else
-                                                                            setSelectedMembers((prev) =>
-                                                                                prev.filter((id) => id !== u.uid)
-                                                                            );
-                                                                    }}
-                                                                    style={{ cursor: 'pointer' }}
-                                                                />
-                                                                <div
-                                                                    style={{
-                                                                        display: 'flex',
-                                                                        flexDirection: 'column',
-                                                                    }}
-                                                                >
-                                                                    <span
-                                                                        style={{
-                                                                            fontSize: '0.85rem',
-                                                                            fontWeight: 600,
-                                                                            color: '#1e293b',
-                                                                        }}
-                                                                    >
-                                                                        {u.fullName}
-                                                                    </span>
-                                                                    <span
-                                                                        style={{
-                                                                            fontSize: '0.65rem',
-                                                                            color: '#64748b',
-                                                                            textTransform: 'capitalize',
-                                                                        }}
-                                                                    >
-                                                                        {u.role}
-                                                                    </span>
-                                                                </div>
-                                                            </label>
-                                                        ))
-                                                    )}
-                                                </div>
-                                            </div>
-                                        )}
-                                    </div>
-                                    <div className="lfm-footer">
-                                        <button
-                                            type="button"
-                                            onClick={() => setShowCreateModal(false)}
-                                            className="lfm-btn lfm-btn--ghost"
-                                        >
-                                            Cancel
-                                        </button>
-                                        <button
-                                            type="submit"
-                                            disabled={isCreatingChannel || !newChannelName.trim()}
-                                            className="lfm-btn lfm-btn--primary"
-                                        >
-                                            {isCreatingChannel ? (
-                                                <Loader2 className="lfm-spin" size={13} />
-                                            ) : (
-                                                <>
-                                                    <Plus size={13} /> Create Channel
-                                                </>
-                                            )}
-                                        </button>
-                                    </div>
-                                </form>
-                            </div>
-                        </div>,
-                        document.body
-                    )}
-
-                {/* ── FORWARD MESSAGE MODAL ── */}
-                {showForwardModal &&
-                    createPortal(
-                        <div
-                            className="lfm-overlay"
-                            onClick={() => {
-                                setShowForwardModal(false);
-                                setForwardingMsg(null);
-                            }}
-                            style={{ zIndex: 99999 }}
-                        >
-                            <div
-                                className="lfm-modal"
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ maxWidth: '420px', padding: 0 }}
-                            >
-                                <div className="lfm-header">
-                                    <h2 className="lfm-header__title">
-                                        <Share2 size={16} /> Forward Message
-                                    </h2>
-                                    <button
-                                        className="lfm-close-btn"
-                                        type="button"
-                                        onClick={() => {
-                                            setShowForwardModal(false);
-                                            setForwardingMsg(null);
-                                        }}
-                                    >
-                                        <X size={20} />
-                                    </button>
-                                </div>
-                                <div
-                                    className="lfm-body"
-                                    style={{ maxHeight: '300px', overflowY: 'auto', padding: '16px' }}
-                                >
-                                    <p style={{ fontSize: '0.85rem', color: '#64748b', margin: '0 0 12px 0' }}>
-                                        Select a channel to forward to:
-                                    </p>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                                        {channels.filter((c) => c.id !== activeChannel).length === 0 ? (
-                                            <div
-                                                style={{
-                                                    fontSize: '0.8rem',
-                                                    color: '#94a3b8',
-                                                    fontStyle: 'italic',
-                                                    textAlign: 'center',
-                                                    padding: '20px 0',
-                                                }}
-                                            >
-                                                No other channels available.
-                                            </div>
-                                        ) : (
-                                            channels
-                                                .filter((c) => c.id !== activeChannel)
-                                                .map((channel) => (
-                                                    <button
-                                                        key={channel.id}
-                                                        onClick={() => executeForward(channel.id)}
-                                                        style={{
-                                                            display: 'flex',
-                                                            alignItems: 'center',
-                                                            gap: '8px',
-                                                            padding: '10px 12px',
-                                                            background: '#f8fafc',
-                                                            border: '1px solid #e2e8f0',
-                                                            borderRadius: '6px',
-                                                            cursor: 'pointer',
-                                                            textAlign: 'left',
-                                                            fontSize: '0.85rem',
-                                                            fontWeight: 600,
-                                                            color: '#334155',
-                                                            transition: 'background 0.2s',
-                                                        }}
-                                                        onMouseEnter={(e) =>
-                                                            (e.currentTarget.style.background = '#f1f5f9')
-                                                        }
-                                                        onMouseLeave={(e) =>
-                                                            (e.currentTarget.style.background = '#f8fafc')
-                                                        }
-                                                    >
-                                                        {channel.isPrivate ? (
-                                                            <Lock size={14} color="#64748b" />
-                                                        ) : (
-                                                            <Hash size={14} color="#64748b" />
-                                                        )}
-                                                        {channel.name}
-                                                    </button>
-                                                ))
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
-                        </div>,
-                        document.body
-                    )}
-
-                {/* ── SNIPPET MODAL ── */}
-                {showSnippetModal &&
-                    createPortal(
-                        <div
-                            className="lfm-overlay"
-                            onClick={() => setShowSnippetModal(false)}
-                            style={{ zIndex: 99999 }}
-                        >
-                            <div
-                                className="lfm-modal"
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ maxWidth: '620px', padding: 0 }}
-                            >
-                                <div className="lfm-header">
-                                    <h2 className="lfm-header__title">
-                                        <Terminal size={16} /> Share Code Snippet
-                                    </h2>
-                                    <button
-                                        className="lfm-close-btn"
-                                        type="button"
-                                        onClick={() => setShowSnippetModal(false)}
-                                    >
-                                        <X size={20} />
-                                    </button>
-                                </div>
-                                <form
-                                    onSubmit={handleSendSnippet}
-                                    style={{ display: 'flex', flexDirection: 'column', margin: 0 }}
-                                >
-                                    <div className="lfm-body" style={{ gap: '1rem' }}>
-                                        <div className="lfm-fg">
-                                            <label>Syntax Language</label>
-                                            <select
-                                                className="lfm-input lfm-select"
-                                                value={snippetLanguage}
-                                                onChange={(e) => setSnippetLanguage(e.target.value)}
-                                            >
-                                                <option value="html">HTML / XML</option>
-                                                <option value="javascript">JavaScript (JS / JSX)</option>
-                                                <option value="typescript">TypeScript (TS / TSX)</option>
-                                                <option value="css">CSS / SCSS</option>
-                                                <option value="python">Python</option>
-                                                <option value="json">JSON</option>
-                                                <option value="sql">SQL</option>
-                                                <option value="bash">Bash / Terminal</option>
-                                                <option value="markdown">Markdown</option>
-                                            </select>
-                                        </div>
-                                        <div className="lfm-fg">
-                                            <label>Code *</label>
-                                            <textarea
-                                                className="lfm-input"
-                                                rows={10}
-                                                style={{
-                                                    fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-                                                    fontSize: '0.85rem',
-                                                    background: '#0d1117',
-                                                    color: '#e6edf3',
-                                                    border: '1px solid #30363d',
-                                                    padding: '12px',
-                                                    borderRadius: '6px',
-                                                    lineHeight: 1.4,
-                                                    whiteSpace: 'pre',
-                                                    overflowWrap: 'normal',
-                                                    overflowX: 'auto',
-                                                }}
-                                                value={snippetCode}
-                                                onChange={(e) => setSnippetCode(e.target.value)}
-                                                placeholder="Paste your snippet here (e.g. <p>hello</p>)..."
-                                                required
-                                            />
-                                        </div>
-                                        <div className="lfm-fg">
-                                            <label>Message / Question (Optional)</label>
-                                            <input
-                                                type="text"
-                                                className="lfm-input"
-                                                value={snippetComment}
-                                                onChange={(e) => setSnippetComment(e.target.value)}
-                                                placeholder="Add context or questions about this snippet..."
-                                            />
-                                        </div>
-                                    </div>
-                                    <div className="lfm-footer">
-                                        <button
-                                            type="button"
-                                            onClick={() => setShowSnippetModal(false)}
-                                            className="lfm-btn lfm-btn--ghost"
-                                        >
-                                            Cancel
-                                        </button>
-                                        <button
-                                            type="submit"
-                                            disabled={isSending || !snippetCode.trim()}
-                                            className="lfm-btn lfm-btn--primary"
-                                        >
-                                            {isSending ? (
-                                                <Loader2 className="lfm-spin" size={13} />
-                                            ) : (
-                                                <>
-                                                    <Send size={13} /> Post Snippet
-                                                </>
-                                            )}
-                                        </button>
-                                    </div>
-                                </form>
-                            </div>
-                        </div>,
-                        document.body
-                    )}
-
-                {/* ── SIDEBAR ── */}
-                <div
-                    style={{
-                        width: '250px',
-                        minWidth: '220px',
-                        background: '#f8fafc',
-                        borderRight: '1px solid #cbd5e1',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        flexShrink: 0,
-                        height: '100%',
-                        overflow: 'hidden',
-                    }}
-                >
-                    <div style={{ flex: 1, overflowY: 'auto', padding: '16px 12px' }}>
-                        <div
-                            style={{
-                                display: 'flex',
-                                justifyContent: 'space-between',
-                                alignItems: 'center',
-                                padding: '0 8px 12px 8px',
-                            }}
-                        >
-                            <span
-                                style={{
-                                    fontSize: '0.7rem',
-                                    fontWeight: 800,
-                                    color: '#64748b',
-                                    textTransform: 'uppercase',
-                                    letterSpacing: '0.08em',
-                                }}
-                            >
-                                Channels
-                            </span>
-                            <button
-                                onClick={() => setShowCreateModal(true)}
-                                style={{
-                                    background: 'transparent',
-                                    border: 'none',
-                                    color: 'var(--mlab-green)',
-                                    cursor: 'pointer',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                }}
-                                title="New Channel"
-                            >
-                                <Plus size={16} />
+                {/* ── COLUMN 1: SIDEBAR ── */}
+                <aside style={{ width: isChatFullscreen ? 280 : 270, flexShrink: 0, borderRight: '2px solid var(--mlab-blue)', background: 'var(--mlab-bg)', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+                    <div style={{ padding: '1rem 0.85rem 0.5rem' }}>
+                        <div className="lfm-section-hdr" style={{ justifyContent: 'space-between' }}>
+                            <button type="button" className={`hub-collapse ${channelsCollapsed ? 'collapsed' : ''}`} onClick={() => setChannelsCollapsed(v => !v)} aria-expanded={!channelsCollapsed}><ChevronDown size={12} className="hub-chev" /><Hash size={13} /> Channels</button>
+                            <button type="button" className="hub-add-btn" onClick={() => setShowCreateModal(true)} title="Create channel" aria-label="Create channel">
+                                <Plus size={14} color="var(--mlab-blue)" strokeWidth={2.75} />
                             </button>
                         </div>
+                        <div style={{ maxHeight: 200, overflowY: 'auto', display: channelsCollapsed ? 'none' : undefined }}>
+                            <LoadGate
+                                status={channelsStatus}
+                                onRetry={() => setChannelsRetryNonce(n => n + 1)}
+                                errorLabel="channels"
+                                skeleton={<>{[0, 1, 2].map(i => <ChannelSkeletonItem key={i} />)}</>}
+                            >
+                                {visibleChannels.map(c => {
+                                    const active = c.id === activeChannel && !activeDmUser;
+                                    const unread = unreadByChannel[c.id] || 0;
+                                    return (
+                                        <button key={c.id} type="button" onClick={() => openChannel(c.id)} aria-current={active ? 'true' : undefined}
+                                            className={`hub-nav-item ${active ? 'active' : ''} ${unread ? 'unread' : ''}`}>
+                                            {c.isPrivate ? <Lock size={14} /> : <Hash size={14} />}
+                                            <span className="hub-nav-label">{c.name}</span>
+                                            {unread > 0 && !active && <span className="hub-badge">{unread > 99 ? '99+' : unread}</span>}
+                                        </button>
+                                    );
+                                })}
+                            </LoadGate>
+                        </div>
+                    </div>
 
-                        {channelsError ? (
-                            <div style={{ padding: '10px 8px' }}>
-                                <div
-                                    style={{
-                                        fontSize: '0.72rem',
-                                        color: '#b91c1c',
-                                        marginBottom: '8px',
-                                        lineHeight: 1.4,
-                                    }}
-                                >
-                                    {channelsError}
-                                </div>
-                                <button
-                                    type="button"
-                                    onClick={() => setReloadChannelsKey((k) => k + 1)}
-                                    style={{
-                                        background: 'var(--mlab-blue)',
-                                        color: '#fff',
-                                        border: 'none',
-                                        borderRadius: '4px',
-                                        padding: '5px 10px',
-                                        fontSize: '0.72rem',
-                                        fontWeight: 700,
-                                        cursor: 'pointer',
-                                    }}
-                                >
-                                    Retry
-                                </button>
+                    <div style={{ padding: '0.5rem 0.85rem 0', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+                        <div className="lfm-section-hdr"><button type="button" className={`hub-collapse ${dmsCollapsed ? 'collapsed' : ''}`} onClick={() => setDmsCollapsed(v => !v)} aria-expanded={!dmsCollapsed}><ChevronDown size={12} className="hub-chev" /><MessageSquare size={13} /> Direct Messages</button></div>
+                        {rosterReady && !dmsCollapsed && (
+                            <div className="hub-search">
+                                <Search size={13} />
+                                <input className="lfm-input mlab-hub-input" aria-label="Search members" value={dmSearch} maxLength={60} onChange={e => setDmSearch(e.target.value)} placeholder="Search members…" />
                             </div>
-                        ) : channels.length === 0 ? (
-                            hasInitiallyLoadedChannels ? (
-                                <div
-                                    style={{
-                                        padding: '12px 8px',
-                                        fontSize: '0.75rem',
-                                        color: '#94a3b8',
-                                        textAlign: 'center',
-                                        fontStyle: 'italic',
-                                    }}
-                                >
-                                    No channels available.
-                                </div>
-                            ) : (
-                                <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    {Array.from({ length: 5 }).map((_, i) => (
-                                        <ChannelSkeletonItem key={`ch-skel-${i}`} />
-                                    ))}
-                                </div>
-                            )
-                        ) : (
-                            <div className="mlab-fade-in" style={{ display: 'flex', flexDirection: 'column' }}>
-                                {channels.map((channel) => (
-                                    <button
-                                        key={channel.id}
-                                        onClick={() => setActiveChannel(channel.id)}
-                                        style={{
-                                            width: '100%',
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            gap: '8px',
-                                            padding: '10px 12px',
-                                            background:
-                                                activeChannel === channel.id
-                                                    ? 'var(--mlab-blue)'
-                                                    : 'transparent',
-                                            color: activeChannel === channel.id ? '#ffffff' : '#475569',
-                                            border: 'none',
-                                            borderRadius: '6px',
-                                            cursor: 'pointer',
-                                            textAlign: 'left',
-                                            fontSize: '0.85rem',
-                                            fontWeight: activeChannel === channel.id ? 700 : 500,
-                                            transition: 'all 0.15s ease',
-                                            marginBottom: '4px',
-                                        }}
-                                        onMouseEnter={(e) => {
-                                            if (activeChannel !== channel.id) {
-                                                e.currentTarget.style.background = '#e2e8f0';
-                                            }
-                                        }}
-                                        onMouseLeave={(e) => {
-                                            if (activeChannel !== channel.id) {
-                                                e.currentTarget.style.background = 'transparent';
-                                            }
-                                        }}
-                                    >
-                                        {channel.isPrivate ? (
-                                            <Lock
-                                                size={15}
-                                                style={{
-                                                    opacity: activeChannel === channel.id ? 1 : 0.6,
-                                                    flexShrink: 0,
-                                                }}
-                                            />
-                                        ) : (
-                                            <Hash
-                                                size={16}
-                                                style={{
-                                                    opacity: activeChannel === channel.id ? 1 : 0.6,
-                                                    flexShrink: 0,
-                                                }}
-                                            />
+                        )}
+                        {rosterReady && rosterPartial && !dmsCollapsed && (
+                            <button type="button" className="lfm-btn lfm-btn--ghost lfm-btn--sm lfm-btn--block" onClick={() => setRosterRetryNonce(n => n + 1)} style={{ marginBottom: 8 }}>
+                                <RefreshCw size={12} /> Some names still loading — retry
+                            </button>
+                        )}
+                        <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 12, display: dmsCollapsed ? 'none' : undefined }}>
+                            <LoadGate
+                                status={rosterStatus}
+                                onRetry={() => setRosterRetryNonce(n => n + 1)}
+                                errorLabel="the member list"
+                                skeleton={<>{Array.from({ length: 8 }).map((_, i) => <DmSkeletonItem key={i} />)}</>}
+                            >
+                                {filteredDmUsers.length === 0 ? (
+                                    <p style={{ fontSize: '0.78rem', color: 'var(--mlab-grey)', padding: 8 }}>No members found.</p>
+                                ) : (
+                                    <>
+                                        {visibleDmUsers.map(u => {
+                                            const dmId = getDmChannelId(u.uid);
+                                            return (
+                                                <DmRow
+                                                    key={u.uid}
+                                                    person={u}
+                                                    dmId={dmId}
+                                                    active={activeChannel === dmId}
+                                                    online={onlineUserIds.has(u.uid)}
+                                                    unread={unreadByChannel[dmId] || 0}
+                                                    onOpen={openDirectMessage}
+                                                    onInspect={handleInspectPerson}
+                                                />
+                                            );
+                                        })}
+                                        {filteredDmUsers.length > dmVisibleCount && (
+                                            <button type="button" className="lfm-btn lfm-btn--ghost lfm-btn--sm lfm-btn--block" onClick={() => setDmVisibleCount(c => c + DM_PAGE_SIZE)} style={{ marginTop: 6 }}>
+                                                Show more ({filteredDmUsers.length - dmVisibleCount} remaining)
+                                            </button>
                                         )}
-                                        <span
-                                            style={{
-                                                whiteSpace: 'nowrap',
-                                                overflow: 'hidden',
-                                                textOverflow: 'ellipsis',
-                                                flex: 1,
-                                            }}
-                                        >
-                                            {channel.name}
-                                        </span>
+                                    </>
+                                )}
+                            </LoadGate>
+                        </div>
+                    </div>
+                </aside>
 
-                                        {(() => {
-                                            if (activeChannel === channel.id) return null;
-                                            const channelLastRead = getLastReadTimestamp(channel.id);
-                                            const count = allCohortMessages.filter(
-                                                (m) =>
-                                                    m.channelId === channel.id &&
-                                                    m.senderId !== user.uid &&
-                                                    getMsgTimeMs(m) > channelLastRead
-                                            ).length;
-                                            return count > 0 ? (
-                                                <span
-                                                    style={{
-                                                        background: '#ef4444',
-                                                        color: '#ffffff',
-                                                        fontSize: '0.65rem',
-                                                        fontWeight: 800,
-                                                        padding: '1px 6px',
-                                                        borderRadius: '10px',
-                                                    }}
+                {/* ── COLUMN 2: CHAT ── */}
+                <section style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                    <div className="lfm-header hub-bar">
+                        <h2 className="lfm-header__title">
+                            {!activeTitle ? (
+                                <SkeletonBlock width="140px" height="16px" />
+                            ) : (
+                                <>
+                                    {activeDmUser ? <MessageSquare size={16} /> : activeChannelData?.isPrivate ? <Lock size={16} /> : <Hash size={16} />}
+                                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeTitle}</span>
+                                    <span className="hub-bar-sub">{headerSub}</span>
+                                </>
+                            )}
+                        </h2>
+                        <div className="hub-bar-actions">
+                            {canManageMembers && rosterReady && (
+                                <button type="button" className="lfm-btn lfm-btn--ghost lfm-btn--sm" onClick={() => setShowManageMembersModal(true)}>
+                                    <UserPlus size={13} /> Manage members
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                className={`lfm-btn lfm-btn--sm ${inspectedPerson ? 'lfm-btn--green' : 'lfm-btn--ghost'}`}
+                                onClick={() => setInspectedPerson(prev => (prev ? null : drawerPerson))}
+                                title={inspectedPerson ? 'Hide profile panel' : 'View member profile'}
+                            >
+                                <UserIcon size={13} /> Profile
+                            </button>
+                            {!isChatFullscreen && (
+                                <button type="button" className="lfm-btn lfm-btn--green lfm-btn--sm" onClick={() => setIsChatFullscreen(true)}
+                                    title="Expand workspace to full screen" aria-label="Expand workspace to full screen">
+                                    <Maximize2 size={13} /> Full Screen
+                                </button>
+                            )}
+                        </div>
+                    </div>
+
+                    {/* Feed */}
+                    <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>
+                        {unreadAboveCount > 0 && (
+                            <button type="button" className="hub-float-btn" onClick={scrollToFirstUnread} style={{ top: 10 }}>
+                                <ChevronUp size={12} /> {unreadAboveCount} unread above
+                            </button>
+                        )}
+                        {unreadBelowCount > 0 && (
+                            <button type="button" className="hub-float-btn" onClick={() => scrollToBottom()} style={{ bottom: 10 }}>
+                                <ChevronDown size={12} /> {unreadBelowCount} unread below
+                            </button>
+                        )}
+                        {showJump && unreadBelowCount === 0 && (
+                            <button
+                                type="button"
+                                className="hub-jump"
+                                onClick={() => scrollToBottom()}
+                                aria-label="Jump to latest message"
+                                title="Jump to latest"
+                            >
+                                <ArrowDown size={16} strokeWidth={2.75} style={{ width: 16, height: 16, flexShrink: 0 }} />
+                            </button>
+                        )}
+
+                        <div ref={feedContainerRef} onScroll={handleFeedScroll} role="log" aria-live="polite" aria-label="Messages"
+                            style={{ position: 'absolute', inset: 0, overflowY: 'auto', padding: '1.1rem 1.4rem' }}>
+                            <LoadGate
+                                status={feedStatus}
+                                onRetry={retryFeed}
+                                errorLabel="messages"
+                                skeleton={
+                                    <>
+                                        <MessageSkeletonRow widthVariance={1} />
+                                        <MessageSkeletonRow isOwn widthVariance={0.8} />
+                                        <MessageSkeletonRow widthVariance={1.15} />
+                                        <MessageSkeletonRow isOwn widthVariance={0.9} />
+                                    </>
+                                }
+                            >
+                                {messages.length === 0 ? (
+                                    <div className="hub-empty">
+                                        <div className="hub-empty-icon"><MessageSquare size={26} /></div>
+                                        <strong>{activeDmUser ? `Start a conversation with ${activeDmUser.fullName}` : `Welcome to #${activeTitle || 'general'}`}</strong>
+                                        <span>Be the first to start the conversation.</span>
+                                    </div>
+                                ) : (
+                                    <>
+                                        {hasMoreHistory ? (
+                                            <div style={{ display: 'flex', justifyContent: 'center', padding: '4px 0 12px' }}>
+                                                <button
+                                                    type="button"
+                                                    className="lfm-btn lfm-btn--ghost lfm-btn--sm"
+                                                    onClick={loadOlderMessages}
+                                                    disabled={isLoadingOlder}
                                                 >
-                                                    {count}
-                                                </span>
-                                            ) : null;
-                                        })()}
+                                                    {isLoadingOlder ? (
+                                                        <><Loader2 size={12} className="lfm-spin" /> Loading older messages…</>
+                                                    ) : (
+                                                        <><ChevronUp size={12} /> Load older messages</>
+                                                    )}
+                                                </button>
+                                            </div>
+                                        ) : messages.length >= PAGE_SIZE && (
+                                            <div className="hub-date-sep"><span>Beginning of conversation</span></div>
+                                        )}
+                                        {feedItems.map(({ msg: m, grouped, dateLabel }) => (
+                                            <React.Fragment key={m.id}>
+                                                {dateLabel && <div className="hub-date-sep"><span>{dateLabel}</span></div>}
+                                                <MessageRow
+                                                    msg={m}
+                                                    isOwn={m.senderId === user.uid}
+                                                    grouped={grouped}
+                                                    canDelete={m.senderId === user.uid || isStaff}
+                                                    showNewDivider={initialUnreadId === m.id && unreadIds.size > 0}
+                                                    myUid={user.uid}
+                                                    myName={myName}
+                                                    nameByUid={nameByUid}
+                                                    photoByUid={photoByUid}
+                                                    registerEl={registerEl}
+                                                    onToggleReaction={toggleReaction}
+                                                    onReply={handleReply}
+                                                    onForward={handleForward}
+                                                    onDelete={handleDeleteMessage}
+                                                    onPreview={handlePreview}
+                                                    onOpenCode={handleOpenCode}
+                                                    onInspectProfile={handleInspectProfileByUid}
+                                                />
+                                            </React.Fragment>
+                                        ))}
+                                    </>
+                                )}
+                            </LoadGate>
+                        </div>
+                    </div>
+
+                    {/* Composer (footer region, same surface as .lfm-footer) */}
+                    <div className="hub-composer">
+                        {mentionSearch !== null && filteredMentionUsers.length > 0 && (
+                            <div role="listbox" className="hub-popover" style={{ position: 'absolute', bottom: '100%', left: 20, right: 20, maxHeight: 220, overflowY: 'auto' }}>
+                                {filteredMentionUsers.map((u, i) => (
+                                    <button key={u.uid} type="button" role="option" aria-selected={i === mentionSelectedIdx}
+                                        className={`hub-popover-item ${i === mentionSelectedIdx ? 'active' : ''}`}
+                                        onMouseDown={e => { e.preventDefault(); insertMention(u); }}>
+                                        <AtSign size={13} color="var(--mlab-green-dark)" /> <span style={{ flex: 1, fontWeight: 700 }}>{u.fullName}</span> {getRoleBadge(u.role)}
                                     </button>
                                 ))}
                             </div>
                         )}
 
-                        {/* DIRECT MESSAGES */}
-                        <div
-                            style={{
-                                marginTop: '20px',
-                                borderTop: '1px solid #e2e8f0',
-                                paddingTop: '16px',
-                            }}
-                        >
-                            <div
-                                style={{
-                                    display: 'flex',
-                                    justifyContent: 'space-between',
-                                    alignItems: 'center',
-                                    padding: '0 8px 8px 8px',
-                                }}
-                            >
-                                <span
-                                    style={{
-                                        fontSize: '0.7rem',
-                                        fontWeight: 800,
-                                        color: '#64748b',
-                                        textTransform: 'uppercase',
-                                        letterSpacing: '0.08em',
-                                    }}
-                                >
-                                    Direct Messages
+                        {replyingTo && (
+                            <div className="lfm-flags-panel" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, padding: '0.5rem 0.85rem', fontSize: '0.78rem', color: 'var(--mlab-blue)' }}>
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    Replying to <strong>{safeName(replyingTo.senderName, replyingTo.senderId)}</strong>: {redactDigits(replyingTo.text).slice(0, 80)}
                                 </span>
-                            </div>
-
-                            {(() => {
-                                // Error takes precedence over the empty state
-                                if (cohortUsersError) {
-                                    return (
-                                        <div style={{ padding: '10px 8px' }}>
-                                            <div
-                                                style={{
-                                                    fontSize: '0.72rem',
-                                                    color: '#b91c1c',
-                                                    marginBottom: '8px',
-                                                    lineHeight: 1.4,
-                                                }}
-                                            >
-                                                {cohortUsersError}
-                                            </div>
-                                            <button
-                                                type="button"
-                                                onClick={() => setReloadCohortUsersKey((k) => k + 1)}
-                                                style={{
-                                                    background: 'var(--mlab-blue)',
-                                                    color: '#fff',
-                                                    border: 'none',
-                                                    borderRadius: '4px',
-                                                    padding: '5px 10px',
-                                                    fontSize: '0.72rem',
-                                                    fontWeight: 700,
-                                                    cursor: 'pointer',
-                                                }}
-                                            >
-                                                Retry
-                                            </button>
-                                        </div>
-                                    );
-                                }
-
-                                const isLearner = user.role?.toLowerCase() === 'learner';
-                                const dmList = [...cohortStaff, ...cohortUsers]
-                                    .filter((u) => u.uid !== user.uid)
-                                    .filter(
-                                        (u) => !(isLearner && u.role?.toLowerCase() === 'moderator')
-                                    );
-
-                                if (!hasInitiallyLoadedCohortUsers) {
-                                    return (
-                                        <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                            {Array.from({ length: 4 }).map((_, i) => (
-                                                <DmSkeletonItem key={`dm-skel-${i}`} />
-                                            ))}
-                                        </div>
-                                    );
-                                }
-
-                                if (dmList.length === 0) {
-                                    return (
-                                        <div
-                                            style={{
-                                                padding: '8px',
-                                                fontSize: '0.72rem',
-                                                color: '#94a3b8',
-                                                fontStyle: 'italic',
-                                            }}
-                                        >
-                                            No members available.
-                                        </div>
-                                    );
-                                }
-
-                                return dmList.map((member) => {
-                                    const dmId = getDmChannelId(member.uid);
-                                    const isSelected = activeChannel === dmId;
-                                    const channelLastRead = getLastReadTimestamp(dmId);
-                                    const unreadCount = allCohortMessages.filter(
-                                        (m) =>
-                                            m.channelId === dmId &&
-                                            m.senderId !== user.uid &&
-                                            getMsgTimeMs(m) > channelLastRead
-                                    ).length;
-
-                                    return (
-                                        <button
-                                            key={member.uid}
-                                            onClick={() => openDirectMessage(member)}
-                                            style={{
-                                                width: '100%',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '8px',
-                                                padding: '8px 10px',
-                                                background: isSelected ? 'var(--mlab-blue)' : 'transparent',
-                                                color: isSelected ? '#ffffff' : '#475569',
-                                                border: 'none',
-                                                borderRadius: '6px',
-                                                cursor: 'pointer',
-                                                textAlign: 'left',
-                                                fontSize: '0.8rem',
-                                                fontWeight: isSelected ? 700 : 500,
-                                                marginBottom: '2px',
-                                                transition: 'background 0.15s ease',
-                                            }}
-                                            onMouseEnter={(e) => {
-                                                if (!isSelected) e.currentTarget.style.background = '#e2e8f0';
-                                            }}
-                                            onMouseLeave={(e) => {
-                                                if (!isSelected) e.currentTarget.style.background = 'transparent';
-                                            }}
-                                        >
-                                            <div style={{ position: 'relative', flexShrink: 0 }}>
-                                                <div
-                                                    style={{
-                                                        width: '24px',
-                                                        height: '24px',
-                                                        borderRadius: '50%',
-                                                        background: isSelected
-                                                            ? 'rgba(255,255,255,0.2)'
-                                                            : '#e2e8f0',
-                                                        color: isSelected ? '#ffffff' : '#073f4e',
-                                                        display: 'flex',
-                                                        alignItems: 'center',
-                                                        justifyContent: 'center',
-                                                        fontSize: '0.65rem',
-                                                        fontWeight: 800,
-                                                    }}
-                                                >
-                                                    {member.fullName.substring(0, 2).toUpperCase()}
-                                                </div>
-                                                <span
-                                                    style={{
-                                                        position: 'absolute',
-                                                        bottom: '-1px',
-                                                        right: '-1px',
-                                                        width: '8px',
-                                                        height: '8px',
-                                                        borderRadius: '50%',
-                                                        background: onlineUserIds.has(member.uid)
-                                                            ? '#22c55e'
-                                                            : '#94a3b8',
-                                                        border: `1.5px solid ${isSelected ? 'var(--mlab-blue)' : '#f8fafc'
-                                                            }`,
-                                                    }}
-                                                />
-                                            </div>
-                                            <div
-                                                style={{
-                                                    flex: 1,
-                                                    minWidth: 0,
-                                                    overflow: 'hidden',
-                                                    textOverflow: 'ellipsis',
-                                                    whiteSpace: 'nowrap',
-                                                }}
-                                            >
-                                                <span>{member.fullName}</span>
-                                            </div>
-                                            {unreadCount > 0 && (
-                                                <span
-                                                    style={{
-                                                        background: '#ef4444',
-                                                        color: '#ffffff',
-                                                        fontSize: '0.65rem',
-                                                        fontWeight: 800,
-                                                        padding: '1px 6px',
-                                                        borderRadius: '10px',
-                                                    }}
-                                                >
-                                                    {unreadCount}
-                                                </span>
-                                            )}
-                                        </button>
-                                    );
-                                });
-                            })()}
-                        </div>
-                    </div>
-                </div>
-
-                {/* ── CHAT AREA ── */}
-                <div
-                    style={{
-                        flex: 1,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        background: '#ffffff',
-                        minWidth: 0,
-                    }}
-                >
-                    {/* HEADER */}
-                    <div
-                        style={{
-                            padding: '16px 24px',
-                            borderBottom: '1px solid #cbd5e1',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '10px',
-                            background: '#ffffff',
-                            height: '65px',
-                            flexShrink: 0,
-                        }}
-                    >
-                        {activeChannel.startsWith('dm_') ? (
-                            <>
-                                <div style={{ position: 'relative' }}>
-                                    <div
-                                        style={{
-                                            width: '34px',
-                                            height: '34px',
-                                            borderRadius: '50%',
-                                            background: 'var(--mlab-blue)',
-                                            color: '#ffffff',
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            justifyContent: 'center',
-                                            fontWeight: 800,
-                                            fontSize: '0.8rem',
-                                        }}
-                                    >
-                                        {(
-                                            activeDmUser?.fullName ||
-                                            activeChannelData?.name ||
-                                            'DM'
-                                        )
-                                            .substring(0, 2)
-                                            .toUpperCase()}
-                                    </div>
-                                    <span
-                                        style={{
-                                            position: 'absolute',
-                                            bottom: '0',
-                                            right: '0',
-                                            width: '9px',
-                                            height: '9px',
-                                            borderRadius: '50%',
-                                            background:
-                                                activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid)
-                                                    ? '#22c55e'
-                                                    : '#94a3b8',
-                                            border: '2px solid #ffffff',
-                                        }}
-                                    />
-                                </div>
-                                <div>
-                                    <h2
-                                        style={{
-                                            margin: 0,
-                                            fontSize: '1.05rem',
-                                            fontWeight: 800,
-                                            color: 'var(--mlab-blue)',
-                                        }}
-                                    >
-                                        {activeDmUser?.fullName ||
-                                            activeChannelData?.name ||
-                                            'Direct Message'}
-                                    </h2>
-                                    <div
-                                        style={{
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            gap: '6px',
-                                            marginTop: '2px',
-                                        }}
-                                    >
-                                        <span
-                                            style={{
-                                                width: '6px',
-                                                height: '6px',
-                                                borderRadius: '50%',
-                                                background:
-                                                    activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid)
-                                                        ? '#22c55e'
-                                                        : '#94a3b8',
-                                            }}
-                                        />
-                                        <span
-                                            style={{
-                                                fontSize: '0.68rem',
-                                                fontWeight: 600,
-                                                color:
-                                                    activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid)
-                                                        ? '#15803d'
-                                                        : '#64748b',
-                                            }}
-                                        >
-                                            {activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid)
-                                                ? 'Online'
-                                                : 'Offline'}
-                                        </span>
-                                        {activeDmUser?.role && (
-                                            <>
-                                                <span style={{ color: '#cbd5e1' }}>•</span>
-                                                <span
-                                                    style={{
-                                                        fontSize: '0.68rem',
-                                                        color: '#64748b',
-                                                        textTransform: 'capitalize',
-                                                    }}
-                                                >
-                                                    {activeDmUser.role}
-                                                </span>
-                                            </>
-                                        )}
-                                    </div>
-                                </div>
-                            </>
-                        ) : activeChannelData ? (
-                            <>
-                                {activeChannelData.isPrivate ? (
-                                    <Lock color="var(--mlab-blue)" size={20} />
-                                ) : (
-                                    <Hash color="var(--mlab-blue)" size={22} />
-                                )}
-                                <h2
-                                    style={{
-                                        margin: 0,
-                                        fontSize: '1.15rem',
-                                        fontWeight: 800,
-                                        color: 'var(--mlab-blue)',
-                                        fontFamily: 'var(--font-heading)',
-                                    }}
-                                >
-                                    {activeChannelData.name}
-                                </h2>
-                                {activeChannelData.isPrivate && (
-                                    <span
-                                        style={{
-                                            marginLeft: '8px',
-                                            fontSize: '0.65rem',
-                                            background: '#f1f5f9',
-                                            color: '#64748b',
-                                            padding: '3px 8px',
-                                            borderRadius: '12px',
-                                            fontWeight: 700,
-                                            textTransform: 'uppercase',
-                                            letterSpacing: '0.05em',
-                                        }}
-                                    >
-                                        Private Group
-                                    </span>
-                                )}
-                                {activeChannelData.isPrivate && (
-                                    <button
-                                        onClick={() => setShowManageMembersModal(true)}
-                                        style={{
-                                            marginLeft: 'auto',
-                                            background: '#e0f2fe',
-                                            color: '#0284c7',
-                                            border: '1px solid #bae6fd',
-                                            padding: '6px 12px',
-                                            borderRadius: '6px',
-                                            cursor: 'pointer',
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            gap: '6px',
-                                            fontSize: '0.75rem',
-                                            fontWeight: 700,
-                                        }}
-                                    >
-                                        <Users size={14} /> Add / Manage Members
-                                    </button>
-                                )}
-                            </>
-                        ) : (
-                            <div
-                                style={{ color: '#94a3b8', fontSize: '0.9rem', fontStyle: 'italic' }}
-                            >
-                                Select or create a channel
+                                <button type="button" className="lfm-close-btn" onClick={() => setReplyingTo(null)} aria-label="Cancel reply" style={{ color: 'var(--mlab-grey)' }}><X size={14} /></button>
                             </div>
                         )}
-                    </div>
 
-                    {/* ── MANAGE MEMBERS MODAL ── */}
-                    {showManageMembersModal &&
-                        activeChannelData &&
-                        createPortal(
-                            <div
-                                className="lfm-overlay"
-                                onClick={() => {
-                                    setShowManageMembersModal(false);
-                                    setMemberSearchQuery('');
-                                }}
-                                style={{ zIndex: 99999 }}
-                            >
-                                <div
-                                    className="lfm-modal"
-                                    onClick={(e) => e.stopPropagation()}
-                                    style={{ maxWidth: '520px', padding: 0, overflow: 'hidden' }}
-                                >
-                                    <div className="lfm-header" style={{ padding: '16px 20px' }}>
-                                        <div>
-                                            <h2
-                                                className="lfm-header__title"
-                                                style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
-                                            >
-                                                <Users size={18} /> Manage Channel Members
-                                            </h2>
-                                            <span
-                                                style={{
-                                                    fontSize: '0.72rem',
-                                                    color: 'rgba(255,255,255,0.7)',
-                                                    marginTop: '2px',
-                                                    display: 'block',
-                                                }}
-                                            >
-                                                #{activeChannelData.name} • Private Group
-                                            </span>
-                                        </div>
-                                        <button
-                                            className="lfm-close-btn"
-                                            type="button"
+                        {stagedAttachment && (
+                            <div className="lfm-flags-panel" style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8, padding: '0.5rem 0.85rem', fontSize: '0.78rem', borderLeftColor: 'var(--mlab-green)' }}>
+                                <FileText size={14} color="var(--mlab-blue)" />
+                                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--mlab-blue)' }}>{stagedAttachment.name} ({formatBytes(stagedAttachment.size)})</span>
+                                {isUploadingAttachment && <span style={{ fontFamily: 'var(--font-heading)', fontWeight: 700, color: 'var(--mlab-blue)' }}>{uploadProgress}%</span>}
+                                {!isUploadingAttachment && (
+                                    <button type="button" className="lfm-close-btn" onClick={() => { setStagedAttachment(null); if (fileInputRef.current) fileInputRef.current.value = ''; }} aria-label="Remove attachment" style={{ color: 'var(--mlab-grey)' }}><X size={14} /></button>
+                                )}
+                            </div>
+                        )}
+                        {attachmentError && (
+                            <div role="alert" className="lfm-error-banner" style={{ marginBottom: 8, padding: '0.5rem 0.85rem', fontSize: '0.78rem' }}>
+                                <AlertCircle size={14} /><span>{attachmentError}</span>
+                            </div>
+                        )}
+
+                        {draftPreviewUrl && (
+                            <div style={{ marginBottom: 8 }}>
+                                <LinkPreviewCard
+                                    url={draftPreviewUrl}
+                                    compact
+                                    onDismiss={() => {
+                                        setDismissedPreviewUrls(prev => new Set(prev).add(draftPreviewUrl));
+                                        setDraftPreviewUrl(null);
+                                    }}
+                                />
+                            </div>
+                        )}
+
+                        <div className="hub-editor-frame">
+                            {showEmojiPopover && (
+                                <div className="hub-popover" style={{ position: 'absolute', bottom: 'calc(100% + 6px)', left: 10, padding: '6px 8px', display: 'flex', flexWrap: 'wrap', gap: 4, maxWidth: 280 }}>
+                                    {PICKER_EMOJIS.map(emo => (
+                                        <button key={emo} type="button" className="hub-emoji-btn" onMouseDown={e => e.preventDefault()}
                                             onClick={() => {
-                                                setShowManageMembersModal(false);
-                                                setMemberSearchQuery('');
-                                            }}
-                                        >
-                                            <X size={20} />
+                                                editorRef.current?.focus();
+                                                document.execCommand('insertText', false, emo);
+                                                syncEditorState();
+                                                setShowEmojiPopover(false);
+                                            }}>
+                                            {emo}
                                         </button>
-                                    </div>
-
-                                    <div
-                                        style={{
-                                            background: '#f8fafc',
-                                            borderBottom: '1px solid #e2e8f0',
-                                            padding: '14px 20px',
-                                            display: 'flex',
-                                            flexDirection: 'column',
-                                            gap: '12px',
-                                        }}
-                                    >
-                                        <div
-                                            style={{
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                background: '#ffffff',
-                                                border: '1px solid #cbd5e1',
-                                                borderRadius: '6px',
-                                                padding: '0 12px',
-                                            }}
-                                        >
-                                            <Search size={15} color="#94a3b8" />
-                                            <input
-                                                type="text"
-                                                placeholder="Search by learner name..."
-                                                value={memberSearchQuery}
-                                                onChange={(e) => setMemberSearchQuery(e.target.value)}
-                                                style={{
-                                                    flex: 1,
-                                                    border: 'none',
-                                                    outline: 'none',
-                                                    background: 'transparent',
-                                                    padding: '8px 10px',
-                                                    fontSize: '0.85rem',
-                                                    color: '#0f172a',
-                                                }}
-                                            />
-                                            {memberSearchQuery && (
-                                                <button
-                                                    onClick={() => setMemberSearchQuery('')}
-                                                    style={{
-                                                        background: 'transparent',
-                                                        border: 'none',
-                                                        color: '#94a3b8',
-                                                        cursor: 'pointer',
-                                                        padding: 0,
-                                                    }}
-                                                >
-                                                    <X size={14} />
-                                                </button>
-                                            )}
-                                        </div>
-
-                                        {(() => {
-                                            const channelMembers = activeChannelData.members || [];
-                                            const inChannelCount = cohortUsers.filter((u) =>
-                                                channelMembers.includes(u.uid)
-                                            ).length;
-                                            const availableCount = cohortUsers.filter(
-                                                (u) => !channelMembers.includes(u.uid)
-                                            ).length;
-
-                                            return (
-                                                <div style={{ display: 'flex', gap: '6px' }}>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setMemberFilterTab('all')}
-                                                        style={{
-                                                            background:
-                                                                memberFilterTab === 'all'
-                                                                    ? 'var(--mlab-blue)'
-                                                                    : '#ffffff',
-                                                            color:
-                                                                memberFilterTab === 'all' ? '#ffffff' : '#64748b',
-                                                            border: '1px solid #cbd5e1',
-                                                            padding: '4px 10px',
-                                                            borderRadius: '4px',
-                                                            fontSize: '0.72rem',
-                                                            fontWeight: 700,
-                                                            cursor: 'pointer',
-                                                        }}
-                                                    >
-                                                        All ({cohortUsers.length})
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setMemberFilterTab('in_channel')}
-                                                        style={{
-                                                            background:
-                                                                memberFilterTab === 'in_channel'
-                                                                    ? 'var(--mlab-blue)'
-                                                                    : '#ffffff',
-                                                            color:
-                                                                memberFilterTab === 'in_channel'
-                                                                    ? '#ffffff'
-                                                                    : '#64748b',
-                                                            border: '1px solid #cbd5e1',
-                                                            padding: '4px 10px',
-                                                            borderRadius: '4px',
-                                                            fontSize: '0.72rem',
-                                                            fontWeight: 700,
-                                                            cursor: 'pointer',
-                                                        }}
-                                                    >
-                                                        In Channel ({inChannelCount})
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setMemberFilterTab('available')}
-                                                        style={{
-                                                            background:
-                                                                memberFilterTab === 'available'
-                                                                    ? 'var(--mlab-blue)'
-                                                                    : '#ffffff',
-                                                            color:
-                                                                memberFilterTab === 'available'
-                                                                    ? '#ffffff'
-                                                                    : '#64748b',
-                                                            border: '1px solid #cbd5e1',
-                                                            padding: '4px 10px',
-                                                            borderRadius: '4px',
-                                                            fontSize: '0.72rem',
-                                                            fontWeight: 700,
-                                                            cursor: 'pointer',
-                                                        }}
-                                                    >
-                                                        Available to Add ({availableCount})
-                                                    </button>
-                                                </div>
-                                            );
-                                        })()}
-                                    </div>
-
-                                    <div
-                                        className="lfm-body"
-                                        style={{
-                                            maxHeight: '380px',
-                                            overflowY: 'auto',
-                                            padding: '16px 20px',
-                                        }}
-                                    >
-                                        {isLoadingCohortUsers ? (
-                                            <div
-                                                style={{
-                                                    display: 'flex',
-                                                    flexDirection: 'column',
-                                                    gap: '8px',
-                                                }}
-                                            >
-                                                {Array.from({ length: 5 }).map((_, i) => (
-                                                    <MemberRowSkeleton key={`member-skel-${i}`} />
-                                                ))}
-                                            </div>
-                                        ) : cohortUsersError ? (
-                                            <div style={{ padding: '24px 0', textAlign: 'center' }}>
-                                                <div
-                                                    style={{
-                                                        fontSize: '0.8rem',
-                                                        color: '#b91c1c',
-                                                        marginBottom: '12px',
-                                                    }}
-                                                >
-                                                    {cohortUsersError}
-                                                </div>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setReloadCohortUsersKey((k) => k + 1)}
-                                                    style={{
-                                                        background: 'var(--mlab-blue)',
-                                                        color: '#fff',
-                                                        border: 'none',
-                                                        borderRadius: '4px',
-                                                        padding: '6px 12px',
-                                                        fontSize: '0.75rem',
-                                                        fontWeight: 700,
-                                                        cursor: 'pointer',
-                                                    }}
-                                                >
-                                                    Retry
-                                                </button>
-                                            </div>
-                                        ) : (
-                                            (() => {
-                                                const channelMembers = activeChannelData.members || [];
-                                                const searchLower = memberSearchQuery.toLowerCase().trim();
-
-                                                const filtered = cohortUsers.filter((u) => {
-                                                    const matchesSearch =
-                                                        !searchLower ||
-                                                        u.fullName.toLowerCase().includes(searchLower);
-                                                    const isMember = channelMembers.includes(u.uid);
-
-                                                    if (!matchesSearch) return false;
-                                                    if (memberFilterTab === 'in_channel') return isMember;
-                                                    if (memberFilterTab === 'available') return !isMember;
-                                                    return true;
-                                                });
-
-                                                if (filtered.length === 0) {
-                                                    return (
-                                                        <div
-                                                            style={{
-                                                                padding: '36px 0',
-                                                                textAlign: 'center',
-                                                                color: '#94a3b8',
-                                                            }}
-                                                        >
-                                                            <Users
-                                                                size={32}
-                                                                style={{ margin: '0 auto 8px', opacity: 0.4 }}
-                                                            />
-                                                            <p
-                                                                style={{
-                                                                    margin: 0,
-                                                                    fontSize: '0.85rem',
-                                                                    fontWeight: 600,
-                                                                }}
-                                                            >
-                                                                {memberSearchQuery
-                                                                    ? `No learners matching "${memberSearchQuery}"`
-                                                                    : 'No learners found for this tab.'}
-                                                            </p>
-                                                        </div>
-                                                    );
-                                                }
-
-                                                return (
-                                                    <div
-                                                        style={{
-                                                            display: 'flex',
-                                                            flexDirection: 'column',
-                                                            gap: '8px',
-                                                        }}
-                                                    >
-                                                        {filtered.map((u) => {
-                                                            const isMember = channelMembers.includes(u.uid);
-                                                            const isMutating = updatingMemberId === u.uid;
-
-                                                            return (
-                                                                <div
-                                                                    key={u.uid}
-                                                                    style={{
-                                                                        display: 'flex',
-                                                                        justifyContent: 'space-between',
-                                                                        alignItems: 'center',
-                                                                        padding: '10px 14px',
-                                                                        background: isMember ? '#f8fafc' : '#ffffff',
-                                                                        borderRadius: '6px',
-                                                                        border: isMember
-                                                                            ? '1px solid #cbd5e1'
-                                                                            : '1px solid #e2e8f0',
-                                                                        boxShadow: '0 1px 2px rgba(0,0,0,0.02)',
-                                                                    }}
-                                                                >
-                                                                    <div
-                                                                        style={{
-                                                                            display: 'flex',
-                                                                            alignItems: 'center',
-                                                                            gap: '10px',
-                                                                        }}
-                                                                    >
-                                                                        <div
-                                                                            style={{
-                                                                                width: '32px',
-                                                                                height: '32px',
-                                                                                borderRadius: '50%',
-                                                                                background: isMember
-                                                                                    ? 'var(--mlab-light-blue, #e0f2fe)'
-                                                                                    : '#f1f5f9',
-                                                                                color: isMember
-                                                                                    ? 'var(--mlab-blue)'
-                                                                                    : '#64748b',
-                                                                                display: 'flex',
-                                                                                alignItems: 'center',
-                                                                                justifyContent: 'center',
-                                                                                fontSize: '0.75rem',
-                                                                                fontWeight: 700,
-                                                                                flexShrink: 0,
-                                                                            }}
-                                                                        >
-                                                                            {u.fullName.substring(0, 2).toUpperCase()}
-                                                                        </div>
-                                                                        <div
-                                                                            style={{
-                                                                                display: 'flex',
-                                                                                flexDirection: 'column',
-                                                                            }}
-                                                                        >
-                                                                            <span
-                                                                                style={{
-                                                                                    fontSize: '0.85rem',
-                                                                                    fontWeight: 700,
-                                                                                    color: '#1e293b',
-                                                                                }}
-                                                                            >
-                                                                                {u.fullName}
-                                                                            </span>
-                                                                            <div
-                                                                                style={{
-                                                                                    display: 'flex',
-                                                                                    alignItems: 'center',
-                                                                                    gap: '6px',
-                                                                                    marginTop: '2px',
-                                                                                }}
-                                                                            >
-                                                                                <span
-                                                                                    style={{
-                                                                                        fontSize: '0.65rem',
-                                                                                        color: '#64748b',
-                                                                                        textTransform: 'capitalize',
-                                                                                    }}
-                                                                                >
-                                                                                    {u.role}
-                                                                                </span>
-                                                                                <span
-                                                                                    style={{
-                                                                                        width: '3px',
-                                                                                        height: '3px',
-                                                                                        background: '#cbd5e1',
-                                                                                        borderRadius: '50%',
-                                                                                    }}
-                                                                                />
-                                                                                <span
-                                                                                    style={{
-                                                                                        fontSize: '0.65rem',
-                                                                                        fontWeight: 600,
-                                                                                        color: isMember ? '#15803d' : '#94a3b8',
-                                                                                    }}
-                                                                                >
-                                                                                    {isMember ? 'In Channel' : 'Not added'}
-                                                                                </span>
-                                                                            </div>
-                                                                        </div>
-                                                                    </div>
-
-                                                                    <button
-                                                                        type="button"
-                                                                        disabled={isMutating}
-                                                                        onClick={() => toggleMember(u.uid, isMember)}
-                                                                        style={{
-                                                                            background: isMember ? '#fee2e2' : '#f0fdf4',
-                                                                            color: isMember ? '#b91c1c' : '#16a34a',
-                                                                            border: isMember
-                                                                                ? '1px solid #fecaca'
-                                                                                : '1px solid #bbf7d0',
-                                                                            padding: '6px 12px',
-                                                                            borderRadius: '5px',
-                                                                            fontSize: '0.72rem',
-                                                                            fontWeight: 700,
-                                                                            cursor: isMutating ? 'not-allowed' : 'pointer',
-                                                                            display: 'flex',
-                                                                            alignItems: 'center',
-                                                                            gap: '5px',
-                                                                            minWidth: '82px',
-                                                                            justifyContent: 'center',
-                                                                            transition: 'all 0.15s ease',
-                                                                        }}
-                                                                    >
-                                                                        {isMutating ? (
-                                                                            <Loader2 size={13} className="lfm-spin" />
-                                                                        ) : isMember ? (
-                                                                            <>
-                                                                                <UserMinus size={13} /> Remove
-                                                                            </>
-                                                                        ) : (
-                                                                            <>
-                                                                                <UserPlus size={13} /> Add
-                                                                            </>
-                                                                        )}
-                                                                    </button>
-                                                                </div>
-                                                            );
-                                                        })}
-                                                    </div>
-                                                );
-                                            })()
-                                        )}
-                                    </div>
-
-                                    <div
-                                        className="lfm-footer"
-                                        style={{
-                                            borderTop: '1px solid #e2e8f0',
-                                            background: '#f8fafc',
-                                            padding: '12px 20px',
-                                            justifyContent: 'flex-end',
-                                        }}
-                                    >
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                setShowManageMembersModal(false);
-                                                setMemberSearchQuery('');
-                                            }}
-                                            className="lfm-btn lfm-btn--ghost"
-                                            style={{ fontSize: '0.8rem', padding: '6px 14px' }}
-                                        >
-                                            Done
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>,
-                            document.body
-                        )}
-
-                    {/* ── MESSAGES FEED ── */}
-                    <div
-                        style={{
-                            flex: 1,
-                            position: 'relative',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            minHeight: '420px',
-                        }}
-                    >
-                        {unreadAboveCount > 0 && (
-                            <div
-                                onClick={scrollToFirstUnread}
-                                style={{
-                                    position: 'absolute',
-                                    top: '14px',
-                                    left: '50%',
-                                    transform: 'translateX(-50%)',
-                                    zIndex: 30,
-                                    background: 'var(--mlab-blue)',
-                                    color: '#ffffff',
-                                    padding: '6px 14px',
-                                    borderRadius: '20px',
-                                    boxShadow: '0 4px 12px rgba(7, 63, 78, 0.25)',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    cursor: 'pointer',
-                                    fontSize: '0.75rem',
-                                    fontWeight: 800,
-                                    transition: 'transform 0.15s ease',
-                                }}
-                            >
-                                <ChevronUp size={15} />
-                                <span>
-                                    {unreadAboveCount} unread message
-                                    {unreadAboveCount > 1 ? 's' : ''} above
-                                </span>
-                            </div>
-                        )}
-
-                        {unreadBelowCount > 0 && (
-                            <div
-                                onClick={() => scrollToBottom(true)}
-                                style={{
-                                    position: 'absolute',
-                                    bottom: '14px',
-                                    left: '50%',
-                                    transform: 'translateX(-50%)',
-                                    zIndex: 30,
-                                    background: '#10b981',
-                                    color: '#ffffff',
-                                    padding: '6px 14px',
-                                    borderRadius: '20px',
-                                    boxShadow: '0 4px 12px rgba(16, 185, 129, 0.3)',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    cursor: 'pointer',
-                                    fontSize: '0.75rem',
-                                    fontWeight: 800,
-                                    transition: 'transform 0.15s ease',
-                                }}
-                            >
-                                <ChevronDown size={15} />
-                                <span>
-                                    {unreadBelowCount} new message
-                                    {unreadBelowCount > 1 ? 's' : ''} below
-                                </span>
-                            </div>
-                        )}
-
-                        <div
-                            ref={feedContainerRef}
-                            onScroll={updateUnreadScrollPositions}
-                            style={{
-                                flex: 1,
-                                overflowY: 'auto',
-                                overflowX: 'hidden',
-                                padding: '24px',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '20px',
-                                minHeight: 0,
-                            }}
-                        >
-                            {!activeChannel ? (
-                                <div
-                                    style={{
-                                        display: 'flex',
-                                        flexDirection: 'column',
-                                        justifyContent: 'center',
-                                        alignItems: 'center',
-                                        height: '100%',
-                                        color: '#cbd5e1',
-                                        gap: '16px',
-                                    }}
-                                >
-                                    <MessageSquare opacity={0.5} size={48} />
-                                    <p
-                                        style={{
-                                            margin: 0,
-                                            fontSize: '1rem',
-                                            fontWeight: 600,
-                                            color: '#94a3b8',
-                                        }}
-                                    >
-                                        Select a channel from the sidebar to begin.
-                                    </p>
-                                </div>
-                            ) : isLoadingFeed ? (
-                                <div
-                                    className="mlab-fade-in"
-                                    style={{
-                                        display: 'flex',
-                                        flexDirection: 'column',
-                                        gap: '20px',
-                                        padding: '4px 0',
-                                        minHeight: '420px',
-                                    }}
-                                >
-                                    {Array.from({ length: 6 }).map((_, i) => (
-                                        <MessageSkeletonRow
-                                            key={`msg-skel-${i}`}
-                                            isOwn={i % 3 === 1}
-                                            widthVariance={0.7 + ((i * 37) % 60) / 100}
-                                        />
                                     ))}
                                 </div>
-                            ) : messagesError ? (
-                                <div
-                                    style={{
-                                        display: 'flex',
-                                        flexDirection: 'column',
-                                        justifyContent: 'center',
-                                        alignItems: 'center',
-                                        height: '100%',
-                                        gap: '12px',
-                                        color: '#b91c1c',
-                                    }}
-                                >
-                                    <MessageSquare size={36} opacity={0.4} />
-                                    <p
-                                        style={{
-                                            margin: 0,
-                                            fontSize: '0.9rem',
-                                            fontWeight: 600,
-                                            textAlign: 'center',
-                                        }}
-                                    >
-                                        {messagesError}
-                                    </p>
-                                    <button
-                                        type="button"
-                                        onClick={() => setReloadMessagesKey((k) => k + 1)}
-                                        style={{
-                                            background: 'var(--mlab-blue)',
-                                            color: '#fff',
-                                            border: 'none',
-                                            borderRadius: '6px',
-                                            padding: '8px 16px',
-                                            fontSize: '0.8rem',
-                                            fontWeight: 700,
-                                            cursor: 'pointer',
-                                        }}
-                                    >
-                                        Retry
-                                    </button>
-                                </div>
-                            ) : messages.length === 0 ? (
-                                <div
-                                    style={{
-                                        display: 'flex',
-                                        flexDirection: 'column',
-                                        justifyContent: 'center',
-                                        alignItems: 'center',
-                                        height: '100%',
-                                        color: '#94a3b8',
-                                        gap: '16px',
-                                    }}
-                                >
-                                    <div
-                                        style={{
-                                            background: '#f1f5f9',
-                                            padding: '20px',
-                                            borderRadius: '50%',
-                                        }}
-                                    >
-                                        <MessageSquare color="#cbd5e1" size={32} />
-                                    </div>
-                                    <p
-                                        style={{
-                                            margin: 0,
-                                            fontSize: '1rem',
-                                            fontWeight: 600,
-                                            color: '#64748b',
-                                        }}
-                                    >
-                                        Welcome to{' '}
-                                        {activeDmUser?.fullName
-                                            ? activeDmUser.fullName
-                                            : activeChannelData?.isPrivate
-                                                ? 'this private group'
-                                                : `#${activeChannelData?.name || 'chat'}`}
-                                        !
-                                    </p>
-                                    <span style={{ fontSize: '0.85rem' }}>
-                                        Be the first to start the conversation.
-                                    </span>
-                                </div>
-                            ) : (
-                                <div
-                                    className="mlab-fade-in"
-                                    style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}
-                                >
-                                    {messages.map((msg) => {
-                                        const isOwnMessage = msg.senderId === user.uid;
-                                        const showUnreadDivider =
-                                            initialUnreadId !== null && msg.id === initialUnreadId;
-                                        const senderDisplayName = isOwnMessage
-                                            ? 'You'
-                                            : displayNameByUid.get(msg.senderId) ||
-                                            sanitizeDisplayName(msg.senderName, msg.senderId);
-
-                                        return (
-                                            <React.Fragment key={msg.id}>
-                                                {showUnreadDivider && (
-                                                    <div
-                                                        style={{
-                                                            display: 'flex',
-                                                            alignItems: 'center',
-                                                            gap: '12px',
-                                                            margin: '12px 0',
-                                                        }}
-                                                    >
-                                                        <div
-                                                            style={{ flex: 1, height: '1px', background: '#f87171' }}
-                                                        />
-                                                        <span
-                                                            style={{
-                                                                fontSize: '0.65rem',
-                                                                fontWeight: 800,
-                                                                color: '#dc2626',
-                                                                background: '#fef2f2',
-                                                                border: '1px solid #fecaca',
-                                                                padding: '3px 10px',
-                                                                borderRadius: '12px',
-                                                                textTransform: 'uppercase',
-                                                                letterSpacing: '0.05em',
-                                                            }}
-                                                        >
-                                                            New Messages
-                                                        </span>
-                                                        <div
-                                                            style={{ flex: 1, height: '1px', background: '#f87171' }}
-                                                        />
-                                                    </div>
-                                                )}
-
-                                                <div
-                                                    ref={(el) => {
-                                                        if (el) messageElementsRef.current.set(msg.id, el);
-                                                        else messageElementsRef.current.delete(msg.id);
-                                                    }}
-                                                    data-msg-id={msg.id}
-                                                    style={{
-                                                        display: 'flex',
-                                                        gap: '14px',
-                                                        flexDirection: isOwnMessage ? 'row-reverse' : 'row',
-                                                        alignItems: 'flex-end',
-                                                        position: 'relative',
-                                                    }}
-                                                    onMouseEnter={() => setHoveredMsgId(msg.id)}
-                                                    onMouseLeave={() => setHoveredMsgId(null)}
-                                                >
-                                                    {hoveredMsgId === msg.id && (
-                                                        <div
-                                                            style={{
-                                                                position: 'absolute',
-                                                                top: '-15px',
-                                                                [isOwnMessage ? 'right' : 'left']: '45px',
-                                                                background: '#ffffff',
-                                                                border: '1px solid #cbd5e1',
-                                                                borderRadius: '6px',
-                                                                boxShadow:
-                                                                    '0 4px 6px -1px rgba(0,0,0,0.1)',
-                                                                display: 'flex',
-                                                                alignItems: 'center',
-                                                                gap: '2px',
-                                                                padding: '2px',
-                                                                zIndex: 10,
-                                                            }}
-                                                        >
-                                                            {['👍', '❤️', '🔥', '😂'].map((emoji) => (
-                                                                <button
-                                                                    key={emoji}
-                                                                    onClick={() => toggleReaction(msg.id, emoji)}
-                                                                    style={{
-                                                                        background: 'transparent',
-                                                                        border: 'none',
-                                                                        cursor: 'pointer',
-                                                                        fontSize: '1.1rem',
-                                                                        padding: '4px',
-                                                                        borderRadius: '4px',
-                                                                        transition: 'background 0.2s',
-                                                                    }}
-                                                                    onMouseEnter={(e) =>
-                                                                        (e.currentTarget.style.background = '#f1f5f9')
-                                                                    }
-                                                                    onMouseLeave={(e) =>
-                                                                        (e.currentTarget.style.background = 'transparent')
-                                                                    }
-                                                                >
-                                                                    {emoji}
-                                                                </button>
-                                                            ))}
-                                                            <div
-                                                                style={{
-                                                                    width: '1px',
-                                                                    height: '16px',
-                                                                    background: '#cbd5e1',
-                                                                    margin: '0 4px',
-                                                                }}
-                                                            />
-                                                            <button
-                                                                onClick={() => setReplyingTo(msg)}
-                                                                title="Reply"
-                                                                style={{
-                                                                    background: 'transparent',
-                                                                    border: 'none',
-                                                                    cursor: 'pointer',
-                                                                    color: '#64748b',
-                                                                    padding: '4px',
-                                                                    display: 'flex',
-                                                                    borderRadius: '4px',
-                                                                }}
-                                                                onMouseEnter={(e) =>
-                                                                    (e.currentTarget.style.background = '#f1f5f9')
-                                                                }
-                                                                onMouseLeave={(e) =>
-                                                                    (e.currentTarget.style.background = 'transparent')
-                                                                }
-                                                            >
-                                                                <CornerUpLeft size={16} />
-                                                            </button>
-                                                            <button
-                                                                onClick={() => {
-                                                                    setForwardingMsg(msg);
-                                                                    setShowForwardModal(true);
-                                                                }}
-                                                                title="Forward"
-                                                                style={{
-                                                                    background: 'transparent',
-                                                                    border: 'none',
-                                                                    cursor: 'pointer',
-                                                                    color: '#64748b',
-                                                                    padding: '4px',
-                                                                    display: 'flex',
-                                                                    borderRadius: '4px',
-                                                                }}
-                                                                onMouseEnter={(e) =>
-                                                                    (e.currentTarget.style.background = '#f1f5f9')
-                                                                }
-                                                                onMouseLeave={(e) =>
-                                                                    (e.currentTarget.style.background = 'transparent')
-                                                                }
-                                                            >
-                                                                <Share2 size={16} />
-                                                            </button>
-                                                        </div>
-                                                    )}
-
-                                                    <div
-                                                        style={{
-                                                            width: '32px',
-                                                            height: '32px',
-                                                            borderRadius: '50%',
-                                                            background: '#F5EFE6',
-                                                            color: '#78716C',
-                                                            border: '1px solid #E8DFD3',
-                                                            display: 'flex',
-                                                            alignItems: 'center',
-                                                            justifyContent: 'center',
-                                                            fontSize: '0.75rem',
-                                                            fontWeight: 600,
-                                                            flexShrink: 0,
-                                                        }}
-                                                    >
-                                                        {senderDisplayName.substring(0, 2).toUpperCase()}
-                                                    </div>
-
-                                                    <div
-                                                        style={{
-                                                            display: 'flex',
-                                                            flexDirection: 'column',
-                                                            maxWidth: '82%',
-                                                            alignItems: isOwnMessage ? 'flex-end' : 'flex-start',
-                                                        }}
-                                                    >
-                                                        <div
-                                                            style={{
-                                                                display: 'flex',
-                                                                alignItems: 'baseline',
-                                                                gap: '8px',
-                                                                marginBottom: '6px',
-                                                                justifyContent: isOwnMessage ? 'flex-end' : 'flex-start',
-                                                                width: '100%',
-                                                            }}
-                                                        >
-                                                            <span
-                                                                style={{
-                                                                    fontSize: '0.8rem',
-                                                                    fontWeight: 800,
-                                                                    color: '#1e293b',
-                                                                }}
-                                                            >
-                                                                {senderDisplayName}
-                                                            </span>
-                                                            {!isOwnMessage && getRoleBadge(msg.senderRole)}
-                                                            <span
-                                                                style={{
-                                                                    fontSize: '0.65rem',
-                                                                    color: '#94a3b8',
-                                                                    fontWeight: 600,
-                                                                }}
-                                                            >
-                                                                {msg.createdAt?.toDate
-                                                                    ? moment(msg.createdAt.toDate()).format('HH:mm')
-                                                                    : 'Sending...'}
-                                                            </span>
-                                                        </div>
-
-                                                        {msg.forwardedFrom && (
-                                                            <div
-                                                                style={{
-                                                                    fontSize: '0.68rem',
-                                                                    fontStyle: 'italic',
-                                                                    color: '#64748b',
-                                                                    marginBottom: '4px',
-                                                                    display: 'flex',
-                                                                    alignItems: 'center',
-                                                                    gap: '4px',
-                                                                }}
-                                                            >
-                                                                <Share2 size={10} /> Forwarded from #
-                                                                {msg.forwardedFrom.channelName}
-                                                            </div>
-                                                        )}
-
-                                                        <div
-                                                            style={{
-                                                                background: isOwnMessage
-                                                                    ? 'var(--mlab-blue)'
-                                                                    : '#FAF7F2',
-                                                                color: isOwnMessage ? '#ffffff' : '#292524',
-                                                                padding: '12px 16px',
-                                                                borderRadius: '14px',
-                                                                borderBottomRightRadius: isOwnMessage
-                                                                    ? '3px'
-                                                                    : '14px',
-                                                                borderBottomLeftRadius: isOwnMessage ? '14px' : '3px',
-                                                                border: isOwnMessage
-                                                                    ? '1px solid var(--mlab-blue)'
-                                                                    : '1px solid #E8DFD3',
-                                                                fontSize: '0.9rem',
-                                                                lineHeight: 1.5,
-                                                                boxShadow: isOwnMessage
-                                                                    ? '0 2px 6px rgba(37,99,235,0.2)'
-                                                                    : '0 1px 2px rgba(0,0,0,0.04)',
-                                                                wordBreak: 'break-word',
-                                                                overflowWrap: 'anywhere',
-                                                            }}
-                                                        >
-                                                            {msg.replyTo && (
-                                                                <div
-                                                                    style={{
-                                                                        borderLeft: '3px solid #38bdf8',
-                                                                        padding: '6px 10px',
-                                                                        marginBottom: '8px',
-                                                                        background: isOwnMessage
-                                                                            ? 'rgba(255,255,255,0.15)'
-                                                                            : '#EDE4D6',
-                                                                        borderRadius: '0 4px 4px 0',
-                                                                        fontSize: '0.75rem',
-                                                                    }}
-                                                                >
-                                                                    <span
-                                                                        style={{
-                                                                            fontWeight: 800,
-                                                                            color: isOwnMessage ? '#38bdf8' : '#0284c7',
-                                                                            display: 'block',
-                                                                            marginBottom: '2px',
-                                                                        }}
-                                                                    >
-                                                                        {sanitizeDisplayName(msg.replyTo.senderName)}
-                                                                    </span>
-                                                                    <span
-                                                                        style={{
-                                                                            opacity: 0.85,
-                                                                            display: '-webkit-box',
-                                                                            WebkitLineClamp: 2,
-                                                                            WebkitBoxOrient: 'vertical',
-                                                                            overflow: 'hidden',
-                                                                        }}
-                                                                    >
-                                                                        {msg.replyTo.text}
-                                                                    </span>
-                                                                </div>
-                                                            )}
-
-                                                            {msg.attachments &&
-                                                                msg.attachments.length > 0 && (
-                                                                    <div
-                                                                        style={{
-                                                                            display: 'flex',
-                                                                            flexDirection: 'column',
-                                                                            gap: '8px',
-                                                                            marginBottom: msg.text ? '10px' : '0',
-                                                                        }}
-                                                                    >
-                                                                        {msg.attachments.map((att, attIdx) => {
-                                                                            const lowerName = att.name.toLowerCase();
-                                                                            const isImage =
-                                                                                att.type.startsWith('image/') ||
-                                                                                /\.(png|jpe?g|gif|webp|svg)$/i.test(lowerName);
-                                                                            const isPdf =
-                                                                                att.type === 'application/pdf' ||
-                                                                                lowerName.endsWith('.pdf');
-
-                                                                            if (isImage) {
-                                                                                return (
-                                                                                    <div
-                                                                                        key={attIdx}
-                                                                                        onClick={() => setPreviewFile(att)}
-                                                                                        style={{
-                                                                                            position: 'relative',
-                                                                                            borderRadius: '8px',
-                                                                                            overflow: 'hidden',
-                                                                                            border: isOwnMessage
-                                                                                                ? '1px solid rgba(255,255,255,0.2)'
-                                                                                                : '1px solid #cbd5e1',
-                                                                                            cursor: 'pointer',
-                                                                                            maxHeight: '220px',
-                                                                                            maxWidth: '320px',
-                                                                                            background: '#0f172a',
-                                                                                        }}
-                                                                                        title="Click to view full image"
-                                                                                    >
-                                                                                        <img
-                                                                                            src={att.url}
-                                                                                            alt={att.name}
-                                                                                            style={{
-                                                                                                width: '100%',
-                                                                                                height: '100%',
-                                                                                                maxHeight: '220px',
-                                                                                                objectFit: 'cover',
-                                                                                                display: 'block',
-                                                                                            }}
-                                                                                        />
-                                                                                        <div
-                                                                                            style={{
-                                                                                                position: 'absolute',
-                                                                                                bottom: '6px',
-                                                                                                right: '6px',
-                                                                                                background: 'rgba(0,0,0,0.65)',
-                                                                                                color: '#ffffff',
-                                                                                                borderRadius: '4px',
-                                                                                                padding: '3px 7px',
-                                                                                                display: 'flex',
-                                                                                                alignItems: 'center',
-                                                                                                gap: '4px',
-                                                                                                fontSize: '0.65rem',
-                                                                                                fontWeight: 700,
-                                                                                            }}
-                                                                                        >
-                                                                                            <Eye size={11} /> View
-                                                                                        </div>
-                                                                                    </div>
-                                                                                );
-                                                                            }
-
-                                                                            if (isPdf) {
-                                                                                return (
-                                                                                    <div
-                                                                                        key={attIdx}
-                                                                                        style={{
-                                                                                            width: '260px',
-                                                                                            borderRadius: '8px',
-                                                                                            overflow: 'hidden',
-                                                                                            border: isOwnMessage
-                                                                                                ? '1px solid rgba(255,255,255,0.3)'
-                                                                                                : '1px solid #cbd5e1',
-                                                                                            background: isOwnMessage
-                                                                                                ? 'rgba(255,255,255,0.1)'
-                                                                                                : '#ffffff',
-                                                                                            boxShadow:
-                                                                                                '0 2px 4px rgba(0,0,0,0.06)',
-                                                                                        }}
-                                                                                    >
-                                                                                        <div
-                                                                                            onClick={() => setPreviewFile(att)}
-                                                                                            style={{
-                                                                                                height: '140px',
-                                                                                                overflow: 'hidden',
-                                                                                                position: 'relative',
-                                                                                                cursor: 'pointer',
-                                                                                                background: '#f8fafc',
-                                                                                            }}
-                                                                                            title="Click to view PDF"
-                                                                                        >
-                                                                                            <iframe
-                                                                                                src={`${att.url}#view=FitH&toolbar=0&navpanes=0&scrollbar=0`}
-                                                                                                title={att.name}
-                                                                                                style={{
-                                                                                                    width: '100%',
-                                                                                                    height: '100%',
-                                                                                                    border: 'none',
-                                                                                                    pointerEvents: 'none',
-                                                                                                }}
-                                                                                            />
-                                                                                        </div>
-                                                                                        <div
-                                                                                            style={{
-                                                                                                padding: '8px 10px',
-                                                                                                display: 'flex',
-                                                                                                alignItems: 'center',
-                                                                                                justifyContent: 'space-between',
-                                                                                                borderTop:
-                                                                                                    '1px solid rgba(0,0,0,0.08)',
-                                                                                            }}
-                                                                                        >
-                                                                                            <div
-                                                                                                style={{
-                                                                                                    minWidth: 0,
-                                                                                                    flex: 1,
-                                                                                                    paddingRight: '8px',
-                                                                                                }}
-                                                                                            >
-                                                                                                <span
-                                                                                                    style={{
-                                                                                                        fontSize: '0.75rem',
-                                                                                                        fontWeight: 700,
-                                                                                                        display: 'block',
-                                                                                                        whiteSpace: 'nowrap',
-                                                                                                        overflow: 'hidden',
-                                                                                                        textOverflow: 'ellipsis',
-                                                                                                    }}
-                                                                                                >
-                                                                                                    {att.name}
-                                                                                                </span>
-                                                                                                <span
-                                                                                                    style={{
-                                                                                                        fontSize: '0.65rem',
-                                                                                                        opacity: 0.75,
-                                                                                                    }}
-                                                                                                >
-                                                                                                    {formatBytes(att.size)}
-                                                                                                </span>
-                                                                                            </div>
-                                                                                            <div
-                                                                                                style={{
-                                                                                                    display: 'flex',
-                                                                                                    alignItems: 'center',
-                                                                                                    gap: '4px',
-                                                                                                }}
-                                                                                            >
-                                                                                                <button
-                                                                                                    type="button"
-                                                                                                    onClick={() => setPreviewFile(att)}
-                                                                                                    style={{
-                                                                                                        background: 'transparent',
-                                                                                                        border: 'none',
-                                                                                                        color: isOwnMessage
-                                                                                                            ? '#ffffff'
-                                                                                                            : '#0284c7',
-                                                                                                        cursor: 'pointer',
-                                                                                                        padding: '4px',
-                                                                                                    }}
-                                                                                                    title="Full Screen"
-                                                                                                >
-                                                                                                    <Eye size={14} />
-                                                                                                </button>
-                                                                                                <a
-                                                                                                    href={att.url}
-                                                                                                    download={att.name}
-                                                                                                    target="_blank"
-                                                                                                    rel="noopener noreferrer"
-                                                                                                    style={{
-                                                                                                        color: isOwnMessage
-                                                                                                            ? '#ffffff'
-                                                                                                            : '#0284c7',
-                                                                                                        padding: '4px',
-                                                                                                        display: 'flex',
-                                                                                                    }}
-                                                                                                    title="Download"
-                                                                                                >
-                                                                                                    <Download size={14} />
-                                                                                                </a>
-                                                                                            </div>
-                                                                                        </div>
-                                                                                    </div>
-                                                                                );
-                                                                            }
-
-                                                                            // Generic document card
-                                                                            return (
-                                                                                <div
-                                                                                    key={attIdx}
-                                                                                    style={{
-                                                                                        display: 'flex',
-                                                                                        alignItems: 'center',
-                                                                                        justifyContent: 'space-between',
-                                                                                        gap: '12px',
-                                                                                        background: isOwnMessage
-                                                                                            ? 'rgba(255,255,255,0.12)'
-                                                                                            : '#ffffff',
-                                                                                        border: isOwnMessage
-                                                                                            ? '1px solid rgba(255,255,255,0.2)'
-                                                                                            : '1px solid #cbd5e1',
-                                                                                        padding: '8px 12px',
-                                                                                        borderRadius: '6px',
-                                                                                    }}
-                                                                                >
-                                                                                    <div
-                                                                                        onClick={() => setPreviewFile(att)}
-                                                                                        style={{
-                                                                                            display: 'flex',
-                                                                                            alignItems: 'center',
-                                                                                            gap: '8px',
-                                                                                            minWidth: 0,
-                                                                                            cursor: 'pointer',
-                                                                                            flex: 1,
-                                                                                        }}
-                                                                                        title="Click to view file"
-                                                                                    >
-                                                                                        <FileText
-                                                                                            size={18}
-                                                                                            color={
-                                                                                                isOwnMessage
-                                                                                                    ? '#ffffff'
-                                                                                                    : 'var(--mlab-blue)'
-                                                                                            }
-                                                                                        />
-                                                                                        <div
-                                                                                            style={{
-                                                                                                display: 'flex',
-                                                                                                flexDirection: 'column',
-                                                                                                minWidth: 0,
-                                                                                            }}
-                                                                                        >
-                                                                                            <span
-                                                                                                style={{
-                                                                                                    fontSize: '0.8rem',
-                                                                                                    fontWeight: 700,
-                                                                                                    whiteSpace: 'nowrap',
-                                                                                                    overflow: 'hidden',
-                                                                                                    textOverflow: 'ellipsis',
-                                                                                                    maxWidth: '160px',
-                                                                                                }}
-                                                                                            >
-                                                                                                {att.name}
-                                                                                            </span>
-                                                                                            <span
-                                                                                                style={{
-                                                                                                    fontSize: '0.65rem',
-                                                                                                    opacity: 0.8,
-                                                                                                }}
-                                                                                            >
-                                                                                                {formatBytes(att.size)}
-                                                                                            </span>
-                                                                                        </div>
-                                                                                    </div>
-                                                                                    <div
-                                                                                        style={{
-                                                                                            display: 'flex',
-                                                                                            alignItems: 'center',
-                                                                                            gap: '6px',
-                                                                                            flexShrink: 0,
-                                                                                        }}
-                                                                                    >
-                                                                                        <button
-                                                                                            type="button"
-                                                                                            onClick={() => setPreviewFile(att)}
-                                                                                            style={{
-                                                                                                background: isOwnMessage
-                                                                                                    ? 'rgba(255,255,255,0.22)'
-                                                                                                    : '#e0f2fe',
-                                                                                                border: 'none',
-                                                                                                color: isOwnMessage
-                                                                                                    ? '#ffffff'
-                                                                                                    : '#0284c7',
-                                                                                                padding: '4px 8px',
-                                                                                                borderRadius: '4px',
-                                                                                                cursor: 'pointer',
-                                                                                                display: 'flex',
-                                                                                                alignItems: 'center',
-                                                                                                gap: '4px',
-                                                                                                fontSize: '0.7rem',
-                                                                                                fontWeight: 700,
-                                                                                            }}
-                                                                                        >
-                                                                                            <Eye size={12} /> View
-                                                                                        </button>
-                                                                                        <a
-                                                                                            href={att.url}
-                                                                                            target="_blank"
-                                                                                            download={att.name}
-                                                                                            rel="noopener noreferrer"
-                                                                                            style={{
-                                                                                                color: isOwnMessage
-                                                                                                    ? '#ffffff'
-                                                                                                    : 'var(--mlab-blue)',
-                                                                                                padding: '4px 6px',
-                                                                                                display: 'flex',
-                                                                                                alignItems: 'center',
-                                                                                            }}
-                                                                                        >
-                                                                                            <Download size={14} />
-                                                                                        </a>
-                                                                                    </div>
-                                                                                </div>
-                                                                            );
-                                                                        })}
-                                                                    </div>
-                                                                )}
-
-                                                            <ReactMarkdown
-                                                                components={{
-                                                                    code({
-                                                                        node,
-                                                                        inline,
-                                                                        className,
-                                                                        children,
-                                                                        ...props
-                                                                    }: any) {
-                                                                        const match = /language-(\w+)/.exec(
-                                                                            className || ''
-                                                                        );
-                                                                        const codeString = String(children).replace(
-                                                                            /\n$/,
-                                                                            ''
-                                                                        );
-
-                                                                        if (!inline) {
-                                                                            const language = match
-                                                                                ? match[1]
-                                                                                : 'markup';
-                                                                            const uniqueBlockId = `${msg.id}_${language}_${codeString.slice(
-                                                                                0,
-                                                                                10
-                                                                            )}`;
-                                                                            const isCopied =
-                                                                                copiedCodeId === uniqueBlockId;
-                                                                            return (
-                                                                                <ChatCodeBlock
-                                                                                    language={language}
-                                                                                    codeString={codeString}
-                                                                                    isCopied={isCopied}
-                                                                                    onCopy={() =>
-                                                                                        handleCopyCode(
-                                                                                            codeString,
-                                                                                            uniqueBlockId
-                                                                                        )
-                                                                                    }
-                                                                                    onOpenModal={(code, lang, count) =>
-                                                                                        setActiveCodeModal({
-                                                                                            code,
-                                                                                            language: lang,
-                                                                                            lineCount: count,
-                                                                                        })
-                                                                                    }
-                                                                                />
-                                                                            );
-                                                                        }
-
-                                                                        return (
-                                                                            <code
-                                                                                style={{
-                                                                                    background: isOwnMessage
-                                                                                        ? 'rgba(255,255,255,0.2)'
-                                                                                        : '#EDE4D6',
-                                                                                    color: isOwnMessage
-                                                                                        ? '#ffffff'
-                                                                                        : '#292524',
-                                                                                    padding: '2px 6px',
-                                                                                    borderRadius: '4px',
-                                                                                    fontSize: '0.85em',
-                                                                                    fontFamily: 'monospace',
-                                                                                }}
-                                                                                {...props}
-                                                                            >
-                                                                                {children}
-                                                                            </code>
-                                                                        );
-                                                                    },
-                                                                    p({ children }: any) {
-                                                                        return (
-                                                                            <p style={{ margin: '0 0 6px 0', padding: 0 }}>
-                                                                                {children}
-                                                                            </p>
-                                                                        );
-                                                                    },
-                                                                    a({ href, children, ...props }: any) {
-                                                                        if (href === '#mention') {
-                                                                            return (
-                                                                                <span
-                                                                                    style={{
-                                                                                        display: 'inline-flex',
-                                                                                        alignItems: 'center',
-                                                                                        gap: '2px',
-                                                                                        background: isOwnMessage
-                                                                                            ? 'rgba(255, 255, 255, 0.28)'
-                                                                                            : '#e0f2fe',
-                                                                                        color: isOwnMessage
-                                                                                            ? '#ffffff'
-                                                                                            : '#0284c7',
-                                                                                        border: isOwnMessage
-                                                                                            ? '1px solid rgba(255,255,255,0.45)'
-                                                                                            : '1px solid #bae6fd',
-                                                                                        padding: '1px 7px',
-                                                                                        borderRadius: '12px',
-                                                                                        fontWeight: 800,
-                                                                                        fontSize: '0.82em',
-                                                                                        margin: '0 2px',
-                                                                                        verticalAlign: 'middle',
-                                                                                        boxShadow:
-                                                                                            '0 1px 2px rgba(0,0,0,0.04)',
-                                                                                    }}
-                                                                                >
-                                                                                    <AtSign
-                                                                                        size={11}
-                                                                                        style={{ opacity: 0.85 }}
-                                                                                    />
-                                                                                    <span>
-                                                                                        {String(children).replace(/^@/, '')}
-                                                                                    </span>
-                                                                                </span>
-                                                                            );
-                                                                        }
-                                                                        return (
-                                                                            <a
-                                                                                href={href}
-                                                                                target="_blank"
-                                                                                rel="noopener noreferrer"
-                                                                                style={{
-                                                                                    color: isOwnMessage
-                                                                                        ? '#ffffff'
-                                                                                        : '#0284c7',
-                                                                                    textDecoration: 'underline',
-                                                                                }}
-                                                                                {...props}
-                                                                            >
-                                                                                {children}
-                                                                            </a>
-                                                                        );
-                                                                    },
-                                                                }}
-                                                            >
-                                                                {formatChatText(msg.text, [
-                                                                    ...allMentionableUsers.map((u) => u.fullName),
-                                                                    sanitizeDisplayName(user.fullName, user.uid),
-                                                                ])}
-                                                            </ReactMarkdown>
-
-                                                            {(() => {
-                                                                const urls = extractUrls(msg.text);
-                                                                if (urls.length === 0) return null;
-                                                                return (
-                                                                    <div
-                                                                        style={{
-                                                                            marginTop: '8px',
-                                                                            display: 'flex',
-                                                                            flexDirection: 'column',
-                                                                            gap: '6px',
-                                                                        }}
-                                                                    >
-                                                                        {urls.map((linkUrl, lIdx) => {
-                                                                            let host = linkUrl;
-                                                                            try {
-                                                                                host = new URL(linkUrl).hostname;
-                                                                            } catch { }
-                                                                            return (
-                                                                                <a
-                                                                                    key={lIdx}
-                                                                                    href={linkUrl}
-                                                                                    target="_blank"
-                                                                                    rel="noopener noreferrer"
-                                                                                    style={{
-                                                                                        display: 'flex',
-                                                                                        alignItems: 'center',
-                                                                                        gap: '8px',
-                                                                                        padding: '6px 10px',
-                                                                                        background: isOwnMessage
-                                                                                            ? 'rgba(255,255,255,0.1)'
-                                                                                            : '#ffffff',
-                                                                                        border: isOwnMessage
-                                                                                            ? '1px solid rgba(255,255,255,0.2)'
-                                                                                            : '1px solid #cbd5e1',
-                                                                                        borderRadius: '4px',
-                                                                                        textDecoration: 'none',
-                                                                                        color: isOwnMessage
-                                                                                            ? '#ffffff'
-                                                                                            : '#0284c7',
-                                                                                        fontSize: '0.75rem',
-                                                                                        fontWeight: 600,
-                                                                                    }}
-                                                                                >
-                                                                                    <ExternalLink
-                                                                                        size={13}
-                                                                                        style={{ flexShrink: 0 }}
-                                                                                    />
-                                                                                    <span
-                                                                                        style={{
-                                                                                            textDecoration: 'underline',
-                                                                                            overflow: 'hidden',
-                                                                                            textOverflow: 'ellipsis',
-                                                                                            whiteSpace: 'nowrap',
-                                                                                        }}
-                                                                                    >
-                                                                                        {host}
-                                                                                    </span>
-                                                                                </a>
-                                                                            );
-                                                                        })}
-                                                                    </div>
-                                                                );
-                                                            })()}
-                                                        </div>
-
-                                                        {msg.reactions &&
-                                                            Object.entries(msg.reactions).some(
-                                                                ([, uids]) => uids.length > 0
-                                                            ) && (
-                                                                <div
-                                                                    style={{
-                                                                        display: 'flex',
-                                                                        flexWrap: 'wrap',
-                                                                        gap: '4px',
-                                                                        marginTop: '6px',
-                                                                        alignSelf: isOwnMessage
-                                                                            ? 'flex-end'
-                                                                            : 'flex-start',
-                                                                    }}
-                                                                >
-                                                                    {Object.entries(msg.reactions).map(
-                                                                        ([emoji, uids]) => {
-                                                                            if (!uids || uids.length === 0) return null;
-                                                                            const reacted = uids.includes(user.uid);
-                                                                            return (
-                                                                                <button
-                                                                                    key={emoji}
-                                                                                    type="button"
-                                                                                    onClick={() =>
-                                                                                        toggleReaction(msg.id, emoji)
-                                                                                    }
-                                                                                    style={{
-                                                                                        display: 'inline-flex',
-                                                                                        alignItems: 'center',
-                                                                                        gap: '4px',
-                                                                                        background: reacted
-                                                                                            ? 'rgba(14, 165, 233, 0.15)'
-                                                                                            : '#f1f5f9',
-                                                                                        border: reacted
-                                                                                            ? '1px solid #38bdf8'
-                                                                                            : '1px solid #cbd5e1',
-                                                                                        borderRadius: '12px',
-                                                                                        padding: '2px 8px',
-                                                                                        cursor: 'pointer',
-                                                                                        fontSize: '0.75rem',
-                                                                                        color: '#334155',
-                                                                                    }}
-                                                                                >
-                                                                                    <span>{emoji}</span>
-                                                                                    <span style={{ fontWeight: 700 }}>
-                                                                                        {uids.length}
-                                                                                    </span>
-                                                                                </button>
-                                                                            );
-                                                                        }
-                                                                    )}
-                                                                </div>
-                                                            )}
-                                                    </div>
-                                                </div>
-                                            </React.Fragment>
-                                        );
-                                    })}
-                                    <div ref={messagesEndRef} />
-                                </div>
                             )}
-                        </div>
 
-                        {/* ── COMPOSER ── */}
-                        {activeChannel && (
-                            <div
-                                style={{
-                                    borderTop: '1px solid #cbd5e1',
-                                    background: '#ffffff',
-                                    padding: '12px 20px',
-                                    flexShrink: 0,
-                                    position: 'relative',
-                                }}
-                            >
-                                {replyingTo && (
-                                    <div
-                                        style={{
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            justifyContent: 'space-between',
-                                            background: '#f0f9ff',
-                                            border: '1px solid #bae6fd',
-                                            borderLeft: '3px solid #0284c7',
-                                            padding: '8px 12px',
-                                            borderRadius: '4px',
-                                            marginBottom: '8px',
-                                            fontSize: '0.75rem',
-                                        }}
-                                    >
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                                            <CornerUpLeft size={13} color="#0284c7" />
-                                            <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                                                <span style={{ fontWeight: 800, color: '#0284c7' }}>
-                                                    Replying to{' '}
-                                                    {sanitizeDisplayName(
-                                                        replyingTo.senderName,
-                                                        replyingTo.senderId
-                                                    )}
-                                                </span>
-                                                <span
-                                                    style={{
-                                                        color: '#64748b',
-                                                        overflow: 'hidden',
-                                                        textOverflow: 'ellipsis',
-                                                        whiteSpace: 'nowrap',
-                                                        maxWidth: '480px',
-                                                    }}
-                                                >
-                                                    {replyingTo.text.slice(0, 120)}
-                                                </span>
-                                            </div>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => setReplyingTo(null)}
-                                            style={{
-                                                background: 'transparent',
-                                                border: 'none',
-                                                cursor: 'pointer',
-                                                color: '#64748b',
-                                                padding: '2px',
-                                                display: 'flex',
-                                            }}
-                                        >
-                                            <X size={14} />
-                                        </button>
-                                    </div>
-                                )}
-
-                                {stagedAttachment && (
-                                    <div
-                                        style={{
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            gap: '8px',
-                                            background: '#f8fafc',
-                                            border: '1px solid #e2e8f0',
-                                            padding: '6px 10px',
-                                            borderRadius: '4px',
-                                            marginBottom: '8px',
-                                            fontSize: '0.75rem',
-                                        }}
-                                    >
-                                        <FileText size={14} color="var(--mlab-blue)" />
-                                        <span
-                                            style={{
-                                                flex: 1,
-                                                overflow: 'hidden',
-                                                textOverflow: 'ellipsis',
-                                                whiteSpace: 'nowrap',
-                                            }}
-                                        >
-                                            {stagedAttachment.name} ({formatBytes(stagedAttachment.size)})
-                                        </span>
-                                        {isUploadingAttachment ? (
-                                            <span style={{ color: '#0284c7', fontWeight: 700 }}>
-                                                {uploadProgress}%
-                                            </span>
-                                        ) : (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    setStagedAttachment(null);
-                                                    if (fileInputRef.current) fileInputRef.current.value = '';
-                                                }}
-                                                style={{
-                                                    background: 'transparent',
-                                                    border: 'none',
-                                                    cursor: 'pointer',
-                                                    color: '#64748b',
-                                                    padding: 0,
-                                                    display: 'flex',
-                                                }}
-                                            >
-                                                <X size={14} />
-                                            </button>
-                                        )}
-                                    </div>
-                                )}
-
-                                {attachmentError && (
-                                    <div
-                                        style={{
-                                            fontSize: '0.72rem',
-                                            color: '#b91c1c',
-                                            background: '#fef2f2',
-                                            border: '1px solid #fecaca',
-                                            padding: '6px 10px',
-                                            borderRadius: '4px',
-                                            marginBottom: '8px',
-                                        }}
-                                    >
-                                        {attachmentError}
-                                    </div>
-                                )}
-
-                                {/* Mention autocomplete */}
-                                {mentionSearch !== null && filteredMentionUsers.length > 0 && (
-                                    <div
-                                        style={{
-                                            position: 'absolute',
-                                            bottom: '100%',
-                                            left: '20px',
-                                            right: '20px',
-                                            background: '#ffffff',
-                                            border: '1px solid #cbd5e1',
-                                            borderRadius: '6px',
-                                            boxShadow: '0 -4px 12px rgba(0,0,0,0.08)',
-                                            maxHeight: '180px',
-                                            overflowY: 'auto',
-                                            zIndex: 50,
-                                        }}
-                                    >
-                                        {filteredMentionUsers.map((person, idx) => (
-                                            <button
-                                                key={person.uid}
-                                                type="button"
-                                                onClick={() => insertMention(person)}
-                                                style={{
-                                                    display: 'flex',
-                                                    alignItems: 'center',
-                                                    gap: '8px',
-                                                    width: '100%',
-                                                    padding: '8px 12px',
-                                                    background:
-                                                        idx === mentionSelectedIdx ? '#f1f5f9' : 'transparent',
-                                                    border: 'none',
-                                                    cursor: 'pointer',
-                                                    textAlign: 'left',
-                                                    fontSize: '0.8rem',
-                                                    color: '#334155',
-                                                }}
-                                                onMouseEnter={() => setMentionSelectedIdx(idx)}
-                                            >
-                                                <div
-                                                    style={{
-                                                        width: '22px',
-                                                        height: '22px',
-                                                        borderRadius: '50%',
-                                                        background: '#e2e8f0',
-                                                        color: '#073f4e',
-                                                        display: 'flex',
-                                                        alignItems: 'center',
-                                                        justifyContent: 'center',
-                                                        fontSize: '0.6rem',
-                                                        fontWeight: 800,
-                                                    }}
-                                                >
-                                                    {person.fullName.substring(0, 2).toUpperCase()}
-                                                </div>
-                                                <span style={{ fontWeight: 600 }}>{person.fullName}</span>
-                                                <span
-                                                    style={{
-                                                        fontSize: '0.65rem',
-                                                        color: '#64748b',
-                                                        textTransform: 'capitalize',
-                                                    }}
-                                                >
-                                                    {person.role}
-                                                </span>
+                            <div className="hub-toolbar">
+                                {toolbarGroups.map((group, gi) => (
+                                    <React.Fragment key={gi}>
+                                        {gi > 0 && <span className="hub-toolbar-sep" />}
+                                        {group.map(b => (
+                                            <button key={b.key} type="button" className={`hub-tool ${b.on ? 'active' : ''}`}
+                                                title={b.title} aria-label={b.title} aria-pressed={b.on} disabled={!feedReady}
+                                                onMouseDown={e => e.preventDefault()} onClick={() => applyFormatting(b.key)}>
+                                                {b.icon}
                                             </button>
                                         ))}
-                                    </div>
-                                )}
+                                    </React.Fragment>
+                                ))}
 
-                                <form onSubmit={handleSendMessage}>
-                                    <div
-                                        style={{
-                                            border: '1px solid #cbd5e1',
-                                            borderRadius: '8px',
-                                            overflow: 'hidden',
-                                            background: '#ffffff',
-                                        }}
-                                    >
-                                        {/* Formatting toolbar */}
-                                        <div
-                                            style={{
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '2px',
-                                                padding: '6px 8px',
-                                                borderBottom: '1px solid #e2e8f0',
-                                                background: '#f8fafc',
-                                            }}
-                                        >
-                                            <input
-                                                ref={fileInputRef}
-                                                type="file"
-                                                onChange={handleFileSelect}
-                                                style={{ display: 'none' }}
-                                            />
-                                            <button
-                                                type="button"
-                                                onClick={() => fileInputRef.current?.click()}
-                                                title="Attach file"
-                                                style={toolbarBtn}
-                                            >
-                                                <Paperclip size={14} />
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => insertFormatting('**')}
-                                                title="Bold"
-                                                style={toolbarBtn}
-                                            >
-                                                <Bold size={14} />
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => insertFormatting('_')}
-                                                title="Italic"
-                                                style={toolbarBtn}
-                                            >
-                                                <Italic size={14} />
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => insertFormatting('`')}
-                                                title="Inline code"
-                                                style={toolbarBtn}
-                                            >
-                                                <Code size={14} />
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => setShowSnippetModal(true)}
-                                                title="Insert code block"
-                                                style={toolbarBtn}
-                                            >
-                                                <Terminal size={14} />
-                                            </button>
-                                        </div>
+                                <span className="hub-toolbar-sep" />
 
-                                        <div style={{ display: 'flex', alignItems: 'flex-end', padding: '8px' }}>
-                                            <textarea
-                                                ref={textareaRef}
-                                                value={newMessage}
-                                                onChange={handleTextareaChange}
-                                                onKeyDown={handleKeyDown}
-                                                placeholder={`Message #${activeDmUser?.fullName ||
-                                                    activeChannelData?.name ||
-                                                    'channel'
-                                                    }...`}
-                                                rows={1}
-                                                style={{
-                                                    flex: 1,
-                                                    border: 'none',
-                                                    outline: 'none',
-                                                    resize: 'none',
-                                                    padding: '8px',
-                                                    fontSize: '0.88rem',
-                                                    color: '#1e293b',
-                                                    maxHeight: '160px',
-                                                    minHeight: '38px',
-                                                    fontFamily: 'inherit',
-                                                }}
-                                            />
-                                            <button
-                                                type="submit"
-                                                disabled={isSending || (!newMessage.trim() && !stagedAttachment)}
-                                                style={{
-                                                    background:
-                                                        isSending || (!newMessage.trim() && !stagedAttachment)
-                                                            ? '#cbd5e1'
-                                                            : 'var(--mlab-green)',
-                                                    color: '#ffffff',
-                                                    border: 'none',
-                                                    borderRadius: '6px',
-                                                    padding: '8px 14px',
-                                                    cursor:
-                                                        isSending || (!newMessage.trim() && !stagedAttachment)
-                                                            ? 'not-allowed'
-                                                            : 'pointer',
-                                                    display: 'flex',
-                                                    alignItems: 'center',
-                                                    gap: '6px',
-                                                    fontWeight: 700,
-                                                    fontSize: '0.8rem',
-                                                    marginLeft: '8px',
-                                                }}
-                                            >
-                                                {isSending ? (
-                                                    <Loader2 size={14} className="lfm-spin" />
-                                                ) : (
-                                                    <>
-                                                        <Send size={14} /> Send
-                                                    </>
-                                                )}
-                                            </button>
-                                        </div>
-                                    </div>
-                                </form>
+                                <button type="button" className="hub-tool" title="Mention someone (@)" aria-label="Mention someone" disabled={!feedReady}
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={() => { editorRef.current?.focus(); document.execCommand('insertText', false, '@'); syncEditorState(); }}>
+                                    <AtSign size={14} />
+                                </button>
+                                <button type="button" className={`hub-tool ${showEmojiPopover ? 'active' : ''}`} title="Insert emoji" aria-label="Insert emoji" disabled={!feedReady}
+                                    onMouseDown={e => e.preventDefault()} onClick={() => setShowEmojiPopover(p => !p)}>
+                                    <Smile size={14} />
+                                </button>
+
+                                <button type="button" className="lfm-btn lfm-btn--primary lfm-btn--sm" onClick={() => setShowSnippetModal(true)} disabled={!feedReady} style={{ marginLeft: 6, padding: '0.25rem 0.7rem' }}>
+                                    <Terminal size={12} color="var(--mlab-green)" /> Snippet
+                                </button>
+                            </div>
+
+                            <div className="hub-editor-row">
+                                <input ref={fileInputRef} type="file" onChange={handleFileSelect} style={{ display: 'none' }} />
+                                <button type="button" className="hub-tool" onClick={() => fileInputRef.current?.click()} disabled={!feedReady} aria-label="Attach file" style={{ padding: 6 }}><Paperclip size={18} /></button>
+                                <div
+                                    ref={editorRef}
+                                    role="textbox"
+                                    aria-label="Message"
+                                    aria-multiline="true"
+                                    contentEditable={feedReady}
+                                    suppressContentEditableWarning
+                                    className="mlab-composer-editor"
+                                    data-placeholder={`Message ${activeDmUser ? activeDmUser.fullName : '#' + (activeTitle || 'general')} (type @ to mention)...`}
+                                    onInput={syncEditorState}
+                                    onKeyDown={handleEditorKeyDown}
+                                    onKeyUp={updateActiveFormats}
+                                    onMouseUp={updateActiveFormats}
+                                    onPaste={handleEditorPaste}
+                                />
+                                <button type="button" className="lfm-btn lfm-btn--green" onClick={() => handleSendMessage()}
+                                    disabled={isSending || !feedReady || (!hasDraft && !stagedAttachment)} aria-label="Send">
+                                    {isSending ? <Loader2 size={15} className="lfm-spin" /> : <><Send size={14} /> Send</>}
+                                </button>
+                            </div>
+                        </div>
+                        <div className="hub-hint">
+                            Return to send • Shift + Return for new line • Ctrl+B / I / E to format • Click a name or avatar to view a profile
+                        </div>
+                    </div>
+                </section>
+
+                {/* ── COLUMN 3: PROFILE DRAWER ── */}
+                {inspectedPerson && (
+                    <ProfileInspectorDrawer
+                        person={inspectedPerson}
+                        isOnline={onlineUserIds.has(inspectedPerson.uid)}
+                        cohortName={activeCohortName}
+                        isSelf={inspectedPerson.uid === user.uid}
+                        canSeeEmail={isStaff}
+                        onClose={() => setInspectedPerson(null)}
+                        onMessageUser={openDirectMessage}
+                    />
+                )}
+            </div>
+
+            {/* ── CREATE CHANNEL MODAL ── */}
+            {showCreateModal && (
+                <ModalShell
+                    title={<><Hash size={16} /> Create Channel</>}
+                    onClose={() => setShowCreateModal(false)}
+                    footer={
+                        <>
+                            <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setShowCreateModal(false)}>Cancel</button>
+                            <button type="submit" form="hub-create-channel-form" className="lfm-btn lfm-btn--primary" disabled={isCreatingChannel || !newChannelName.trim()}>
+                                {isCreatingChannel ? <><Loader2 size={13} className="lfm-spin" /> Creating…</> : <><Plus size={13} /> Create Channel</>}
+                            </button>
+                        </>
+                    }
+                >
+                    <form id="hub-create-channel-form" onSubmit={handleCreateChannel} noValidate style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                        <div>
+                            <div className="lfm-section-hdr"><Hash size={13} /> Channel Details</div>
+                            <div className="lfm-fg">
+                                <label htmlFor="hub-new-channel">Channel Name *</label>
+                                <input id="hub-new-channel" autoFocus className="lfm-input mlab-hub-input" value={newChannelName} onChange={e => setNewChannelName(e.target.value)} placeholder="e.g. project-help" maxLength={40} />
+                            </div>
+                        </div>
+                        <div className="lfm-flags-panel">
+                            <label className="lfm-checkbox-row">
+                                <input type="checkbox" checked={isNewChannelPrivate} onChange={e => setIsNewChannelPrivate(e.target.checked)} />
+                                <Lock size={13} /> Make private (invite only)
+                            </label>
+                        </div>
+                        {isNewChannelPrivate && (
+                            <div>
+                                <div className="lfm-section-hdr"><Users size={13} /> Invite Members</div>
+                                <div className="hub-pick-panel">
+                                    <LoadGate status={rosterStatus} onRetry={() => setRosterRetryNonce(n => n + 1)} errorLabel="the member list"
+                                        skeleton={<>{[0, 1, 2, 3].map(i => <MemberRowSkeleton key={i} />)}</>}>
+                                        {allMentionableUsers.map(u => (
+                                            <label key={u.uid} className="lfm-checkbox-row" style={{ padding: '5px 4px' }}>
+                                                <input type="checkbox" checked={selectedMembers.includes(u.uid)}
+                                                    onChange={e => setSelectedMembers(p => e.target.checked ? [...p, u.uid] : p.filter(x => x !== u.uid))} />
+                                                {u.fullName}
+                                            </label>
+                                        ))}
+                                    </LoadGate>
+                                </div>
                             </div>
                         )}
+                    </form>
+                </ModalShell>
+            )}
+
+            {/* ── MANAGE MEMBERS MODAL ── */}
+            {showManageMembersModal && (
+                <ModalShell
+                    title={<><Users size={16} /> Manage Members · #{activeChannelData?.name}</>}
+                    onClose={() => setShowManageMembersModal(false)}
+                    width={580}
+                    height={600}
+                    footer={<button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setShowManageMembersModal(false)}>Done</button>}
+                >
+                    <div className="lfm-fg" style={{ flexShrink: 0 }}>
+                        <label>Filter Roster</label>
+                        <input className="lfm-input mlab-hub-input" aria-label="Search members" value={memberSearchQuery} onChange={e => setMemberSearchQuery(e.target.value)} placeholder="Search members…" />
                     </div>
-                </div>
-            </div>
+                    <div className="lfm-tabs" style={{ flexShrink: 0 }}>
+                        {(['all', 'in_channel', 'available'] as const).map(t => (
+                            <button key={t} type="button" className={`lfm-tab ${memberFilterTab === t ? 'active' : ''}`} onClick={() => setMemberFilterTab(t)}>
+                                {t === 'all' ? 'All' : t === 'in_channel' ? 'In Channel' : 'Available'}
+                            </button>
+                        ))}
+                    </div>
+                    <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+                        <LoadGate status={rosterStatus} onRetry={() => setRosterRetryNonce(n => n + 1)} errorLabel="the member list"
+                            skeleton={<>{[0, 1, 2, 3, 4].map(i => <MemberRowSkeleton key={i} />)}</>}>
+                            {memberList.length === 0 ? (
+                                <div className="hub-empty" style={{ minHeight: 200 }}><span>No members match.</span></div>
+                            ) : memberList.slice(0, 200).map(u => {
+                                const isMember = !!activeChannelData?.members?.includes(u.uid);
+                                return (
+                                    <div key={u.uid} className="hub-member-row">
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                                            <span className="hub-avatar" style={{ width: 32, height: 32, fontSize: '0.72rem' }}>
+                                                {u.photoURL ? <img src={u.photoURL} alt={u.fullName} /> : initials(u.fullName)}
+                                            </span>
+                                            <div style={{ minWidth: 0 }}>
+                                                <div className="hub-member-name">{u.fullName}</div>
+                                                <div className="hub-member-role">{u.role}</div>
+                                            </div>
+                                        </div>
+                                        <button type="button" className="lfm-btn lfm-btn--ghost lfm-btn--sm" disabled={updatingMemberId === u.uid} onClick={() => toggleMember(u.uid, isMember)}
+                                            style={isMember ? { color: '#991b1b', borderColor: '#fecaca' } : { borderColor: 'var(--mlab-green)' }}>
+                                            {updatingMemberId === u.uid ? <Loader2 size={12} className="lfm-spin" /> : isMember ? <UserMinus size={12} /> : <UserPlus size={12} />}
+                                            {isMember ? 'Remove' : 'Add'}
+                                        </button>
+                                    </div>
+                                );
+                            })}
+                            {memberList.length > 200 && <p style={{ textAlign: 'center', color: 'var(--mlab-grey)', fontSize: '0.75rem' }}>Showing 200 of {memberList.length} — refine your search.</p>}
+                        </LoadGate>
+                    </div>
+                </ModalShell>
+            )}
+
+            {/* ── FORWARD MODAL ── */}
+            {forwardingMsg && (
+                <ModalShell
+                    title={<><Share2 size={16} /> Forward Message To…</>}
+                    onClose={() => setForwardingMsg(null)}
+                    width={420}
+                    footer={<button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setForwardingMsg(null)}>Cancel</button>}
+                >
+                    <div className="lfm-section-hdr"><Hash size={13} /> Choose a channel</div>
+                    <div>
+                        {visibleChannels.map(c => (
+                            <button key={c.id} type="button" className="hub-list-btn" onClick={() => executeForward(c.id)}>
+                                {c.isPrivate ? <Lock size={14} color="var(--mlab-green-dark)" /> : <Hash size={14} color="var(--mlab-green-dark)" />} {c.name}
+                            </button>
+                        ))}
+                    </div>
+                </ModalShell>
+            )}
+
+            {/* ── SNIPPET MODAL ── */}
+            {showSnippetModal && (
+                <ModalShell
+                    title={<><Terminal size={16} /> Share Code Snippet</>}
+                    onClose={() => setShowSnippetModal(false)}
+                    width={680}
+                    footer={
+                        <>
+                            <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setShowSnippetModal(false)}>Cancel</button>
+                            <button type="submit" form="hub-snippet-form" className="lfm-btn lfm-btn--primary" disabled={isSending || !snippetCode.trim()}>
+                                {isSending ? <><Loader2 size={13} className="lfm-spin" /> Sending…</> : <><Send size={13} /> Send Snippet</>}
+                            </button>
+                        </>
+                    }
+                >
+                    <form id="hub-snippet-form" onSubmit={handleSendSnippet} noValidate style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                        <div className="lfm-grid">
+                            <div className="lfm-fg">
+                                <label>Language</label>
+                                <select className="lfm-input lfm-select mlab-hub-input" aria-label="Language" value={snippetLanguage} onChange={e => setSnippetLanguage(e.target.value)}>
+                                    {SNIPPET_LANGUAGES.map(l => <option key={l} value={l}>{l}</option>)}
+                                </select>
+                            </div>
+                            <div className="lfm-fg">
+                                <label>Comment (Optional)</label>
+                                <input className="lfm-input mlab-hub-input" aria-label="Comment" value={snippetComment} onChange={e => setSnippetComment(e.target.value)} placeholder="Add a comment" maxLength={300} />
+                            </div>
+                            <div className="lfm-fg lfm-fg--full">
+                                <label>Code *</label>
+                                <textarea className="lfm-input mlab-snippet-code" aria-label="Code" value={snippetCode} onChange={e => setSnippetCode(e.target.value)} rows={12} placeholder="Paste your code here…" spellCheck={false} />
+                            </div>
+                        </div>
+                    </form>
+                </ModalShell>
+            )}
+
+            {/* ── CODE VIEW MODAL ── */}
+            {activeCodeModal && (
+                <ModalShell
+                    title={<><Code size={16} /> {activeCodeModal.language} · {activeCodeModal.lineCount} lines</>}
+                    onClose={closeCodeModal}
+                    width={920}
+                    height={740}
+                >
+                    <div className="mlab-codeblock" style={{ flex: 1, overflow: 'auto', margin: 0 }}>
+                        <HighlightedCode code={activeCodeModal.code} language={activeCodeModal.language} showLineNumbers padding={14} />
+                    </div>
+                </ModalShell>
+            )}
+
+            {/* ── ATTACHMENT PREVIEW MODAL ── */}
+            {previewFile && isSafeHttpUrl(previewFile.url) && (
+                <ModalShell
+                    title={<><FileText size={16} /> {previewFile.name}</>}
+                    onClose={closePreview}
+                    width={920}
+                    height={740}
+                    footer={
+                        <>
+                            <button type="button" className="lfm-btn lfm-btn--ghost" onClick={closePreview}>Close</button>
+                            <a href={previewFile.url} target="_blank" rel="noopener noreferrer" download className="lfm-btn lfm-btn--primary" style={{ textDecoration: 'none' }}>
+                                <Download size={13} /> Download
+                            </a>
+                        </>
+                    }
+                >
+                    {previewFile.type?.startsWith('image/') ? (
+                        <img src={previewFile.url} alt={previewFile.name} style={{ maxWidth: '100%', maxHeight: '100%', display: 'block', margin: '0 auto', objectFit: 'contain' }} />
+                    ) : previewFile.type === 'application/pdf' ? (
+                        <iframe src={previewFile.url} title={previewFile.name} sandbox="allow-same-origin" style={{ width: '100%', flex: 1, minHeight: 480, border: '2px solid var(--mlab-border)' }} />
+                    ) : (
+                        <div className="hub-empty">
+                            <div className="hub-empty-icon"><FileText size={26} /></div>
+                            <strong>No preview available</strong>
+                            <span>{formatBytes(previewFile.size)} — download to open.</span>
+                        </div>
+                    )}
+                </ModalShell>
+            )}
         </div>
     );
 };
 
-// Small reusable toolbar button style
-const toolbarBtn: React.CSSProperties = {
-    background: 'transparent',
-    border: 'none',
-    borderRadius: '4px',
-    cursor: 'pointer',
-    color: '#64748b',
-    padding: '5px',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    transition: 'background 0.15s ease',
-};
+export const CommunityHub: React.FC<CommunityHubProps> = props => (
+    <HubErrorBoundary>
+        <CommunityHubInner {...props} />
+    </HubErrorBoundary>
+);
 
 export default CommunityHub;
-
-
-
-// // src/components/views/ViewPortfolio/CommunityHub.tsx
-
-// import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
-// import { createPortal } from 'react-dom';
-// import { collection, query, where, orderBy, limit, onSnapshot, addDoc, serverTimestamp, doc, updateDoc, arrayUnion, arrayRemove, getDocs, getDoc, setDoc } from 'firebase/firestore';
-// import { ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
-// import {
-//     Hash, Send, MessageSquare, Loader2, Bot, ShieldCheck, Plus, Lock, X,
-//     Paperclip, Bold, Italic, Code, Terminal, Check, Users, Search,
-//     UserPlus, UserMinus, ChevronUp, ChevronDown, FileText, Image, ExternalLink,
-//     Download, AtSign, Eye, CornerUpLeft, Share2, Maximize2
-// } from 'lucide-react';
-// import moment from 'moment';
-// import { storage } from '../../lib/firebase';
-
-// // Markdown & Syntax Highlighting
-// import ReactMarkdown from 'react-markdown';
-// import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-// import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
-// import { db } from '../../lib/firebase';
-
-// export interface CommunityHubProps {
-//     cohortId: string;
-//     user: {
-//         uid: string;
-//         fullName: string;
-//         role: string;
-//     };
-//     cohorts?: Array<{ id: string; name: string }>;
-//     onCohortChange?: (cohortId: string) => void;
-// }
-
-// export interface AttachmentItem {
-//     name: string;
-//     url: string;
-//     size: number;
-//     type: string;
-// }
-
-// interface ChatMessage {
-//     id: string;
-//     text: string;
-//     senderId: string;
-//     senderName: string;
-//     senderRole: string;
-//     createdAt: any;
-//     attachments?: AttachmentItem[];
-//     mentions?: string[];
-
-//     // 1. Reactions (Emoji Map -> Array of user UIDs who clicked it)
-//     reactions?: Record<string, string[]>; // e.g. { "👍": ["uid1", "uid2"], "❤️": ["uid3"] }
-
-//     // 2. Quote Reply
-//     replyTo?: {
-//         id: string;
-//         senderName: string;
-//         text: string;
-//     };
-
-//     // 3. Forward Metadata
-//     forwardedFrom?: {
-//         channelName: string;
-//         originalSender: string;
-//     };
-// }
-
-// const MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024; // 10MB upload cap
-
-// // Helper: Format file sizes cleanly
-// const formatBytes = (bytes: number): string => {
-//     if (bytes === 0) return '0 Bytes';
-//     const k = 1024;
-//     const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-//     const i = Math.floor(Math.log(bytes) / Math.log(k));
-//     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-// };
-
-// // Helper: Extract valid URLs cleanly without trailing punctuation and ignore code blocks
-// const extractUrls = (text: string): string[] => {
-//     if (!text) return [];
-//     // Strip code blocks and inline code so URLs inside snippets are ignored
-//     const stripped = text.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*?`/g, '');
-//     const urlRegex = /(https?:\/\/[^\s]+)/g;
-//     const matches = stripped.match(urlRegex);
-//     if (!matches) return [];
-//     return Array.from(new Set(matches.map(url => url.replace(/[.,;:!?)]+$/, ''))));
-// };
-
-// interface Channel {
-//     id: string;
-//     name: string;
-//     isPrivate: boolean;
-//     isDirect?: boolean;
-//     members: string[];
-//     createdBy: string;
-// }
-
-// // Preserves line breaks and formats @Mentions into badges outside of code blocks
-// const formatChatText = (text: string, knownNames: string[] = []): string => {
-//     if (!text) return '';
-//     const parts = text.split(/(```[\s\S]*?```)/g);
-//     return parts.map(part => {
-//         if (part.startsWith('```')) return part;
-//         let formatted = part.replace(/\n/g, '  \n');
-
-//         // Wrap known mention names with [@Name](#mention) for Markdown rendering
-//         if (knownNames.length > 0) {
-//             knownNames.forEach(name => {
-//                 if (!name.trim()) return;
-//                 const escaped = name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-//                 const regex = new RegExp(`@${escaped}(?![\\w])`, 'g');
-//                 formatted = formatted.replace(regex, `[@${name.trim()}](#mention)`);
-//             });
-//         }
-//         return formatted;
-//     }).join('');
-// };
-
-// // ============================================================
-// // SKELETON LOADER COMPONENTS
-// // Stable-dimension placeholders that prevent layout shift while
-// // async data is still being fetched. Each skeleton reserves the
-// // exact same space the real content will occupy, so the surrounding
-// // UI never reflows when the data eventually arrives.
-// // ============================================================
-
-// // Inject shimmer keyframes once per page (idempotent mount)
-// const SkeletonStylesInjector: React.FC = () => (
-//     <style>{`
-//         @keyframes mlab-skeleton-shimmer {
-//             0% { background-position: 200% 0; }
-//             100% { background-position: -200% 0; }
-//         }
-//         .mlab-skeleton {
-//             background: linear-gradient(90deg, #e2e8f0 0%, #f1f5f9 50%, #e2e8f0 100%);
-//             background-size: 200% 100%;
-//             animation: mlab-skeleton-shimmer 1.4s ease-in-out infinite;
-//         }
-//         .mlab-skeleton--dark {
-//             background: linear-gradient(90deg, #1e293b 0%, #334155 50%, #1e293b 100%);
-//             background-size: 200% 100%;
-//             animation: mlab-skeleton-shimmer 1.4s ease-in-out infinite;
-//         }
-//         @keyframes mlab-fade-in {
-//             from { opacity: 0; transform: translateY(2px); }
-//             to { opacity: 1; transform: translateY(0); }
-//         }
-//         .mlab-fade-in {
-//             animation: mlab-fade-in 0.25s ease-out;
-//         }
-//     `}</style>
-// );
-
-// const SkeletonBlock: React.FC<{
-//     width: string | number;
-//     height: string | number;
-//     borderRadius?: string | number;
-//     className?: string;
-//     style?: React.CSSProperties;
-// }> = ({ width, height, borderRadius = '4px', className = 'mlab-skeleton', style }) => (
-//     <div
-//         className={className}
-//         style={{
-//             width,
-//             height,
-//             borderRadius,
-//             ...style,
-//         }}
-//     />
-// );
-
-// // Mimics a single chat message row (avatar + name + bubble)
-// const MessageSkeletonRow: React.FC<{ isOwn?: boolean; widthVariance?: number }> = ({
-//     isOwn = false,
-//     widthVariance = 1,
-// }) => {
-//     const bubbleWidth = Math.round((isOwn ? 220 : 280) * widthVariance);
-//     return (
-//         <div
-//             style={{
-//                 display: 'flex',
-//                 gap: '14px',
-//                 flexDirection: isOwn ? 'row-reverse' : 'row',
-//                 alignItems: 'flex-end',
-//                 padding: '4px 0',
-//                 minHeight: '90px',
-//             }}
-//         >
-//             <SkeletonBlock width="32px" height="32px" borderRadius="50%" />
-//             <div
-//                 style={{
-//                     display: 'flex',
-//                     flexDirection: 'column',
-//                     gap: '6px',
-//                     maxWidth: '82%',
-//                     alignItems: isOwn ? 'flex-end' : 'flex-start',
-//                 }}
-//             >
-//                 <div
-//                     style={{
-//                         display: 'flex',
-//                         gap: '8px',
-//                         alignItems: 'baseline',
-//                         flexDirection: isOwn ? 'row-reverse' : 'row',
-//                     }}
-//                 >
-//                     <SkeletonBlock width="110px" height="12px" />
-//                     <SkeletonBlock width="40px" height="10px" />
-//                 </div>
-//                 <SkeletonBlock
-//                     width={`${bubbleWidth}px`}
-//                     height="52px"
-//                     borderRadius="14px"
-//                     style={{
-//                         borderBottomRightRadius: isOwn ? '3px' : '14px',
-//                         borderBottomLeftRadius: isOwn ? '14px' : '3px',
-//                     }}
-//                 />
-//             </div>
-//         </div>
-//     );
-// };
-
-// // Mimics a sidebar channel button row
-// const ChannelSkeletonItem: React.FC = () => (
-//     <div
-//         style={{
-//             display: 'flex',
-//             alignItems: 'center',
-//             gap: '8px',
-//             padding: '10px 12px',
-//             marginBottom: '4px',
-//             borderRadius: '6px',
-//         }}
-//     >
-//         <SkeletonBlock width="16px" height="16px" borderRadius="3px" />
-//         <SkeletonBlock width="120px" height="11px" />
-//     </div>
-// );
-
-// // Mimics a sidebar DM list row
-// const DmSkeletonItem: React.FC = () => (
-//     <div
-//         style={{
-//             display: 'flex',
-//             alignItems: 'center',
-//             gap: '8px',
-//             padding: '8px 10px',
-//             marginBottom: '2px',
-//             borderRadius: '6px',
-//         }}
-//     >
-//         <SkeletonBlock width="24px" height="24px" borderRadius="50%" />
-//         <SkeletonBlock width="130px" height="10px" />
-//     </div>
-// );
-
-// // Mimics a member row inside the Manage Members modal
-// const MemberRowSkeleton: React.FC = () => (
-//     <div
-//         style={{
-//             display: 'flex',
-//             justifyContent: 'space-between',
-//             alignItems: 'center',
-//             padding: '10px 14px',
-//             background: '#ffffff',
-//             borderRadius: '6px',
-//             border: '1px solid #e2e8f0',
-//             boxShadow: '0 1px 2px rgba(0,0,0,0.02)',
-//             marginBottom: '8px',
-//         }}
-//     >
-//         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-//             <SkeletonBlock width="32px" height="32px" borderRadius="50%" />
-//             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-//                 <SkeletonBlock width="120px" height="10px" />
-//                 <SkeletonBlock width="70px" height="8px" />
-//             </div>
-//         </div>
-//         <SkeletonBlock width="82px" height="28px" borderRadius="5px" />
-//     </div>
-// );
-
-// // Mimics the KPI header numbers while cohort data resolves
-// const KpiSkeleton: React.FC<{ width: string }> = ({ width }) => (
-//     <SkeletonBlock width={width} height="14px" borderRadius="3px" />
-// );
-
-
-// interface ChatCodeBlockProps {
-//     language: string;
-//     codeString: string;
-//     isCopied: boolean;
-//     onCopy: () => void;
-//     onOpenModal: (code: string, language: string, lineCount: number) => void;
-// }
-
-// const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({
-//     language,
-//     codeString,
-//     isCopied,
-//     onCopy,
-//     onOpenModal
-// }) => {
-//     const [isExpanded, setIsExpanded] = useState(false);
-//     const lineCount = codeString.split('\n').length;
-
-//     // Thresholds:
-//     // 1-12 lines: Standard display (no collapse needed)
-//     // 13-26 lines: Expand / Collapse directly inside the chat bubble
-//     // 27+ lines: Very large, opens in a dedicated scrollable modal
-//     const isMedium = lineCount > 12 && lineCount <= 26;
-//     const isVeryLarge = lineCount > 26;
-//     const isClipped = lineCount > 12 && !isExpanded;
-
-//     return (
-//         <div style={{
-//             borderRadius: '6px',
-//             overflow: 'hidden',
-//             border: '1px solid #30363d',
-//             background: '#0d1117',
-//             margin: '8px 0',
-//             width: '100%',
-//             textAlign: 'left'
-//         }}>
-//             {/* Snippet Header */}
-//             <div style={{
-//                 display: 'flex',
-//                 justifyContent: 'space-between',
-//                 alignItems: 'center',
-//                 background: '#161b22',
-//                 padding: '6px 12px',
-//                 borderBottom: '1px solid #30363d',
-//                 fontSize: '0.7rem',
-//                 color: '#8b949e',
-//                 fontFamily: 'monospace'
-//             }}>
-//                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                     <span style={{ fontWeight: 700 }}>{language.toUpperCase()}</span>
-//                     <span style={{ fontSize: '0.65rem', color: '#6e7681' }}>({lineCount} lines)</span>
-//                 </div>
-//                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                     {lineCount > 12 && (
-//                         <button
-//                             type="button"
-//                             onClick={() => onOpenModal(codeString, language, lineCount)}
-//                             title="Expand in Modal"
-//                             style={{
-//                                 background: 'rgba(255,255,255,0.08)',
-//                                 border: 'none',
-//                                 borderRadius: '4px',
-//                                 color: '#c9d1d9',
-//                                 cursor: 'pointer',
-//                                 fontSize: '0.68rem',
-//                                 padding: '3px 8px',
-//                                 display: 'flex',
-//                                 alignItems: 'center',
-//                                 gap: '4px'
-//                             }}
-//                         >
-//                             <Maximize2 size={11} /> Expand
-//                         </button>
-//                     )}
-//                     <button
-//                         type="button"
-//                         onClick={onCopy}
-//                         style={{
-//                             background: isCopied ? '#238636' : 'rgba(255,255,255,0.08)',
-//                             border: 'none',
-//                             borderRadius: '4px',
-//                             color: '#ffffff',
-//                             cursor: 'pointer',
-//                             fontSize: '0.7rem',
-//                             padding: '3px 8px',
-//                             display: 'flex',
-//                             alignItems: 'center',
-//                             gap: '4px',
-//                             transition: 'background 0.2s ease'
-//                         }}
-//                     >
-//                         {isCopied && <Check size={12} />}
-//                         {isCopied ? 'Copied!' : 'Copy'}
-//                     </button>
-//                 </div>
-//             </div>
-
-//             {/* Code Body with optional height clipping */}
-//             <div style={{
-//                 position: 'relative',
-//                 maxHeight: isClipped ? '240px' : 'none',
-//                 overflow: isClipped ? 'hidden' : 'visible'
-//             }}>
-//                 <div style={{ overflowX: 'auto' }}>
-//                     <SyntaxHighlighter
-//                         style={vscDarkPlus as any}
-//                         language={language}
-//                         PreTag="div"
-//                         customStyle={{
-//                             margin: 0,
-//                             padding: '12px',
-//                             background: '#0d1117',
-//                             fontSize: '0.85rem',
-//                             lineHeight: '1.4',
-//                             fontFamily: 'Consolas, Monaco, "Courier New", monospace'
-//                         }}
-//                     >
-//                         {codeString}
-//                     </SyntaxHighlighter>
-//                 </div>
-
-//                 {/* Subtle gradient overlay when code is clipped */}
-//                 {isClipped && (
-//                     <div style={{
-//                         position: 'absolute',
-//                         bottom: 0,
-//                         left: 0,
-//                         right: 0,
-//                         height: '65px',
-//                         background: 'linear-gradient(to bottom, transparent, #0d1117)',
-//                         pointerEvents: 'none'
-//                     }} />
-//                 )}
-//             </div>
-
-//             {/* Bottom Footer Action for Large Snippets */}
-//             {lineCount > 12 && (
-//                 <div style={{
-//                     padding: '6px 12px',
-//                     background: '#161b22',
-//                     borderTop: '1px solid #30363d',
-//                     display: 'flex',
-//                     alignItems: 'center',
-//                     justifyContent: 'center'
-//                 }}>
-//                     {isMedium ? (
-//                         <button
-//                             type="button"
-//                             onClick={() => setIsExpanded(prev => !prev)}
-//                             style={{
-//                                 background: 'transparent',
-//                                 border: 'none',
-//                                 color: '#58a6ff',
-//                                 cursor: 'pointer',
-//                                 fontSize: '0.75rem',
-//                                 fontWeight: 600,
-//                                 display: 'flex',
-//                                 alignItems: 'center',
-//                                 gap: '4px'
-//                             }}
-//                         >
-//                             {isExpanded ? (
-//                                 <><ChevronUp size={13} /> Collapse</>
-//                             ) : (
-//                                 <><ChevronDown size={13} /> Show more ({lineCount - 12} more lines)</>
-//                             )}
-//                         </button>
-//                     ) : (
-//                         <button
-//                             type="button"
-//                             onClick={() => onOpenModal(codeString, language, lineCount)}
-//                             style={{
-//                                 background: 'transparent',
-//                                 border: 'none',
-//                                 color: '#58a6ff',
-//                                 cursor: 'pointer',
-//                                 fontSize: '0.75rem',
-//                                 fontWeight: 600,
-//                                 display: 'flex',
-//                                 alignItems: 'center',
-//                                 gap: '5px'
-//                             }}
-//                         >
-//                             <Maximize2 size={12} /> View all {lineCount} lines in modal
-//                         </button>
-//                     )}
-//                 </div>
-//             )}
-//         </div>
-//     );
-// };
-
-// export const CommunityHub: React.FC<CommunityHubProps> = ({ cohortId, user, cohorts = [], onCohortChange }) => {
-//     const [channels, setChannels] = useState<Channel[]>([]);
-//     const [activeChannel, setActiveChannel] = useState<string>('');
-//     const [messages, setMessages] = useState<ChatMessage[]>([]);
-//     const [newMessage, setNewMessage] = useState('');
-//     const [isLoadingFeed, setIsLoadingFeed] = useState(false);
-//     // Tracks whether channels have EVER been fetched at least once.
-//     // Without this we cannot tell 'still loading' apart from 'empty cohort',
-//     // which causes the 'No channels available' empty state to flash
-//     // briefly during first load before Firestore returns.
-//     const [hasInitiallyLoadedChannels, setHasInitiallyLoadedChannels] = useState(false);
-//     // Tracks whether cohort users have EVER resolved (so DM list can
-//     // skeleton instead of flashing 'No members available').
-//     const [hasInitiallyLoadedCohortUsers, setHasInitiallyLoadedCohortUsers] = useState(false);
-//     // Tracks whether the cohort-wide messages snapshot has resolved
-//     // at least once so the sidebar unread badges don't flicker.
-//     const [hasInitiallyLoadedCohortMessages, setHasInitiallyLoadedCohortMessages] = useState(false);
-//     const [isSending, setIsSending] = useState(false);
-//     const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
-
-//     // Channel Creation Modal State
-//     const [showCreateModal, setShowCreateModal] = useState(false);
-//     const [newChannelName, setNewChannelName] = useState('');
-//     const [isNewChannelPrivate, setIsNewChannelPrivate] = useState(false);
-//     const [isCreatingChannel, setIsCreatingChannel] = useState(false);
-
-//     // Member Management & Cohort State
-//     const [cohortUsers, setCohortUsers] = useState<{ uid: string, fullName: string, role: string }[]>([]);
-//     const [cohortStaff, setCohortStaff] = useState<{ uid: string, fullName: string, role: string }[]>([]);
-//     const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
-//     const [showManageMembersModal, setShowManageMembersModal] = useState(false);
-//     const [memberSearchQuery, setMemberSearchQuery] = useState('');
-//     const [memberFilterTab, setMemberFilterTab] = useState<'all' | 'in_channel' | 'available'>('all');
-//     const [updatingMemberId, setUpdatingMemberId] = useState<string | null>(null);
-//     const [isLoadingCohortUsers, setIsLoadingCohortUsers] = useState(false);
-
-//     // Attachment Upload State
-//     const [stagedAttachment, setStagedAttachment] = useState<File | null>(null);
-//     const [isUploadingAttachment, setIsUploadingAttachment] = useState(false);
-//     const [uploadProgress, setUploadProgress] = useState(0);
-//     const [attachmentError, setAttachmentError] = useState<string | null>(null);
-//     const fileInputRef = useRef<HTMLInputElement>(null);
-
-//     // Attachment Preview Modal State
-//     const [previewFile, setPreviewFile] = useState<AttachmentItem | null>(null);
-//     const [activeCodeModal, setActiveCodeModal] = useState<{ code: string; language: string; lineCount: number } | null>(null);
-//     const [activeDmUser, setActiveDmUser] = useState<{ uid: string; fullName: string; role: string } | null>(null);
-
-//     // Online / Offline Presence State
-//     const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
-
-//     // 1. Current User Presence Heartbeat.
-//     //    Uses setDoc with { merge: true } instead of updateDoc so it works
-//     //    even if the user document doesn't exist yet (updateDoc silently
-//     //    fails on missing docs, leaving the user permanently 'offline').
-//     useEffect(() => {
-//         if (!user.uid) return;
-//         const userRef = doc(db, 'users', user.uid);
-
-//         const markOnline = () => {
-//             setDoc(userRef, { isOnline: true, lastActiveAt: serverTimestamp() }, { merge: true }).catch(() => { });
-//         };
-//         const markOffline = () => {
-//             setDoc(userRef, { isOnline: false, lastActiveAt: serverTimestamp() }, { merge: true }).catch(() => { });
-//         };
-
-//         // Mark current user online on mount
-//         markOnline();
-
-//         const handleVisibilityChange = () => {
-//             if (document.visibilityState === 'hidden') markOffline();
-//             else markOnline();
-//         };
-
-//         // beforeunload fires when the user closes the tab / navigates away.
-//         // We mark offline optimistically; the server will reconcile via the
-//         // lastActiveAt timestamp if the event doesn't fire (e.g. mobile safari).
-//         window.addEventListener('beforeunload', markOffline);
-//         document.addEventListener('visibilitychange', handleVisibilityChange);
-
-//         return () => {
-//             markOffline();
-//             window.removeEventListener('beforeunload', markOffline);
-//             document.removeEventListener('visibilitychange', handleVisibilityChange);
-//         };
-//     }, [user.uid]);
-
-//     // 2. Real-time Listener for Online Cohort Members
-//     useEffect(() => {
-//         const q = query(collection(db, 'users'), where('isOnline', '==', true));
-//         const unsubscribe = onSnapshot(q, (snapshot) => {
-//             const onlineSet = new Set<string>();
-//             snapshot.docs.forEach((docSnap) => onlineSet.add(docSnap.id));
-//             setOnlineUserIds(onlineSet);
-//         });
-//         return () => unsubscribe();
-//     }, []);
-
-//     // @ Mention Autocomplete State
-//     const [mentionSearch, setMentionSearch] = useState<string | null>(null);
-//     const [mentionCursorIndex, setMentionCursorIndex] = useState<number>(-1);
-//     const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
-
-//     // Reactions, Replies, Forwards State
-//     const [hoveredMsgId, setHoveredMsgId] = useState<string | null>(null);
-//     const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
-//     const [forwardingMsg, setForwardingMsg] = useState<ChatMessage | null>(null);
-//     const [showForwardModal, setShowForwardModal] = useState(false);
-
-//     // Staff Super-Permission Check
-//     const isStaff = ['admin', 'facilitator', 'assessor', 'moderator'].includes(user.role?.toLowerCase());
-
-//     // Unread Tracking & Floating Badges State
-//     const [unreadIds, setUnreadIds] = useState<Set<string>>(new Set());
-//     const [initialUnreadId, setInitialUnreadId] = useState<string | null>(null);
-//     const [unreadAboveCount, setUnreadAboveCount] = useState(0);
-//     const [unreadBelowCount, setUnreadBelowCount] = useState(0);
-//     const [allCohortMessages, setAllCohortMessages] = useState<ChatMessage[]>([]);
-//     const messageElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
-
-//     // Helper: Local Storage Read Timestamps
-//     const getLastReadTimestamp = (channelId: string): number => {
-//         try {
-//             const raw = localStorage.getItem(`mlab_last_read_${user.uid}`);
-//             if (raw) return JSON.parse(raw)[channelId] || 0;
-//         } catch { }
-//         return 0;
-//     };
-
-//     const setLastReadTimestamp = (channelId: string, time: number) => {
-//         try {
-//             const raw = localStorage.getItem(`mlab_last_read_${user.uid}`);
-//             const map = raw ? JSON.parse(raw) : {};
-//             map[channelId] = time;
-//             localStorage.setItem(`mlab_last_read_${user.uid}`, JSON.stringify(map));
-//         } catch { }
-//     };
-
-//     const getMsgTimeMs = (msg: ChatMessage): number => {
-//         if (!msg.createdAt) return 0;
-//         if (typeof msg.createdAt.toDate === 'function') return msg.createdAt.toDate().getTime();
-//         if (msg.createdAt.seconds) return msg.createdAt.seconds * 1000;
-//         const parsed = new Date(msg.createdAt).getTime();
-//         return isNaN(parsed) ? 0 : parsed;
-//     };
-
-//     // Close preview or code modal on ESC key
-//     useEffect(() => {
-//         const handleEscape = (e: KeyboardEvent) => {
-//             if (e.key === 'Escape') {
-//                 if (activeCodeModal) setActiveCodeModal(null);
-//                 else if (previewFile) setPreviewFile(null);
-//             }
-//         };
-//         window.addEventListener('keydown', handleEscape);
-//         return () => window.removeEventListener('keydown', handleEscape);
-//     }, [previewFile, activeCodeModal]);
-
-//     // Automatically remove the "NEW MESSAGES" line 1.5s after messages are viewed
-//     useEffect(() => {
-//         if (unreadIds.size === 0 && initialUnreadId !== null) {
-//             const timer = setTimeout(() => {
-//                 setInitialUnreadId(null);
-//             }, 1500);
-//             return () => clearTimeout(timer);
-//         }
-//     }, [unreadIds.size, initialUnreadId]);
-
-//     // Code Snippet Modal State
-//     const [showSnippetModal, setShowSnippetModal] = useState(false);
-//     const [snippetLanguage, setSnippetLanguage] = useState('html');
-//     const [snippetCode, setSnippetCode] = useState('');
-//     const [snippetComment, setSnippetComment] = useState('');
-
-//     const getDmChannelId = (targetUid: string) => {
-//         const sortedUids = [user.uid, targetUid].sort();
-//         return `dm_${sortedUids[0]}_${sortedUids[1]}`;
-//     };
-
-//     const openDirectMessage = async (targetUser: { uid: string; fullName: string; role: string }) => {
-//         const dmId = getDmChannelId(targetUser.uid);
-//         const existingChannel = channels.find(c => c.id === dmId);
-
-//         if (!existingChannel) {
-//             try {
-//                 const channelRef = doc(db, 'community_channels', dmId);
-//                 await updateDoc(channelRef, {
-//                     cohortId,
-//                     name: targetUser.fullName,
-//                     isPrivate: true,
-//                     isDirect: true,
-//                     members: [user.uid, targetUser.uid],
-//                     createdBy: user.uid,
-//                     createdAt: serverTimestamp()
-//                 }).catch(async () => {
-//                     // Create if it doesn't exist
-//                     const { setDoc } = await import('firebase/firestore');
-//                     await setDoc(channelRef, {
-//                         cohortId,
-//                         name: targetUser.fullName,
-//                         isPrivate: true,
-//                         isDirect: true,
-//                         members: [user.uid, targetUser.uid],
-//                         createdBy: user.uid,
-//                         createdAt: serverTimestamp()
-//                     });
-//                 });
-//             } catch (err) {
-//                 console.error("Failed to establish DM channel:", err);
-//             }
-//         }
-
-//         setActiveDmUser(targetUser);
-//         setActiveChannel(dmId);
-//     };
-
-//     // Firestore logic to add/remove members from the array
-//     const toggleReaction = async (messageId: string, emoji: string) => {
-//         const msg = messages.find(m => m.id === messageId);
-//         if (!msg) return;
-//         const currentUids = msg.reactions?.[emoji] || [];
-//         const hasReacted = currentUids.includes(user.uid);
-//         const msgRef = doc(db, 'community_messages', messageId);
-//         await updateDoc(msgRef, {
-//             [`reactions.${emoji}`]: hasReacted ? arrayRemove(user.uid) : arrayUnion(user.uid)
-//         });
-//     };
-
-//     const executeForward = async (destinationChannelId: string) => {
-//         if (!forwardingMsg) return;
-//         const currentChannelName = activeChannelData?.name || 'chat';
-//         await addDoc(collection(db, 'community_messages'), {
-//             cohortId,
-//             channelId: destinationChannelId,
-//             text: forwardingMsg.text,
-//             senderId: user.uid,
-//             senderName: user.fullName || 'Unknown User',
-//             senderRole: user.role || 'learner',
-//             createdAt: serverTimestamp(),
-//             attachments: forwardingMsg.attachments || [],
-//             forwardedFrom: {
-//                 channelName: currentChannelName,
-//                 originalSender: forwardingMsg.senderName
-//             }
-//         });
-//         setShowForwardModal(false);
-//         setForwardingMsg(null);
-//     };
-
-//     const toggleMember = async (memberId: string, isCurrentlyMember: boolean) => {
-//         if (!activeChannel) return;
-//         setUpdatingMemberId(memberId);
-//         const channelRef = doc(db, 'community_channels', activeChannel);
-//         try {
-//             await updateDoc(channelRef, {
-//                 members: isCurrentlyMember ? arrayRemove(memberId) : arrayUnion(memberId)
-//             });
-//         } catch (error) {
-//             console.error("Failed to update members", error);
-//         } finally {
-//             setUpdatingMemberId(null);
-//         }
-//     };
-
-//     const messagesEndRef = useRef<HTMLDivElement>(null);
-//     const feedContainerRef = useRef<HTMLDivElement>(null);
-//     const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-//     const scrollToBottom = (smooth = true) => {
-//         messagesEndRef.current?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
-//     };
-
-//     // Listen to recent cohort messages to compute sidebar unread counts
-//     useEffect(() => {
-//         if (!cohortId) return;
-//         const q = query(
-//             collection(db, 'community_messages'),
-//             where('cohortId', '==', cohortId),
-//             limit(150)
-//         );
-//         const unsubscribe = onSnapshot(q, (snapshot) => {
-//             const fetched = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as ChatMessage[];
-//             setAllCohortMessages(fetched);
-//             setHasInitiallyLoadedCohortMessages(true);
-//         }, (error) => {
-//             console.error('CommunityHub - Failed to fetch cohort messages for unread tracking:', error);
-//             setHasInitiallyLoadedCohortMessages(true);
-//         });
-//         return () => unsubscribe();
-//     }, [cohortId]);
-
-//     const scrollToFirstUnread = () => {
-//         const targetId = initialUnreadId || Array.from(unreadIds)[0];
-//         if (targetId) {
-//             const el = messageElementsRef.current.get(targetId);
-//             if (el) {
-//                 el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-//             }
-//         }
-//     };
-
-//     // Real-time Visibility Observer: Clears unread state the instant a message is on screen
-//     useEffect(() => {
-//         const container = feedContainerRef.current;
-//         if (!container || !activeChannel || messages.length === 0) return;
-
-//         const observer = new IntersectionObserver(
-//             (entries) => {
-//                 const readBatch: string[] = [];
-//                 entries.forEach((entry) => {
-//                     if (entry.isIntersecting) {
-//                         const msgId = entry.target.getAttribute('data-msg-id');
-//                         if (msgId) readBatch.push(msgId);
-//                     }
-//                 });
-
-//                 if (readBatch.length > 0) {
-//                     setUnreadIds((prev) => {
-//                         const next = new Set(prev);
-//                         let changed = false;
-//                         readBatch.forEach((id) => {
-//                             if (next.has(id)) {
-//                                 next.delete(id);
-//                                 changed = true;
-//                             }
-//                         });
-//                         return changed ? next : prev;
-//                     });
-//                     setLastReadTimestamp(activeChannel, Date.now());
-//                 }
-//             },
-//             { root: container, threshold: 0.1 }
-//         );
-
-//         messageElementsRef.current.forEach((el) => observer.observe(el));
-//         return () => observer.disconnect();
-//     }, [messages, activeChannel]);
-
-//     // Recalculate unread messages above & below viewport
-//     const updateUnreadScrollPositions = () => {
-//         const container = feedContainerRef.current;
-//         if (!container || unreadIds.size === 0) {
-//             setUnreadAboveCount(0);
-//             setUnreadBelowCount(0);
-//             return;
-//         }
-
-//         const containerRect = container.getBoundingClientRect();
-//         let above = 0;
-//         let below = 0;
-
-//         unreadIds.forEach((id) => {
-//             const el = messageElementsRef.current.get(id);
-//             if (!el) return;
-//             const rect = el.getBoundingClientRect();
-//             if (rect.bottom < containerRect.top + 10) above++;
-//             else if (rect.top > containerRect.bottom - 10) below++;
-//         });
-
-//         setUnreadAboveCount(above);
-//         setUnreadBelowCount(below);
-//     };
-
-//     useEffect(() => {
-//         updateUnreadScrollPositions();
-//     }, [unreadIds, messages]);
-
-//     // Ref mirror of activeChannel so the channels useEffect can read the
-//     // current value WITHOUT listing it in its dependency array. This prevents
-//     // the Firestore subscription from being torn down and rebuilt every time
-//     // the user switches channels (which would cause a brief loading flash).
-//     const activeChannelRef = useRef<string>(activeChannel);
-//     useEffect(() => {
-//         activeChannelRef.current = activeChannel;
-//     }, [activeChannel]);
-
-//     // 1. Subscribe to Channels with Full Staff Access
-//     useEffect(() => {
-//         if (!cohortId) return;
-
-//         const q = query(
-//             collection(db, 'community_channels'),
-//             where('cohortId', '==', cohortId)
-//         );
-
-//         const unsubscribe = onSnapshot(q, (snapshot) => {
-//             const fetchedChannels = snapshot.docs.map(doc => ({
-//                 id: doc.id,
-//                 ...doc.data()
-//             })) as Channel[];
-
-//             // Staff (admin, facilitator, assessor, moderator) have full oversight over all public and private channels
-//             const accessibleChannels = fetchedChannels.filter(c =>
-//                 !c.isPrivate ||
-//                 (c.members && c.members.includes(user.uid)) ||
-//                 isStaff
-//             );
-
-//             // 1. Ensure #general exists for this cohort.
-//             //    We check by NAME (not by length) so #general gets created
-//             //    even if the cohort has OTHER channels but is missing #general.
-//             //    Uses a DETERMINISTIC doc ID (`${cohortId}_general`) with setDoc
-//             //    + merge so concurrent attempts by multiple learners on a fresh
-//             //    cohort are idempotent (they all write to the same doc instead
-//             //    of creating duplicate #general channels).
-//             //
-//             //    NOTE: We do NOT return early after setDoc. The cohort-reset
-//             //    useLayoutEffect already pre-populated a synthetic #general with
-//             //    the same ID, so the user sees it instantly. We just need to
-//             //    make sure the REAL #general gets created in the background so
-//             //    other learners see it too.
-//             const hasGeneralChannel = fetchedChannels.some(c => c.name === 'general');
-//             if (!hasGeneralChannel && cohortId) {
-//                 const generalDocRef = doc(db, 'community_channels', `${cohortId}_general`);
-//                 setDoc(generalDocRef, {
-//                     cohortId,
-//                     name: 'general',
-//                     isPrivate: false,
-//                     members: [],
-//                     createdBy: 'system',
-//                     createdAt: serverTimestamp()
-//                 }, { merge: true }).catch((err) => {
-//                     console.warn('Failed to auto-create #general channel:', err);
-//                 });
-//                 // Do NOT return — let the channels update normally below.
-//                 // The synthetic #general from the cohort-reset effect is
-//                 // still in state and will be replaced by the real one once
-//                 // the setDoc triggers a new snapshot.
-//             }
-
-//             // 2. Merge real Firestore channels with the synthetic #general.
-//             //    If Firestore returned channels (including possibly the real
-//             //    #general), use them. If Firestore returned NOTHING (fresh
-//             //    cohort, setDoc just fired), keep showing the synthetic
-//             //    #general so the sidebar never goes empty.
-//             const channelsToShow = accessibleChannels.length > 0
-//                 ? accessibleChannels
-//                 : (cohortId ? [{
-//                     id: `${cohortId}_general`,
-//                     name: 'general',
-//                     isPrivate: false,
-//                     isDirect: false,
-//                     members: [],
-//                     createdBy: 'system'
-//                 } as Channel] : []);
-//             channelsToShow.sort((a, b) => a.name.localeCompare(b.name));
-//             setChannels(channelsToShow);
-//             setHasInitiallyLoadedChannels(true);
-
-//             // 3. Resolve active channel.
-//             //    Read activeChannel via ref so this effect doesn't depend on it
-//             //    (avoids re-subscribing to Firestore on every channel switch).
-//             //    If the current active channel is still valid, keep it.
-//             //    Otherwise default to #general (every cohort has one), falling
-//             //    back to the first available channel if #general isn't there yet.
-//             const currentActive = activeChannelRef.current;
-//             const isValidChannel = channelsToShow.some(c => c.id === currentActive);
-//             const isCurrentDm = currentActive.startsWith('dm_');
-//             if (!isValidChannel && !isCurrentDm) {
-//                 const generalChannel = channelsToShow.find(c => c.name === 'general');
-//                 setActiveChannel(generalChannel ? generalChannel.id : (channelsToShow[0]?.id || ''));
-//             }
-//         });
-
-//         return () => unsubscribe();
-//     }, [cohortId, user.uid, user.role, isStaff]);
-//     // eslint-disable-next-line react-hooks/exhaustive-deps
-
-//     // Reset ALL cohort-specific state the instant the cohort changes.
-//     //
-//     // This uses `useLayoutEffect` (not `useEffect`) so the state clears
-//     // happen SYNCHRONOUSLY before the browser paints. Without this, the
-//     // user would see the previous cohort's channels / DMs / unread badges
-//     // for one render frame (~16ms) before the skeletons appear. With
-//     // useLayoutEffect, the cleared state is what gets painted, so the
-//     // skeleton loaders appear truly instantly when the user picks a new
-//     // cohort from the dropdown.
-//     //
-//     // CRITICAL: We clear `channels`, `cohortUsers`, `cohortStaff`, and
-//     // `allCohortMessages` here (not just `activeChannel` / `messages`).
-//     // Without clearing these AND resetting the `hasInitiallyLoaded*`
-//     // flags, the sidebar would keep showing the previous cohort's data
-//     // until the new cohort's Firestore snapshots arrive (200-500ms over
-//     // a slow connection). The skeleton loaders only render when
-//     // `hasInitiallyLoadedChannels` / `hasInitiallyLoadedCohortUsers` are
-//     // false, so we MUST reset them here to trigger the skeletons again.
-//     //
-//     // The channel + cohort-users Firestore subscriptions will flip these
-//     // flags back to `true` once the new cohort's first snapshot arrives,
-//     // at which point the skeletons swap to the real channel / DM lists.
-//     useLayoutEffect(() => {
-//         // OPTIMISTIC #general CHANNEL
-//         //
-//         // Every cohort gets a #general channel by default. Instead of
-//         // clearing channels to [] and showing skeleton loaders while
-//         // Firestore fetches the real list, we pre-populate channels
-//         // with a synthetic #general using the SAME deterministic doc ID
-//         // (`${cohortId}_general`) that the auto-create setDoc uses.
-//         //
-//         // This means #general is visible INSTANTLY when the user
-//         // switches cohorts — no skeletons, no empty state, no flash.
-//         // When Firestore returns the real channel list, the real
-//         // #general (same ID) seamlessly replaces the synthetic one —
-//         // React reconciles them as the same item, no flicker.
-//         //
-//         // We also auto-select #general so the user lands in the
-//         // default channel immediately and can start typing.
-//         const generalChannelId = `${cohortId}_general`;
-//         setActiveChannel(generalChannelId);
-//         setActiveDmUser(null);
-
-//         // Pre-populate channels with a synthetic #general so the
-//         // sidebar shows it immediately. The real list (including the
-//         // real #general with the same ID) will replace this when
-//         // Firestore returns.
-//         setChannels([{
-//             id: `${cohortId}_general`,
-//             name: 'general',
-//             isPrivate: false,
-//             isDirect: false,
-//             members: [],
-//             createdBy: 'system'
-//         } as Channel]);
-//         // Mark channels as loaded so the skeleton loaders DON'T render
-//         // for channels (we have #general, that's enough). The DM list
-//         // still skeletons because cohortUsers is cleared below.
-//         setHasInitiallyLoadedChannels(true);
-
-//         // Clear the previous cohort's DM roster + unread data so the
-//         // DM list shows skeletons and unread badges reset to 0.
-//         setCohortUsers([]);
-//         setCohortStaff([]);
-//         setAllCohortMessages([]);
-//         setHasInitiallyLoadedCohortUsers(false);
-
-//         // Reset transient feed state so the new cohort doesn't briefly
-//         // show the previous cohort's messages or unread markers.
-//         setMessages([]);
-//         setUnreadIds(new Set());
-//         setInitialUnreadId(null);
-//         setUnreadAboveCount(0);
-//         setUnreadBelowCount(0);
-//         setIsLoadingFeed(true);
-//     }, [cohortId]);
-
-//     // Fetch Facilitator, Assessor, and Moderator for Mentions
-//     useEffect(() => {
-//         if (!cohortId) return;
-
-//         const fetchCohortStaff = async () => {
-//             try {
-//                 const cohortDocRef = doc(db, 'cohorts', cohortId);
-//                 const cohortSnap = await getDoc(cohortDocRef);
-//                 if (!cohortSnap.exists()) return;
-
-//                 const cData = cohortSnap.data();
-//                 const staffIds = [cData.facilitatorId, cData.assessorId, cData.moderatorId].filter(Boolean);
-
-//                 const resolvedStaff: { uid: string; fullName: string; role: string }[] = [];
-//                 for (const sId of staffIds) {
-//                     const uSnap = await getDoc(doc(db, 'users', sId));
-//                     if (uSnap.exists()) {
-//                         const uData = uSnap.data();
-//                         resolvedStaff.push({
-//                             uid: uSnap.id,
-//                             fullName: uData.fullName || uData.name || 'Staff Member',
-//                             role: uData.role || 'facilitator'
-//                         });
-//                     }
-//                 }
-//                 setCohortStaff(resolvedStaff);
-//             } catch (err) {
-//                 console.warn("Could not fetch assigned cohort staff:", err);
-//             }
-//         };
-
-//         fetchCohortStaff();
-//     }, [cohortId]);
-
-//     // 2. Subscribe to Active Channel Messages
-//     useEffect(() => {
-//         if (!cohortId || !activeChannel) {
-//             setMessages([]);
-//             setUnreadIds(new Set());
-//             setInitialUnreadId(null);
-//             setUnreadAboveCount(0);
-//             setUnreadBelowCount(0);
-//             // IMPORTANT: clear isLoadingFeed so the UI doesn't get stuck
-//             // on the loading skeleton when there's no active channel.
-//             setIsLoadingFeed(false);
-//             return;
-//         }
-
-//         setIsLoadingFeed(true);
-//         // Reset unread counts on channel switch
-//         setUnreadAboveCount(0);
-//         setUnreadBelowCount(0);
-
-//         const q = query(
-//             collection(db, 'community_messages'),
-//             where('cohortId', '==', cohortId),
-//             where('channelId', '==', activeChannel),
-//             orderBy('createdAt', 'desc'),
-//             limit(50)
-//         );
-
-//         const unsubscribe = onSnapshot(q, (snapshot) => {
-//             const lastReadTime = getLastReadTimestamp(activeChannel);
-//             const fetchedMessages = snapshot.docs.map(doc => ({
-//                 id: doc.id,
-//                 ...doc.data()
-//             })) as ChatMessage[];
-
-//             const chronological = fetchedMessages.reverse();
-//             setMessages(chronological);
-//             setIsLoadingFeed(false);
-
-//             // Detect unread messages
-//             const unreadSet = new Set<string>();
-//             let firstUnreadFound: string | null = null;
-
-//             chronological.forEach(m => {
-//                 if (m.senderId !== user.uid && getMsgTimeMs(m) > lastReadTime) {
-//                     unreadSet.add(m.id);
-//                     if (!firstUnreadFound) firstUnreadFound = m.id;
-//                 }
-//             });
-
-//             setUnreadIds(unreadSet);
-//             // Lock in the first unread marker position so the feed doesn't jump on scroll
-//             setInitialUnreadId(firstUnreadFound);
-
-//             // Auto-scroll to bottom, then calculate which unreads remain above
-//             setTimeout(() => {
-//                 scrollToBottom(false);
-//                 setTimeout(updateUnreadScrollPositions, 150);
-//             }, 80);
-//         }, (error) => {
-//             console.error("Community Feed Error:", error);
-//             setIsLoadingFeed(false);
-//         });
-
-//         return () => unsubscribe();
-//     }, [cohortId, activeChannel]);
-
-//     // Clean up the message element refs Map when the component unmounts
-//     // to prevent a memory leak across channel switches.
-//     useEffect(() => {
-//         return () => {
-//             messageElementsRef.current.clear();
-//         };
-//     }, []);
-
-//     // 3. Fetch Cohort Users from Enrollments & Resolve Profile Names
-//     useEffect(() => {
-//         if (!cohortId) return;
-
-//         const q = query(
-//             collection(db, 'enrollments'),
-//             where('cohortId', '==', cohortId)
-//         );
-
-//         setIsLoadingCohortUsers(true);
-//         const unsubscribe = onSnapshot(q, async (snapshot) => {
-//             const userPromises = snapshot.docs.map(async (docSnap) => {
-//                 const data = docSnap.data();
-//                 const rawLearnerId = data.learnerId || data.authUid || docSnap.id;
-//                 const statusStr = String(data.status || '').toLowerCase();
-//                 const isWithdrawn = statusStr.includes('drop') || statusStr.includes('withdrawn');
-
-//                 let resolvedName = data.fullName || data.learnerName || data.name || '';
-//                 let resolvedAuthUid = rawLearnerId;
-
-//                 // If the name isn't stored in the enrollment document, fetch it from 'users'
-//                 if (rawLearnerId) {
-//                     try {
-//                         // 1. Look up user by ID number
-//                         const userQ = query(
-//                             collection(db, 'users'),
-//                             where('idNumber', '==', String(rawLearnerId).trim()),
-//                             limit(1)
-//                         );
-//                         const userSnap = await getDocs(userQ);
-
-//                         if (!userSnap.empty) {
-//                             const uDoc = userSnap.docs[0];
-//                             const uData = uDoc.data();
-//                             resolvedName = uData.fullName || uData.name || (uData.firstName ? `${uData.firstName} ${uData.lastName || ''}`.trim() : '');
-//                             resolvedAuthUid = uDoc.id; // Use their real Firebase Auth UID for channel membership
-//                         } else {
-//                             // 2. Fallback: Look up user directly by document ID
-//                             const uDocRef = await getDoc(doc(db, 'users', rawLearnerId));
-//                             if (uDocRef.exists()) {
-//                                 const uData = uDocRef.data();
-//                                 resolvedName = uData.fullName || uData.name || (uData.firstName ? `${uData.firstName} ${uData.lastName || ''}`.trim() : '');
-//                                 resolvedAuthUid = uDocRef.id;
-//                             }
-//                         }
-//                     } catch (err) {
-//                         console.warn("CommunityHub - Could not resolve profile for:", rawLearnerId, err);
-//                     }
-//                 }
-
-//                 return {
-//                     uid: resolvedAuthUid,
-//                     fullName: resolvedName || `Learner (${rawLearnerId})`,
-//                     role: data.role || 'learner',
-//                     isWithdrawn
-//                 };
-//             });
-
-//             const resolvedList = await Promise.all(userPromises);
-//             const activeCohortMembers = resolvedList.filter(u => u.uid !== user.uid && !u.isWithdrawn);
-
-//             setCohortUsers(activeCohortMembers);
-//             setIsLoadingCohortUsers(false);
-//             setHasInitiallyLoadedCohortUsers(true);
-//         }, (error) => {
-//             console.error("CommunityHub - Failed to fetch cohort enrollments:", error);
-//             setIsLoadingCohortUsers(false);
-//             setHasInitiallyLoadedCohortUsers(true);
-//         });
-
-//         return () => unsubscribe();
-//     }, [cohortId, user.uid]);
-
-
-//     // Combined pool of mentionable users (learners + staff).
-//     // Memoized so we don't recompute the deduplicated array on every render -
-//     // this matters because allMentionableUsers is referenced by handleSendMessage,
-//     // the message renderer's formatChatText, and the mention autocomplete.
-//     const allMentionableUsers = useMemo(
-//         () => [...cohortStaff, ...cohortUsers].filter(
-//             (person, idx, self) => idx === self.findIndex((p) => p.uid === person.uid) && person.uid !== user.uid
-//         ),
-//         [cohortStaff, cohortUsers, user.uid]
-//     );
-
-//     const filteredMentionUsers = useMemo(
-//         () => mentionSearch !== null
-//             ? allMentionableUsers.filter(u => u.fullName.toLowerCase().includes(mentionSearch.toLowerCase()))
-//             : [],
-//         [mentionSearch, allMentionableUsers]
-//     );
-
-//     const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-//         const file = e.target.files?.[0];
-//         setAttachmentError(null);
-//         if (!file) return;
-
-//         if (file.size > MAX_ATTACHMENT_SIZE_BYTES) {
-//             setAttachmentError(`File size exceeds 10MB limit (${formatBytes(file.size)})`);
-//             return;
-//         }
-
-//         setStagedAttachment(file);
-//     };
-
-//     const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-//         const val = e.target.value;
-//         const cursor = e.target.selectionStart;
-//         setNewMessage(val);
-
-//         // Detect if user typed an '@' trigger
-//         const textBeforeCursor = val.slice(0, cursor);
-//         const match = textBeforeCursor.match(/@([a-zA-Z0-9_\s]*)$/);
-
-//         if (match) {
-//             setMentionSearch(match[1]);
-//             setMentionCursorIndex(cursor - match[0].length);
-//             setMentionSelectedIdx(0);
-//         } else {
-//             setMentionSearch(null);
-//             setMentionCursorIndex(-1);
-//         }
-//     };
-
-//     const insertMention = (person: { uid: string; fullName: string }) => {
-//         if (mentionCursorIndex === -1) return;
-//         const textarea = textareaRef.current;
-//         const mentionText = `@${person.fullName} `;
-//         const before = newMessage.slice(0, mentionCursorIndex);
-//         const after = newMessage.slice(textarea?.selectionStart || mentionCursorIndex);
-//         const combined = before + mentionText + after;
-
-//         setNewMessage(combined);
-//         setMentionSearch(null);
-//         setMentionCursorIndex(-1);
-
-//         setTimeout(() => {
-//             if (textarea) {
-//                 textarea.focus();
-//                 textarea.selectionStart = textarea.selectionEnd = before.length + mentionText.length;
-//             }
-//         }, 10);
-//     };
-
-//     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-//         // Mention menu navigation
-//         if (mentionSearch !== null && filteredMentionUsers.length > 0) {
-//             if (e.key === 'ArrowDown') {
-//                 e.preventDefault();
-//                 setMentionSelectedIdx(prev => (prev + 1) % filteredMentionUsers.length);
-//                 return;
-//             }
-//             if (e.key === 'ArrowUp') {
-//                 e.preventDefault();
-//                 setMentionSelectedIdx(prev => (prev - 1 + filteredMentionUsers.length) % filteredMentionUsers.length);
-//                 return;
-//             }
-//             if (e.key === 'Enter' || e.key === 'Tab') {
-//                 e.preventDefault();
-//                 insertMention(filteredMentionUsers[mentionSelectedIdx]);
-//                 return;
-//             }
-//             if (e.key === 'Escape') {
-//                 e.preventDefault();
-//                 setMentionSearch(null);
-//                 return;
-//             }
-//         }
-
-//         if (e.key === 'Enter' && !e.shiftKey) {
-//             e.preventDefault();
-//             handleSendMessage();
-//         }
-//     };
-
-//     const handleSendMessage = async (e?: React.FormEvent) => {
-//         e?.preventDefault();
-//         const trimmedMessage = newMessage.trim();
-//         if ((!trimmedMessage && !stagedAttachment) || !cohortId || !user.uid || !activeChannel) return;
-
-//         setIsSending(true);
-//         try {
-//             let uploadedAttachments: AttachmentItem[] = [];
-
-//             // Upload attachment to Firebase Storage if present
-//             if (stagedAttachment) {
-//                 setIsUploadingAttachment(true);
-//                 const fileRef = ref(storage, `community_attachments/${cohortId}/${activeChannel}/${Date.now()}_${stagedAttachment.name}`);
-//                 const uploadTask = uploadBytesResumable(fileRef, stagedAttachment);
-
-//                 const downloadUrl = await new Promise<string>((resolve, reject) => {
-//                     uploadTask.on(
-//                         'state_changed',
-//                         (snap) => {
-//                             const pct = Math.round((snap.bytesTransferred / snap.totalBytes) * 100);
-//                             setUploadProgress(pct);
-//                         },
-//                         (err) => reject(err),
-//                         async () => {
-//                             const url = await getDownloadURL(uploadTask.snapshot.ref);
-//                             resolve(url);
-//                         }
-//                     );
-//                 });
-
-//                 uploadedAttachments.push({
-//                     name: stagedAttachment.name,
-//                     url: downloadUrl,
-//                     size: stagedAttachment.size,
-//                     type: stagedAttachment.type
-//                 });
-//             }
-
-//             // Extract mentioned UIDs
-//             const detectedMentions: string[] = [];
-//             allMentionableUsers.forEach(u => {
-//                 if (trimmedMessage.includes(`@${u.fullName}`)) {
-//                     detectedMentions.push(u.uid);
-//                 }
-//             });
-
-//             // 1. Post message to active channel
-//             await addDoc(collection(db, 'community_messages'), {
-//                 cohortId,
-//                 channelId: activeChannel,
-//                 text: trimmedMessage,
-//                 senderId: user.uid,
-//                 senderName: user.fullName || 'Unknown User',
-//                 senderRole: user.role || 'learner',
-//                 createdAt: serverTimestamp(),
-//                 attachments: uploadedAttachments,
-//                 mentions: detectedMentions,
-//                 replyTo: replyingTo ? {
-//                     id: replyingTo.id,
-//                     senderName: replyingTo.senderName,
-//                     text: replyingTo.text.slice(0, 100)
-//                 } : null
-//             });
-
-//             // 2. Dispatch in-app notifications to mentioned users
-//             if (detectedMentions.length > 0) {
-//                 const uniqueMentionedUids = Array.from(new Set(detectedMentions)).filter(uid => uid !== user.uid);
-//                 const notificationPromises = uniqueMentionedUids.map(recipientUid => {
-//                     return addDoc(collection(db, 'notifications'), {
-//                         userId: recipientUid,
-//                         recipientId: recipientUid,
-//                         title: `@${user.fullName || 'Someone'} mentioned you`,
-//                         message: `${user.fullName || 'A member'} mentioned you in #${activeChannelData?.name || 'channel'}: "${trimmedMessage.slice(0, 90)}${trimmedMessage.length > 90 ? '...' : ''}"`,
-//                         type: 'community_mention',
-//                         channelId: activeChannel,
-//                         cohortId,
-//                         read: false,
-//                         senderId: user.uid,
-//                         senderName: user.fullName || 'Unknown User',
-//                         createdAt: serverTimestamp()
-//                     }).catch(err => console.warn("Failed to write mention notification:", err));
-//                 });
-//                 await Promise.all(notificationPromises);
-//             }
-
-//             setNewMessage('');
-//             setReplyingTo(null);
-//             setStagedAttachment(null);
-//             setUploadProgress(0);
-//             setIsUploadingAttachment(false);
-//             if (fileInputRef.current) fileInputRef.current.value = '';
-//             scrollToBottom();
-//         } catch (error) {
-//             console.error("Failed to send message:", error);
-//             setIsUploadingAttachment(false);
-//         } finally {
-//             setIsSending(false);
-//         }
-//     };
-
-//     const handleCreateChannel = async (e: React.FormEvent) => {
-//         e.preventDefault();
-//         const trimmedName = newChannelName.trim().toLowerCase().replace(/\s+/g, '-');
-//         if (!trimmedName || !cohortId) return;
-
-//         setIsCreatingChannel(true);
-//         try {
-//             const docRef = await addDoc(collection(db, 'community_channels'), {
-//                 cohortId,
-//                 name: trimmedName,
-//                 isPrivate: isNewChannelPrivate,
-//                 // Include both the creator and the selected members
-//                 members: isNewChannelPrivate ? [user.uid, ...selectedMembers] : [],
-//                 createdBy: user.uid,
-//                 createdAt: serverTimestamp()
-//             });
-
-//             setShowCreateModal(false);
-//             setNewChannelName('');
-//             setIsNewChannelPrivate(false);
-//             setSelectedMembers([]); // Reset selections
-//             setActiveChannel(docRef.id);
-//         } catch (error) {
-//             console.error("Failed to create channel", error);
-//         } finally {
-//             setIsCreatingChannel(false);
-//         }
-//     };
-
-//     const handleSendSnippet = async (e: React.FormEvent) => {
-//         e.preventDefault();
-//         const trimmedCode = snippetCode.trim();
-//         if (!trimmedCode || !cohortId || !user.uid || !activeChannel) return;
-
-//         setIsSending(true);
-//         try {
-//             const payloadText = snippetComment.trim()
-//                 ? `${snippetComment.trim()}\n\n\`\`\`${snippetLanguage}\n${trimmedCode}\n\`\`\``
-//                 : `\`\`\`${snippetLanguage}\n${trimmedCode}\n\`\`\``;
-
-//             await addDoc(collection(db, 'community_messages'), {
-//                 cohortId,
-//                 channelId: activeChannel,
-//                 text: payloadText,
-//                 senderId: user.uid,
-//                 senderName: user.fullName || 'Unknown User',
-//                 senderRole: user.role || 'learner',
-//                 createdAt: serverTimestamp(),
-//                 attachments: [],
-//                 mentions: []
-//             });
-
-//             setShowSnippetModal(false);
-//             setSnippetCode('');
-//             setSnippetComment('');
-//             scrollToBottom();
-//         } catch (error) {
-//             console.error("Failed to send snippet:", error);
-//         } finally {
-//             setIsSending(false);
-//         }
-//     };
-
-//     const insertFormatting = (prefix: string, suffix: string = prefix, placeholder: string = 'text') => {
-//         const textarea = textareaRef.current;
-//         if (!textarea) return;
-
-//         const start = textarea.selectionStart;
-//         const end = textarea.selectionEnd;
-//         const selected = newMessage.substring(start, end) || placeholder;
-
-//         const replacement = `${prefix}${selected}${suffix}`;
-//         const updated = newMessage.substring(0, start) + replacement + newMessage.substring(end);
-
-//         setNewMessage(updated);
-
-//         setTimeout(() => {
-//             textarea.focus();
-//             textarea.setSelectionRange(start + prefix.length, start + prefix.length + selected.length);
-//         }, 10);
-//     };
-
-//     const handleCopyCode = (code: string, id: string) => {
-//         navigator.clipboard.writeText(code);
-//         setCopiedCodeId(id);
-//         setTimeout(() => setCopiedCodeId(null), 2000);
-//     };
-
-//     const getRoleBadge = (role: string) => {
-//         const r = role.toLowerCase();
-//         if (r === 'facilitator') return <span style={{ background: '#e0f2fe', color: '#0284c7', padding: '2px 6px', borderRadius: '4px', fontSize: '0.6rem', fontWeight: 800, textTransform: 'uppercase', display: 'inline-flex', alignItems: 'center', gap: '3px' }}><ShieldCheck size={10} /> Facilitator</span>;
-//         if (r === 'assessor' || r === 'moderator') return <span style={{ background: '#f3e8ff', color: '#6d28d9', padding: '2px 6px', borderRadius: '4px', fontSize: '0.6rem', fontWeight: 800, textTransform: 'uppercase', display: 'inline-flex', alignItems: 'center', gap: '3px' }}><Bot size={10} /> Assessor</span>;
-//         if (r === 'admin') return <span style={{ background: '#fee2e2', color: '#b91c1c', padding: '2px 6px', borderRadius: '4px', fontSize: '0.6rem', fontWeight: 800, textTransform: 'uppercase' }}>Admin</span>;
-//         return null;
-//     };
-
-//     const activeChannelData = channels.find(c => c.id === activeChannel);
-
-//     return (
-//         <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 200px)', minHeight: '580px', maxHeight: '860px', gap: '16px' }}>
-//             <SkeletonStylesInjector />
-
-//             {/* ── PAGE HEADER (Reusing wm-page-header styling) ── */}
-//             <div className="wm-page-header">
-//                 <div className="wm-page-header__left">
-//                     <div className="wm-page-header__icon">
-//                         <Users size={22} />
-//                     </div>
-//                     <div>
-//                         <h1 className="wm-page-header__title">Community Hub</h1>
-//                         <div className="wm-page-header__desc" style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '2px' }}>
-//                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-//                                 {hasInitiallyLoadedCohortUsers ? (
-//                                     <>{cohortUsers.length + cohortStaff.length} Total Members</>
-//                                 ) : (
-//                                     <KpiSkeleton width="110px" />
-//                                 )}
-//                             </span>
-//                             <span>•</span>
-//                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                                 <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#22c55e', display: 'inline-block' }} />
-//                                 <span style={{ fontWeight: 700, minWidth: '85px', display: 'inline-flex' }}>
-//                                     {hasInitiallyLoadedCohortUsers ? (
-//                                         <>{onlineUserIds.size} Online Now</>
-//                                     ) : (
-//                                         <KpiSkeleton width="85px" />
-//                                     )}
-//                                 </span>
-//                             </div>
-//                         </div>
-//                     </div>
-//                 </div>
-
-//                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-//                     {/* Active Channels Badge */}
-//                     <div style={{
-//                         display: 'flex',
-//                         alignItems: 'center',
-//                         gap: '6px',
-//                         background: 'rgba(255, 255, 255, 0.1)',
-//                         border: '1px solid rgba(255, 255, 255, 0.2)',
-//                         padding: '6px 12px',
-//                         borderRadius: '6px',
-//                         fontSize: '0.78rem',
-//                         color: '#ffffff',
-//                         fontWeight: 700
-//                     }}>
-//                         <Hash size={14} color="var(--mlab-green, #94c73d)" />
-//                         <span>{channels.length} Channels</span>
-//                     </div>
-
-//                     {/* Cohort Selector Dropdown */}
-//                     <div style={{
-//                         display: 'flex',
-//                         alignItems: 'center',
-//                         gap: '8px',
-//                         background: '#ffffff',
-//                         border: '1px solid rgba(255, 255, 255, 0.3)',
-//                         padding: '6px 12px',
-//                         borderRadius: '6px',
-//                         boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
-//                     }}>
-//                         <span style={{
-//                             fontSize: '0.7rem',
-//                             fontWeight: 800,
-//                             color: '#64748b',
-//                             textTransform: 'uppercase',
-//                             letterSpacing: '0.05em'
-//                         }}>
-//                             Cohort:
-//                         </span>
-
-//                         {cohorts.length > 0 ? (
-//                             <select
-//                                 value={cohortId}
-//                                 onChange={(e) => onCohortChange && onCohortChange(e.target.value)}
-//                                 style={{
-//                                     border: 'none',
-//                                     background: 'transparent',
-//                                     fontSize: '0.85rem',
-//                                     fontWeight: 700,
-//                                     color: 'var(--mlab-blue, #073f4e)',
-//                                     outline: 'none',
-//                                     cursor: 'pointer',
-//                                     maxWidth: '300px'
-//                                 }}
-//                             >
-//                                 {cohorts.map((c) => (
-//                                     <option key={c.id} value={c.id}>{c.name}</option>
-//                                 ))}
-//                             </select>
-//                         ) : (
-//                             <span style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--mlab-blue, #073f4e)' }}>
-//                                 {cohortId.substring(0, 8).toUpperCase()}
-//                             </span>
-//                         )}
-//                     </div>
-
-//                     {/* Cohort ID Chip */}
-//                     <div style={{
-//                         background: 'rgba(255, 255, 255, 0.1)',
-//                         border: '1px solid rgba(255, 255, 255, 0.2)',
-//                         padding: '6px 10px',
-//                         borderRadius: '6px',
-//                         fontSize: '0.75rem',
-//                         color: '#ffffff',
-//                         fontWeight: 700,
-//                         fontFamily: 'monospace'
-//                     }}>
-//                         #{cohortId.substring(0, 8).toUpperCase()}
-//                     </div>
-//                 </div>
-//             </div>
-
-//             <div style={{
-//                 display: 'flex',
-//                 flex: 1,
-//                 background: '#ffffff',
-//                 border: '1px solid #cbd5e1',
-//                 marginTop: -16,
-//                 boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03)',
-//                 overflow: 'hidden',
-//                 position: 'relative'
-//             }}>
-
-//                 {/* ATTACHMENT FULL PREVIEW LIGHTBOX MODAL */}
-//                 {previewFile && createPortal(
-//                     <div
-//                         onClick={() => setPreviewFile(null)}
-//                         style={{
-//                             position: 'fixed',
-//                             inset: 0,
-//                             zIndex: 999999,
-//                             background: 'rgba(15, 23, 42, 0.8)',
-//                             backdropFilter: 'blur(6px)',
-//                             display: 'flex',
-//                             alignItems: 'center',
-//                             justifyContent: 'center',
-//                             padding: '24px'
-//                         }}
-//                     >
-//                         <div
-//                             onClick={e => e.stopPropagation()}
-//                             style={{
-//                                 width: '92vw',
-//                                 maxWidth: '1060px',
-//                                 height: '86vh',
-//                                 display: 'flex',
-//                                 flexDirection: 'column',
-//                                 background: '#ffffff',
-//                                 borderRadius: '10px',
-//                                 overflow: 'hidden',
-//                                 boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)',
-//                                 border: '1px solid #334155'
-//                             }}
-//                         >
-//                             {/* Preview Header */}
-//                             <div style={{
-//                                 padding: '12px 20px',
-//                                 background: 'var(--mlab-blue, #073f4e)',
-//                                 color: '#ffffff',
-//                                 display: 'flex',
-//                                 alignItems: 'center',
-//                                 justifyContent: 'space-between',
-//                                 borderBottom: '1px solid rgba(255,255,255,0.1)'
-//                             }}>
-//                                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-//                                     <FileText size={18} color="#94c73d" />
-//                                     <span style={{ fontWeight: 700, fontSize: '0.9rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '420px' }}>
-//                                         {previewFile.name}
-//                                     </span>
-//                                     <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>({formatBytes(previewFile.size)})</span>
-//                                 </div>
-
-//                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                     <a
-//                                         href={previewFile.url}
-//                                         target="_blank"
-//                                         rel="noopener noreferrer"
-//                                         style={{
-//                                             color: '#ffffff',
-//                                             display: 'flex',
-//                                             alignItems: 'center',
-//                                             gap: '5px',
-//                                             fontSize: '0.75rem',
-//                                             textDecoration: 'none',
-//                                             background: 'rgba(255,255,255,0.12)',
-//                                             padding: '5px 10px',
-//                                             borderRadius: '5px',
-//                                             fontWeight: 600
-//                                         }}
-//                                     >
-//                                         <ExternalLink size={13} /> Open Tab
-//                                     </a>
-//                                     <a
-//                                         href={previewFile.url}
-//                                         download={previewFile.name}
-//                                         style={{
-//                                             display: 'flex',
-//                                             alignItems: 'center',
-//                                             gap: '5px',
-//                                             fontSize: '0.75rem',
-//                                             textDecoration: 'none',
-//                                             background: 'var(--mlab-green, #94c73d)',
-//                                             color: 'var(--mlab-blue, #073f4e)',
-//                                             fontWeight: 800,
-//                                             padding: '5px 12px',
-//                                             borderRadius: '5px'
-//                                         }}
-//                                     >
-//                                         <Download size={13} /> Download
-//                                     </a>
-//                                     <button
-//                                         type="button"
-//                                         onClick={() => setPreviewFile(null)}
-//                                         style={{
-//                                             background: 'transparent',
-//                                             border: 'none',
-//                                             color: '#ffffff',
-//                                             cursor: 'pointer',
-//                                             padding: '5px',
-//                                             display: 'flex',
-//                                             marginLeft: '4px'
-//                                         }}
-//                                         title="Close Preview (Esc)"
-//                                     >
-//                                         <X size={20} />
-//                                     </button>
-//                                 </div>
-//                             </div>
-
-//                             {/* Preview Body Canvas */}
-//                             <div style={{ flex: 1, background: '#0b1120', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}>
-//                                 {(() => {
-//                                     const lowerName = previewFile.name.toLowerCase();
-//                                     const isPdf = previewFile.type === 'application/pdf' || lowerName.endsWith('.pdf');
-//                                     const isImg = previewFile.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(lowerName);
-//                                     const isOfficeDoc = /\.(docx?|xlsx?|pptx?)$/i.test(lowerName);
-
-//                                     if (isPdf) {
-//                                         return (
-//                                             <iframe
-//                                                 src={`${previewFile.url}#view=FitH`}
-//                                                 title={previewFile.name}
-//                                                 style={{ width: '100%', height: '100%', border: 'none', background: '#ffffff' }}
-//                                             />
-//                                         );
-//                                     }
-
-//                                     if (isImg) {
-//                                         return (
-//                                             <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' }}>
-//                                                 <img
-//                                                     src={previewFile.url}
-//                                                     alt={previewFile.name}
-//                                                     style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: '4px' }}
-//                                                 />
-//                                             </div>
-//                                         );
-//                                     }
-
-//                                     if (isOfficeDoc) {
-//                                         return (
-//                                             <iframe
-//                                                 src={`https://docs.google.com/viewer?url=${encodeURIComponent(previewFile.url)}&embedded=true`}
-//                                                 title={previewFile.name}
-//                                                 style={{ width: '100%', height: '100%', border: 'none', background: '#ffffff' }}
-//                                             />
-//                                         );
-//                                     }
-
-//                                     return (
-//                                         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '14px', color: '#94a3b8', textAlign: 'center', padding: '40px' }}>
-//                                             <FileText size={60} opacity={0.35} />
-//                                             <div>
-//                                                 <h4 style={{ color: '#ffffff', margin: '0 0 6px 0', fontSize: '1.05rem' }}>Direct preview not supported for this file type</h4>
-//                                                 <p style={{ margin: 0, fontSize: '0.8rem', color: '#64748b' }}>Please download the file or open it in a new window.</p>
-//                                             </div>
-//                                             <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
-//                                                 <a
-//                                                     href={previewFile.url}
-//                                                     download={previewFile.name}
-//                                                     style={{
-//                                                         background: 'var(--mlab-green, #94c73d)',
-//                                                         color: 'var(--mlab-blue, #073f4e)',
-//                                                         padding: '8px 16px',
-//                                                         borderRadius: '6px',
-//                                                         fontWeight: 800,
-//                                                         fontSize: '0.8rem',
-//                                                         textDecoration: 'none',
-//                                                         display: 'flex',
-//                                                         alignItems: 'center',
-//                                                         gap: '6px'
-//                                                     }}
-//                                                 >
-//                                                     <Download size={14} /> Download File
-//                                                 </a>
-//                                                 <a
-//                                                     href={previewFile.url}
-//                                                     target="_blank"
-//                                                     rel="noopener noreferrer"
-//                                                     style={{
-//                                                         background: '#334155',
-//                                                         color: '#ffffff',
-//                                                         padding: '8px 16px',
-//                                                         borderRadius: '6px',
-//                                                         fontWeight: 600,
-//                                                         fontSize: '0.8rem',
-//                                                         textDecoration: 'none',
-//                                                         display: 'flex',
-//                                                         alignItems: 'center',
-//                                                         gap: '6px'
-//                                                     }}
-//                                                 >
-//                                                     <ExternalLink size={14} /> Open Directly
-//                                                 </a>
-//                                             </div>
-//                                         </div>
-//                                     );
-//                                 })()}
-//                             </div>
-//                         </div>
-//                     </div>,
-//                     document.body
-//                 )}
-
-//                 {/* EXPANDED CODE SNIPPET MODAL */}
-//                 {activeCodeModal && createPortal(
-//                     <div
-//                         onClick={() => setActiveCodeModal(null)}
-//                         style={{
-//                             position: 'fixed',
-//                             inset: 0,
-//                             zIndex: 999999,
-//                             background: 'rgba(15, 23, 42, 0.85)',
-//                             backdropFilter: 'blur(6px)',
-//                             display: 'flex',
-//                             alignItems: 'center',
-//                             justifyContent: 'center',
-//                             padding: '24px'
-//                         }}
-//                     >
-//                         <div
-//                             onClick={e => e.stopPropagation()}
-//                             style={{
-//                                 width: '92vw',
-//                                 maxWidth: '1020px',
-//                                 height: '84vh',
-//                                 display: 'flex',
-//                                 flexDirection: 'column',
-//                                 background: '#0d1117',
-//                                 borderRadius: '10px',
-//                                 overflow: 'hidden',
-//                                 border: '1px solid #30363d',
-//                                 boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.5)'
-//                             }}
-//                         >
-//                             {/* Header */}
-//                             <div style={{
-//                                 padding: '12px 20px',
-//                                 background: '#161b22',
-//                                 borderBottom: '1px solid #30363d',
-//                                 display: 'flex',
-//                                 alignItems: 'center',
-//                                 justifyContent: 'space-between',
-//                                 color: '#c9d1d9'
-//                             }}>
-//                                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-//                                     <Terminal size={17} color="#58a6ff" />
-//                                     <span style={{ fontWeight: 700, fontSize: '0.88rem', fontFamily: 'monospace' }}>
-//                                         {activeCodeModal.language.toUpperCase()}
-//                                     </span>
-//                                     <span style={{ fontSize: '0.72rem', color: '#8b949e' }}>
-//                                         ({activeCodeModal.lineCount} lines)
-//                                     </span>
-//                                 </div>
-//                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                     <button
-//                                         type="button"
-//                                         onClick={() => handleCopyCode(activeCodeModal.code, 'modal_code')}
-//                                         style={{
-//                                             background: copiedCodeId === 'modal_code' ? '#238636' : 'rgba(255,255,255,0.08)',
-//                                             border: 'none',
-//                                             borderRadius: '4px',
-//                                             color: '#ffffff',
-//                                             cursor: 'pointer',
-//                                             fontSize: '0.72rem',
-//                                             padding: '4px 10px',
-//                                             display: 'flex',
-//                                             alignItems: 'center',
-//                                             gap: '4px'
-//                                         }}
-//                                     >
-//                                         {copiedCodeId === 'modal_code' && <Check size={12} />}
-//                                         {copiedCodeId === 'modal_code' ? 'Copied!' : 'Copy Code'}
-//                                     </button>
-//                                     <button
-//                                         type="button"
-//                                         onClick={() => setActiveCodeModal(null)}
-//                                         style={{
-//                                             background: 'transparent',
-//                                             border: 'none',
-//                                             color: '#8b949e',
-//                                             cursor: 'pointer',
-//                                             padding: '4px',
-//                                             display: 'flex'
-//                                         }}
-//                                         title="Close (Esc)"
-//                                     >
-//                                         <X size={18} />
-//                                     </button>
-//                                 </div>
-//                             </div>
-
-//                             {/* Scrollable Code Canvas */}
-//                             <div style={{ flex: 1, overflowY: 'auto', overflowX: 'auto', padding: '16px', background: '#0d1117' }}>
-//                                 <SyntaxHighlighter
-//                                     style={vscDarkPlus as any}
-//                                     language={activeCodeModal.language}
-//                                     PreTag="div"
-//                                     customStyle={{
-//                                         margin: 0,
-//                                         padding: '12px',
-//                                         background: 'transparent',
-//                                         fontSize: '0.88rem',
-//                                         lineHeight: '1.45',
-//                                         fontFamily: 'Consolas, Monaco, "Courier New", monospace'
-//                                     }}
-//                                 >
-//                                     {activeCodeModal.code}
-//                                 </SyntaxHighlighter>
-//                             </div>
-//                         </div>
-//                     </div>,
-//                     document.body
-//                 )}
-
-//                 {/* CHANNEL CREATION MODAL */}
-//                 {showCreateModal && createPortal(
-//                     <div className="lfm-overlay" onClick={() => setShowCreateModal(false)} style={{ zIndex: 99999 }}>
-//                         <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '420px', padding: 0 }}>
-//                             <div className="lfm-header">
-//                                 <h2 className="lfm-header__title"><Hash size={16} /> Create Channel</h2>
-//                                 <button className="lfm-close-btn" type="button" onClick={() => setShowCreateModal(false)}>
-//                                     <X size={20} />
-//                                 </button>
-//                             </div>
-//                             <form onSubmit={handleCreateChannel} style={{ display: 'flex', flexDirection: 'column', margin: 0 }}>
-//                                 <div className="lfm-body">
-//                                     <div className="lfm-fg lfm-fg--full">
-//                                         <label>Channel Name *</label>
-//                                         <div style={{ display: 'flex', alignItems: 'center', background: 'var(--mlab-white)', border: '1px solid var(--mlab-border)', padding: '0 10px', borderRadius: '0' }}>
-//                                             <Hash color="var(--mlab-grey)" size={14} />
-//                                             <input
-//                                                 type="text"
-//                                                 className="lfm-input"
-//                                                 value={newChannelName}
-//                                                 onChange={e => setNewChannelName(e.target.value.replace(/\s+/g, '-').toLowerCase())}
-//                                                 placeholder="e.g. frontend-help"
-//                                                 style={{ flex: 1, border: 'none', background: 'transparent', boxShadow: 'none', padding: '10px 10px 10px 6px' }}
-//                                                 required
-//                                             />
-//                                         </div>
-//                                     </div>
-//                                     <label className="lfm-checkbox-row" style={{ marginTop: '4px', alignItems: 'flex-start' }}>
-//                                         <input type="checkbox" checked={isNewChannelPrivate} onChange={e => setIsNewChannelPrivate(e.target.checked)} style={{ marginTop: '3px' }} />
-//                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-//                                             <span style={{ fontSize: '0.85rem', fontWeight: 800, color: 'var(--mlab-blue)' }}>Make Private</span>
-//                                             <span style={{ fontSize: '0.7rem', color: 'var(--mlab-grey)' }}>Only invited members can view and join this group.</span>
-//                                         </div>
-//                                     </label>
-
-//                                     {/* DYNAMIC MEMBER SELECTION FOR PRIVATE GROUPS */}
-//                                     {isNewChannelPrivate && (
-//                                         <div style={{ marginTop: '16px', borderTop: '1px solid #e2e8f0', paddingTop: '12px' }}>
-//                                             <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#475569', marginBottom: '8px', display: 'block', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-//                                                 Add Members ({selectedMembers.length})
-//                                             </span>
-//                                             <div style={{ maxHeight: '160px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '4px' }}>
-//                                                 {cohortUsers.length === 0 ? (
-//                                                     <div style={{ fontSize: '0.75rem', color: '#94a3b8', fontStyle: 'italic' }}>No other cohort members found.</div>
-//                                                 ) : (
-//                                                     cohortUsers.map(u => (
-//                                                         <label key={u.uid} style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', padding: '4px', borderRadius: '4px', transition: 'background 0.2s ease' }} onMouseEnter={e => e.currentTarget.style.background = '#f1f5f9'} onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
-//                                                             <input
-//                                                                 type="checkbox"
-//                                                                 checked={selectedMembers.includes(u.uid)}
-//                                                                 onChange={(e) => {
-//                                                                     if (e.target.checked) setSelectedMembers(prev => [...prev, u.uid]);
-//                                                                     else setSelectedMembers(prev => prev.filter(id => id !== u.uid));
-//                                                                 }}
-//                                                                 style={{ cursor: 'pointer' }}
-//                                                             />
-//                                                             <div style={{ display: 'flex', flexDirection: 'column' }}>
-//                                                                 <span style={{ fontSize: '0.85rem', fontWeight: 600, color: '#1e293b' }}>{u.fullName}</span>
-//                                                                 <span style={{ fontSize: '0.65rem', color: '#64748b', textTransform: 'capitalize' }}>{u.role}</span>
-//                                                             </div>
-//                                                         </label>
-//                                                     ))
-//                                                 )}
-//                                             </div>
-//                                         </div>
-//                                     )}
-//                                 </div>
-//                                 <div className="lfm-footer">
-//                                     <button type="button" onClick={() => setShowCreateModal(false)} className="lfm-btn lfm-btn--ghost">Cancel</button>
-//                                     <button type="submit" disabled={isCreatingChannel || !newChannelName.trim()} className="lfm-btn lfm-btn--primary">
-//                                         {isCreatingChannel ? <Loader2 className="lfm-spin" size={13} /> : <><Plus size={13} /> Create Channel</>}
-//                                     </button>
-//                                 </div>
-//                             </form>
-//                         </div>
-//                     </div>,
-//                     document.body
-//                 )}
-
-//                 {/* FORWARD MESSAGE MODAL */}
-//                 {showForwardModal && createPortal(
-//                     <div className="lfm-overlay" onClick={() => { setShowForwardModal(false); setForwardingMsg(null); }} style={{ zIndex: 99999 }}>
-//                         <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '420px', padding: 0 }}>
-//                             <div className="lfm-header">
-//                                 <h2 className="lfm-header__title"><Share2 size={16} /> Forward Message</h2>
-//                                 <button className="lfm-close-btn" type="button" onClick={() => { setShowForwardModal(false); setForwardingMsg(null); }}>
-//                                     <X size={20} />
-//                                 </button>
-//                             </div>
-//                             <div className="lfm-body" style={{ maxHeight: '300px', overflowY: 'auto', padding: '16px' }}>
-//                                 <p style={{ fontSize: '0.85rem', color: '#64748b', margin: '0 0 12px 0' }}>Select a channel to forward to:</p>
-//                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-//                                     {channels.filter(c => c.id !== activeChannel).length === 0 ? (
-//                                         <div style={{ fontSize: '0.8rem', color: '#94a3b8', fontStyle: 'italic', textAlign: 'center', padding: '20px 0' }}>No other channels available.</div>
-//                                     ) : (
-//                                         channels.filter(c => c.id !== activeChannel).map(channel => (
-//                                             <button
-//                                                 key={channel.id}
-//                                                 onClick={() => executeForward(channel.id)}
-//                                                 style={{
-//                                                     display: 'flex',
-//                                                     alignItems: 'center',
-//                                                     gap: '8px',
-//                                                     padding: '10px 12px',
-//                                                     background: '#f8fafc',
-//                                                     border: '1px solid #e2e8f0',
-//                                                     borderRadius: '6px',
-//                                                     cursor: 'pointer',
-//                                                     textAlign: 'left',
-//                                                     fontSize: '0.85rem',
-//                                                     fontWeight: 600,
-//                                                     color: '#334155',
-//                                                     transition: 'background 0.2s'
-//                                                 }}
-//                                                 onMouseEnter={e => e.currentTarget.style.background = '#f1f5f9'}
-//                                                 onMouseLeave={e => e.currentTarget.style.background = '#f8fafc'}
-//                                             >
-//                                                 {channel.isPrivate ? <Lock size={14} color="#64748b" /> : <Hash size={14} color="#64748b" />}
-//                                                 {channel.name}
-//                                             </button>
-//                                         ))
-//                                     )}
-//                                 </div>
-//                             </div>
-//                         </div>
-//                     </div>,
-//                     document.body
-//                 )}
-
-//                 {/* DEDICATED CODE SNIPPET MODAL */}
-
-//                 {/* Note: This requires showSnippetModal, snippetLanguage, snippetCode, snippetComment state variables */}
-//                 {typeof showSnippetModal !== 'undefined' && showSnippetModal && createPortal(
-//                     <div className="lfm-overlay" onClick={() => setShowSnippetModal(false)} style={{ zIndex: 99999 }}>
-//                         <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '620px', padding: 0 }}>
-//                             <div className="lfm-header">
-//                                 <h2 className="lfm-header__title"><Terminal size={16} /> Share Code Snippet</h2>
-//                                 <button className="lfm-close-btn" type="button" onClick={() => setShowSnippetModal(false)}>
-//                                     <X size={20} />
-//                                 </button>
-//                             </div>
-//                             <form onSubmit={handleSendSnippet} style={{ display: 'flex', flexDirection: 'column', margin: 0 }}>
-//                                 <div className="lfm-body" style={{ gap: '1rem' }}>
-//                                     <div className="lfm-fg">
-//                                         <label>Syntax Language</label>
-//                                         <select
-//                                             className="lfm-input lfm-select"
-//                                             value={snippetLanguage}
-//                                             onChange={e => setSnippetLanguage(e.target.value)}
-//                                         >
-//                                             <option value="html">HTML / XML</option>
-//                                             <option value="javascript">JavaScript (JS / JSX)</option>
-//                                             <option value="typescript">TypeScript (TS / TSX)</option>
-//                                             <option value="css">CSS / SCSS</option>
-//                                             <option value="python">Python</option>
-//                                             <option value="json">JSON</option>
-//                                             <option value="sql">SQL</option>
-//                                             <option value="bash">Bash / Terminal</option>
-//                                             <option value="markdown">Markdown</option>
-//                                         </select>
-//                                     </div>
-//                                     <div className="lfm-fg">
-//                                         <label>Code *</label>
-//                                         <textarea
-//                                             className="lfm-input"
-//                                             rows={10}
-//                                             style={{
-//                                                 fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-//                                                 fontSize: '0.85rem',
-//                                                 background: '#0d1117',
-//                                                 color: '#e6edf3',
-//                                                 border: '1px solid #30363d',
-//                                                 padding: '12px',
-//                                                 borderRadius: '6px',
-//                                                 lineHeight: 1.4,
-//                                                 whiteSpace: 'pre',
-//                                                 overflowWrap: 'normal',
-//                                                 overflowX: 'auto'
-//                                             }}
-//                                             value={snippetCode}
-//                                             onChange={e => setSnippetCode(e.target.value)}
-//                                             placeholder="Paste your snippet here (e.g. <p>hello</p>)..."
-//                                             required
-//                                         />
-//                                     </div>
-//                                     <div className="lfm-fg">
-//                                         <label>Message / Question (Optional)</label>
-//                                         <input
-//                                             type="text"
-//                                             className="lfm-input"
-//                                             value={snippetComment}
-//                                             onChange={e => setSnippetComment(e.target.value)}
-//                                             placeholder="Add context or questions about this snippet..."
-//                                         />
-//                                     </div>
-//                                 </div>
-//                                 <div className="lfm-footer">
-//                                     <button type="button" onClick={() => setShowSnippetModal(false)} className="lfm-btn lfm-btn--ghost">Cancel</button>
-//                                     <button type="submit" disabled={isSending || !snippetCode.trim()} className="lfm-btn lfm-btn--primary">
-//                                         {isSending ? <Loader2 className="lfm-spin" size={13} /> : <><Send size={13} /> Post Snippet</>}
-//                                     </button>
-//                                 </div>
-//                             </form>
-//                         </div>
-//                     </div>,
-//                     document.body
-//                 )}
-
-//                 {/* SIDEBAR */}
-//                 <div style={{ width: '250px', background: '#f8fafc', borderRight: '1px solid #cbd5e1', display: 'flex', flexDirection: 'column', flexShrink: 0, height: '100%', overflow: 'hidden' }}>
-//                     <div style={{ flex: 1, overflowY: 'auto', padding: '16px 12px' }}>
-//                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 8px 12px 8px' }}>
-//                             <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>Channels</span>
-//                             <button onClick={() => setShowCreateModal(true)} style={{ background: 'transparent', border: 'none', color: 'var(--mlab-green)', cursor: 'pointer', display: 'flex', alignItems: 'center' }} title="New Channel">
-//                                 <Plus size={16} />
-//                             </button>
-//                         </div>
-
-//                         {channels.length === 0 ? (
-//                             hasInitiallyLoadedChannels ? (
-//                                 <div style={{ padding: '12px 8px', fontSize: '0.75rem', color: '#94a3b8', textAlign: 'center', fontStyle: 'italic' }}>
-//                                     No channels available.
-//                                 </div>
-//                             ) : (
-//                                 // Skeleton placeholders preserve sidebar height so the
-//                                 // panel does not collapse during first load.
-//                                 <div style={{ display: 'flex', flexDirection: 'column' }}>
-//                                     {Array.from({ length: 5 }).map((_, i) => (
-//                                         <ChannelSkeletonItem key={`ch-skel-${i}`} />
-//                                     ))}
-//                                 </div>
-//                             )
-//                         ) : (
-//                             <div className="mlab-fade-in" style={{ display: 'flex', flexDirection: 'column' }}>
-//                                 {channels.map(channel => (
-//                                     <button
-//                                         key={channel.id}
-//                                         onClick={() => setActiveChannel(channel.id)}
-//                                         style={{
-//                                             width: '100%',
-//                                             display: 'flex',
-//                                             alignItems: 'center',
-//                                             gap: '8px',
-//                                             padding: '10px 12px',
-//                                             background: activeChannel === channel.id ? 'var(--mlab-blue)' : 'transparent',
-//                                             color: activeChannel === channel.id ? '#ffffff' : '#475569',
-//                                             border: 'none',
-//                                             borderRadius: '6px',
-//                                             cursor: 'pointer',
-//                                             textAlign: 'left',
-//                                             fontSize: '0.85rem',
-//                                             fontWeight: activeChannel === channel.id ? 700 : 500,
-//                                             transition: 'all 0.15s ease',
-//                                             marginBottom: '4px'
-//                                         }}
-//                                         onMouseEnter={(e) => {
-//                                             if (activeChannel !== channel.id) {
-//                                                 e.currentTarget.style.background = '#e2e8f0';
-//                                             }
-//                                         }}
-//                                         onMouseLeave={(e) => {
-//                                             if (activeChannel !== channel.id) {
-//                                                 e.currentTarget.style.background = 'transparent';
-//                                             }
-//                                         }}
-//                                     >
-//                                         {channel.isPrivate ? (
-//                                             <Lock size={15} style={{ opacity: activeChannel === channel.id ? 1 : 0.6, flexShrink: 0 }} />
-//                                         ) : (
-//                                             <Hash size={16} style={{ opacity: activeChannel === channel.id ? 1 : 0.6, flexShrink: 0 }} />
-//                                         )}
-//                                         <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flex: 1 }}>{channel.name}</span>
-
-//                                         {/* SIDEBAR UNREAD BADGE */}
-//                                         {(() => {
-//                                             // Active channel is currently being read, never show an unread count on it
-//                                             if (activeChannel === channel.id) return null;
-
-//                                             const channelLastRead = getLastReadTimestamp(channel.id);
-//                                             const count = allCohortMessages.filter(m => m.channelId === channel.id && m.senderId !== user.uid && getMsgTimeMs(m) > channelLastRead).length;
-//                                             return count > 0 ? (
-//                                                 <span style={{ background: '#ef4444', color: '#ffffff', fontSize: '0.65rem', fontWeight: 800, padding: '1px 6px', borderRadius: '10px' }}>
-//                                                     {count}
-//                                                 </span>
-//                                             ) : null;
-//                                         })()}
-//                                     </button>
-//                                 ))}
-//                             </div>
-//                         )}
-
-//                         {/* DIRECT MESSAGES SECTION */}
-//                         <div style={{ marginTop: '20px', borderTop: '1px solid #e2e8f0', paddingTop: '16px' }}>
-//                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 8px 8px 8px' }}>
-//                                 <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
-//                                     Direct Messages
-//                                 </span>
-//                             </div>
-
-//                             {(() => {
-//                                 // Compliance Rule: Learners cannot DM Moderators
-//                                 const isLearner = user.role?.toLowerCase() === 'learner';
-//                                 const dmList = [...cohortStaff, ...cohortUsers]
-//                                     .filter(u => u.uid !== user.uid)
-//                                     .filter(u => !(isLearner && u.role?.toLowerCase() === 'moderator'));
-
-//                                 if (dmList.length === 0) {
-//                                     if (!hasInitiallyLoadedCohortUsers) {
-//                                         // Cohort roster is still resolving - show stable skeletons
-//                                         return (
-//                                             <div style={{ display: 'flex', flexDirection: 'column' }}>
-//                                                 {Array.from({ length: 4 }).map((_, i) => (
-//                                                     <DmSkeletonItem key={`dm-skel-${i}`} />
-//                                                 ))}
-//                                             </div>
-//                                         );
-//                                     }
-//                                     return (
-//                                         <div style={{ padding: '8px', fontSize: '0.72rem', color: '#94a3b8', fontStyle: 'italic' }}>
-//                                             No members available.
-//                                         </div>
-//                                     );
-//                                 }
-
-//                                 return dmList.map(member => {
-//                                     const dmId = getDmChannelId(member.uid);
-//                                     const isSelected = activeChannel === dmId;
-//                                     const channelLastRead = getLastReadTimestamp(dmId);
-//                                     const unreadCount = allCohortMessages.filter(
-//                                         m => m.channelId === dmId && m.senderId !== user.uid && getMsgTimeMs(m) > channelLastRead
-//                                     ).length;
-
-//                                     return (
-//                                         <button
-//                                             key={member.uid}
-//                                             onClick={() => openDirectMessage(member)}
-//                                             style={{
-//                                                 width: '100%',
-//                                                 display: 'flex',
-//                                                 alignItems: 'center',
-//                                                 gap: '8px',
-//                                                 padding: '8px 10px',
-//                                                 background: isSelected ? 'var(--mlab-blue)' : 'transparent',
-//                                                 color: isSelected ? '#ffffff' : '#475569',
-//                                                 border: 'none',
-//                                                 borderRadius: '6px',
-//                                                 cursor: 'pointer',
-//                                                 textAlign: 'left',
-//                                                 fontSize: '0.8rem',
-//                                                 fontWeight: isSelected ? 700 : 500,
-//                                                 marginBottom: '2px',
-//                                                 transition: 'background 0.15s ease'
-//                                             }}
-//                                             onMouseEnter={e => {
-//                                                 if (!isSelected) e.currentTarget.style.background = '#e2e8f0';
-//                                             }}
-//                                             onMouseLeave={e => {
-//                                                 if (!isSelected) e.currentTarget.style.background = 'transparent';
-//                                             }}
-//                                         >
-//                                             <div style={{ position: 'relative', flexShrink: 0 }}>
-//                                                 <div style={{
-//                                                     width: '24px',
-//                                                     height: '24px',
-//                                                     borderRadius: '50%',
-//                                                     background: isSelected ? 'rgba(255,255,255,0.2)' : '#e2e8f0',
-//                                                     color: isSelected ? '#ffffff' : '#073f4e',
-//                                                     display: 'flex',
-//                                                     alignItems: 'center',
-//                                                     justifyContent: 'center',
-//                                                     fontSize: '0.65rem',
-//                                                     fontWeight: 800
-//                                                 }}>
-//                                                     {member.fullName.substring(0, 2).toUpperCase()}
-//                                                 </div>
-//                                                 {/* Status Dot */}
-//                                                 <span style={{
-//                                                     position: 'absolute',
-//                                                     bottom: '-1px',
-//                                                     right: '-1px',
-//                                                     width: '8px',
-//                                                     height: '8px',
-//                                                     borderRadius: '50%',
-//                                                     background: onlineUserIds.has(member.uid) ? '#22c55e' : '#94a3b8',
-//                                                     border: `1.5px solid ${isSelected ? 'var(--mlab-blue)' : '#f8fafc'}`
-//                                                 }} />
-//                                             </div>
-//                                             <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-//                                                 <span>{member.fullName}</span>
-//                                             </div>
-//                                             {unreadCount > 0 && (
-//                                                 <span style={{ background: '#ef4444', color: '#ffffff', fontSize: '0.65rem', fontWeight: 800, padding: '1px 6px', borderRadius: '10px' }}>
-//                                                     {unreadCount}
-//                                                 </span>
-//                                             )}
-//                                         </button>
-//                                     );
-//                                 });
-//                             })()}
-//                         </div>
-//                     </div>
-//                 </div>
-
-//                 {/* CHAT AREA */}
-//                 <div style={{ flex: 1, display: 'flex', flexDirection: 'column', background: '#ffffff', minWidth: 0 }}>
-
-//                     {/* HEADER */}
-//                     <div style={{ padding: '16px 24px', borderBottom: '1px solid #cbd5e1', display: 'flex', alignItems: 'center', gap: '10px', background: '#ffffff', height: '65px', flexShrink: 0 }}>
-//                         {activeChannel.startsWith('dm_') ? (
-//                             <>
-//                                 <div style={{ position: 'relative' }}>
-//                                     <div style={{
-//                                         width: '34px',
-//                                         height: '34px',
-//                                         borderRadius: '50%',
-//                                         background: 'var(--mlab-blue)',
-//                                         color: '#ffffff',
-//                                         display: 'flex',
-//                                         alignItems: 'center',
-//                                         justifyContent: 'center',
-//                                         fontWeight: 800,
-//                                         fontSize: '0.8rem'
-//                                     }}>
-//                                         {(activeDmUser?.fullName || activeChannelData?.name || 'DM').substring(0, 2).toUpperCase()}
-//                                     </div>
-//                                     <span style={{
-//                                         position: 'absolute',
-//                                         bottom: '0',
-//                                         right: '0',
-//                                         width: '9px',
-//                                         height: '9px',
-//                                         borderRadius: '50%',
-//                                         background: activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid) ? '#22c55e' : '#94a3b8',
-//                                         border: '2px solid #ffffff'
-//                                     }} />
-//                                 </div>
-//                                 <div>
-//                                     <h2 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 800, color: 'var(--mlab-blue)' }}>
-//                                         {activeDmUser?.fullName || activeChannelData?.name || 'Direct Message'}
-//                                     </h2>
-//                                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-//                                         <span style={{
-//                                             width: '6px',
-//                                             height: '6px',
-//                                             borderRadius: '50%',
-//                                             background: activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid) ? '#22c55e' : '#94a3b8'
-//                                         }} />
-//                                         <span style={{ fontSize: '0.68rem', fontWeight: 600, color: activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid) ? '#15803d' : '#64748b' }}>
-//                                             {activeDmUser?.uid && onlineUserIds.has(activeDmUser.uid) ? 'Online' : 'Offline'}
-//                                         </span>
-//                                         {activeDmUser?.role && (
-//                                             <>
-//                                                 <span style={{ color: '#cbd5e1' }}>•</span>
-//                                                 <span style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'capitalize' }}>
-//                                                     {activeDmUser.role}
-//                                                 </span>
-//                                             </>
-//                                         )}
-//                                     </div>
-//                                 </div>
-//                             </>
-//                         ) : activeChannelData ? (
-//                             <>
-//                                 {activeChannelData.isPrivate ? <Lock color="var(--mlab-blue)" size={20} /> : <Hash color="var(--mlab-blue)" size={22} />}
-//                                 <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)' }}>
-//                                     {activeChannelData.name}
-//                                 </h2>
-//                                 {activeChannelData.isPrivate && (
-//                                     <span style={{ marginLeft: '8px', fontSize: '0.65rem', background: '#f1f5f9', color: '#64748b', padding: '3px 8px', borderRadius: '12px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-//                                         Private Group
-//                                     </span>
-//                                 )}
-
-//                                 {/* ADD MEMBERS BUTTON */}
-//                                 {activeChannelData.isPrivate && (
-//                                     <button
-//                                         onClick={() => setShowManageMembersModal(true)}
-//                                         style={{ marginLeft: 'auto', background: '#e0f2fe', color: '#0284c7', border: '1px solid #bae6fd', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', fontWeight: 700 }}
-//                                     >
-//                                         <Users size={14} /> Add / Manage Members
-//                                     </button>
-//                                 )}
-//                             </>
-//                         ) : (
-//                             <div style={{ color: '#94a3b8', fontSize: '0.9rem', fontStyle: 'italic' }}>Select or create a channel</div>
-//                         )}
-//                     </div>
-
-//                     {/* ENHANCED MANAGE MEMBERS MODAL */}
-//                     {showManageMembersModal && activeChannelData && createPortal(
-//                         <div className="lfm-overlay" onClick={() => { setShowManageMembersModal(false); setMemberSearchQuery(''); }} style={{ zIndex: 99999 }}>
-//                             <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '520px', padding: 0, overflow: 'hidden' }}>
-
-//                                 {/* MODAL HEADER */}
-//                                 <div className="lfm-header" style={{ padding: '16px 20px' }}>
-//                                     <div>
-//                                         <h2 className="lfm-header__title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                             <Users size={18} /> Manage Channel Members
-//                                         </h2>
-//                                         <span style={{ fontSize: '0.72rem', color: 'rgba(255,255,255,0.7)', marginTop: '2px', display: 'block' }}>
-//                                             #{activeChannelData.name} • Private Group
-//                                         </span>
-//                                     </div>
-//                                     <button className="lfm-close-btn" type="button" onClick={() => { setShowManageMembersModal(false); setMemberSearchQuery(''); }}>
-//                                         <X size={20} />
-//                                     </button>
-//                                 </div>
-
-//                                 {/* SEARCH BAR & FILTER TABS */}
-//                                 <div style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-//                                     <div style={{ display: 'flex', alignItems: 'center', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '0 12px' }}>
-//                                         <Search size={15} color="#94a3b8" />
-//                                         <input
-//                                             type="text"
-//                                             placeholder="Search by learner name..."
-//                                             value={memberSearchQuery}
-//                                             onChange={e => setMemberSearchQuery(e.target.value)}
-//                                             style={{ flex: 1, border: 'none', outline: 'none', background: 'transparent', padding: '8px 10px', fontSize: '0.85rem', color: '#0f172a' }}
-//                                         />
-//                                         {memberSearchQuery && (
-//                                             <button onClick={() => setMemberSearchQuery('')} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}>
-//                                                 <X size={14} />
-//                                             </button>
-//                                         )}
-//                                     </div>
-
-//                                     {(() => {
-//                                         const channelMembers = activeChannelData.members || [];
-//                                         const inChannelCount = cohortUsers.filter(u => channelMembers.includes(u.uid)).length;
-//                                         const availableCount = cohortUsers.filter(u => !channelMembers.includes(u.uid)).length;
-
-//                                         return (
-//                                             <div style={{ display: 'flex', gap: '6px' }}>
-//                                                 <button
-//                                                     type="button"
-//                                                     onClick={() => setMemberFilterTab('all')}
-//                                                     style={{
-//                                                         background: memberFilterTab === 'all' ? 'var(--mlab-blue)' : '#ffffff',
-//                                                         color: memberFilterTab === 'all' ? '#ffffff' : '#64748b',
-//                                                         border: '1px solid #cbd5e1',
-//                                                         padding: '4px 10px',
-//                                                         borderRadius: '4px',
-//                                                         fontSize: '0.72rem',
-//                                                         fontWeight: 700,
-//                                                         cursor: 'pointer'
-//                                                     }}
-//                                                 >
-//                                                     All ({cohortUsers.length})
-//                                                 </button>
-//                                                 <button
-//                                                     type="button"
-//                                                     onClick={() => setMemberFilterTab('in_channel')}
-//                                                     style={{
-//                                                         background: memberFilterTab === 'in_channel' ? 'var(--mlab-blue)' : '#ffffff',
-//                                                         color: memberFilterTab === 'in_channel' ? '#ffffff' : '#64748b',
-//                                                         border: '1px solid #cbd5e1',
-//                                                         padding: '4px 10px',
-//                                                         borderRadius: '4px',
-//                                                         fontSize: '0.72rem',
-//                                                         fontWeight: 700,
-//                                                         cursor: 'pointer'
-//                                                     }}
-//                                                 >
-//                                                     In Channel ({inChannelCount})
-//                                                 </button>
-//                                                 <button
-//                                                     type="button"
-//                                                     onClick={() => setMemberFilterTab('available')}
-//                                                     style={{
-//                                                         background: memberFilterTab === 'available' ? 'var(--mlab-blue)' : '#ffffff',
-//                                                         color: memberFilterTab === 'available' ? '#ffffff' : '#64748b',
-//                                                         border: '1px solid #cbd5e1',
-//                                                         padding: '4px 10px',
-//                                                         borderRadius: '4px',
-//                                                         fontSize: '0.72rem',
-//                                                         fontWeight: 700,
-//                                                         cursor: 'pointer'
-//                                                     }}
-//                                                 >
-//                                                     Available to Add ({availableCount})
-//                                                 </button>
-//                                             </div>
-//                                         );
-//                                     })()}
-//                                 </div>
-
-//                                 {/* MEMBERS LIST BODY */}
-//                                 <div className="lfm-body" style={{ maxHeight: '380px', overflowY: 'auto', padding: '16px 20px' }}>
-//                                     {isLoadingCohortUsers ? (
-//                                         // Skeleton member rows preserve modal body height so the
-//                                         // surrounding panel does not jump while users resolve.
-//                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-//                                             {Array.from({ length: 5 }).map((_, i) => (
-//                                                 <MemberRowSkeleton key={`member-skel-${i}`} />
-//                                             ))}
-//                                         </div>
-//                                     ) : (() => {
-//                                         const channelMembers = activeChannelData.members || [];
-//                                         const searchLower = memberSearchQuery.toLowerCase().trim();
-
-//                                         const filtered = cohortUsers.filter(u => {
-//                                             const matchesSearch = !searchLower || u.fullName.toLowerCase().includes(searchLower);
-//                                             const isMember = channelMembers.includes(u.uid);
-
-//                                             if (!matchesSearch) return false;
-//                                             if (memberFilterTab === 'in_channel') return isMember;
-//                                             if (memberFilterTab === 'available') return !isMember;
-//                                             return true;
-//                                         });
-
-//                                         if (filtered.length === 0) {
-//                                             return (
-//                                                 <div style={{ padding: '36px 0', textAlign: 'center', color: '#94a3b8' }}>
-//                                                     <Users size={32} style={{ margin: '0 auto 8px', opacity: 0.4 }} />
-//                                                     <p style={{ margin: 0, fontSize: '0.85rem', fontWeight: 600 }}>
-//                                                         {memberSearchQuery ? `No learners matching "${memberSearchQuery}"` : 'No learners found for this tab.'}
-//                                                     </p>
-//                                                 </div>
-//                                             );
-//                                         }
-
-//                                         return (
-//                                             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-//                                                 {filtered.map(u => {
-//                                                     const isMember = channelMembers.includes(u.uid);
-//                                                     const isMutating = updatingMemberId === u.uid;
-
-//                                                     return (
-//                                                         <div
-//                                                             key={u.uid}
-//                                                             style={{
-//                                                                 display: 'flex',
-//                                                                 justifyContent: 'space-between',
-//                                                                 alignItems: 'center',
-//                                                                 padding: '10px 14px',
-//                                                                 background: isMember ? '#f8fafc' : '#ffffff',
-//                                                                 borderRadius: '6px',
-//                                                                 border: isMember ? '1px solid #cbd5e1' : '1px solid #e2e8f0',
-//                                                                 boxShadow: '0 1px 2px rgba(0,0,0,0.02)'
-//                                                             }}
-//                                                         >
-//                                                             {/* Learner Info */}
-//                                                             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-//                                                                 <div style={{
-//                                                                     width: '32px',
-//                                                                     height: '32px',
-//                                                                     borderRadius: '50%',
-//                                                                     background: isMember ? 'var(--mlab-light-blue, #e0f2fe)' : '#f1f5f9',
-//                                                                     color: isMember ? 'var(--mlab-blue)' : '#64748b',
-//                                                                     display: 'flex',
-//                                                                     alignItems: 'center',
-//                                                                     justifyContent: 'center',
-//                                                                     fontSize: '0.75rem',
-//                                                                     fontWeight: 700,
-//                                                                     flexShrink: 0
-//                                                                 }}>
-//                                                                     {u.fullName.substring(0, 2).toUpperCase()}
-//                                                                 </div>
-//                                                                 <div style={{ display: 'flex', flexDirection: 'column' }}>
-//                                                                     <span style={{ fontSize: '0.85rem', fontWeight: 700, color: '#1e293b' }}>
-//                                                                         {u.fullName}
-//                                                                     </span>
-//                                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-//                                                                         <span style={{ fontSize: '0.65rem', color: '#64748b', textTransform: 'capitalize' }}>
-//                                                                             {u.role}
-//                                                                         </span>
-//                                                                         <span style={{ width: '3px', height: '3px', background: '#cbd5e1', borderRadius: '50%' }} />
-//                                                                         <span style={{ fontSize: '0.65rem', fontWeight: 600, color: isMember ? '#15803d' : '#94a3b8' }}>
-//                                                                             {isMember ? 'In Channel' : 'Not added'}
-//                                                                         </span>
-//                                                                     </div>
-//                                                                 </div>
-//                                                             </div>
-
-//                                                             {/* Action Button */}
-//                                                             <button
-//                                                                 type="button"
-//                                                                 disabled={isMutating}
-//                                                                 onClick={() => toggleMember(u.uid, isMember)}
-//                                                                 style={{
-//                                                                     background: isMember ? '#fee2e2' : '#f0fdf4',
-//                                                                     color: isMember ? '#b91c1c' : '#16a34a',
-//                                                                     border: isMember ? '1px solid #fecaca' : '1px solid #bbf7d0',
-//                                                                     padding: '6px 12px',
-//                                                                     borderRadius: '5px',
-//                                                                     fontSize: '0.72rem',
-//                                                                     fontWeight: 700,
-//                                                                     cursor: isMutating ? 'not-allowed' : 'pointer',
-//                                                                     display: 'flex',
-//                                                                     alignItems: 'center',
-//                                                                     gap: '5px',
-//                                                                     minWidth: '82px',
-//                                                                     justifyContent: 'center',
-//                                                                     transition: 'all 0.15s ease'
-//                                                                 }}
-//                                                             >
-//                                                                 {isMutating ? (
-//                                                                     <Loader2 size={13} className="lfm-spin" />
-//                                                                 ) : isMember ? (
-//                                                                     <><UserMinus size={13} /> Remove</>
-//                                                                 ) : (
-//                                                                     <><UserPlus size={13} /> Add</>
-//                                                                 )}
-//                                                             </button>
-//                                                         </div>
-//                                                     );
-//                                                 })}
-//                                             </div>
-//                                         );
-//                                     })()}
-//                                 </div>
-
-//                                 {/* MODAL FOOTER */}
-//                                 <div className="lfm-footer" style={{ borderTop: '1px solid #e2e8f0', background: '#f8fafc', padding: '12px 20px', justifyContent: 'flex-end' }}>
-//                                     <button
-//                                         type="button"
-//                                         onClick={() => { setShowManageMembersModal(false); setMemberSearchQuery(''); }}
-//                                         className="lfm-btn lfm-btn--ghost"
-//                                         style={{ fontSize: '0.8rem', padding: '6px 14px' }}
-//                                     >
-//                                         Done
-//                                     </button>
-//                                 </div>
-//                             </div>
-//                         </div>,
-//                         document.body
-//                     )}
-
-//                     {/* MESSAGES FEED WRAPPER WITH FLOATING BADGES */}
-//                     <div style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column', minHeight: '420px' }}>
-
-//                         {/* FLOATING BADGE: UNREAD MESSAGES ABOVE */}
-//                         {unreadAboveCount > 0 && (
-//                             <div
-//                                 onClick={scrollToFirstUnread}
-//                                 style={{
-//                                     position: 'absolute',
-//                                     top: '14px',
-//                                     left: '50%',
-//                                     transform: 'translateX(-50%)',
-//                                     zIndex: 30,
-//                                     background: 'var(--mlab-blue)',
-//                                     color: '#ffffff',
-//                                     padding: '6px 14px',
-//                                     borderRadius: '20px',
-//                                     boxShadow: '0 4px 12px rgba(7, 63, 78, 0.25)',
-//                                     display: 'flex',
-//                                     alignItems: 'center',
-//                                     gap: '6px',
-//                                     cursor: 'pointer',
-//                                     fontSize: '0.75rem',
-//                                     fontWeight: 800,
-//                                     transition: 'transform 0.15s ease'
-//                                 }}
-//                             >
-//                                 <ChevronUp size={15} />
-//                                 <span>{unreadAboveCount} unread message{unreadAboveCount > 1 ? 's' : ''} above</span>
-//                             </div>
-//                         )}
-
-//                         {/* FLOATING BADGE: NEW MESSAGES BELOW */}
-//                         {unreadBelowCount > 0 && (
-//                             <div
-//                                 onClick={() => scrollToBottom(true)}
-//                                 style={{
-//                                     position: 'absolute',
-//                                     bottom: '14px',
-//                                     left: '50%',
-//                                     transform: 'translateX(-50%)',
-//                                     zIndex: 30,
-//                                     background: '#10b981',
-//                                     color: '#ffffff',
-//                                     padding: '6px 14px',
-//                                     borderRadius: '20px',
-//                                     boxShadow: '0 4px 12px rgba(16, 185, 129, 0.3)',
-//                                     display: 'flex',
-//                                     alignItems: 'center',
-//                                     gap: '6px',
-//                                     cursor: 'pointer',
-//                                     fontSize: '0.75rem',
-//                                     fontWeight: 800,
-//                                     transition: 'transform 0.15s ease'
-//                                 }}
-//                             >
-//                                 <ChevronDown size={15} />
-//                                 <span>{unreadBelowCount} new message{unreadBelowCount > 1 ? 's' : ''} below</span>
-//                             </div>
-//                         )}
-
-//                         <div
-//                             ref={feedContainerRef}
-//                             onScroll={updateUnreadScrollPositions}
-//                             style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px', minHeight: 0 }}
-//                         >
-//                             {!activeChannel ? (
-//                                 <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', height: '100%', color: '#cbd5e1', gap: '16px' }}>
-//                                     <MessageSquare opacity={0.5} size={48} />
-//                                     <p style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: '#94a3b8' }}>Select a channel from the sidebar to begin.</p>
-//                                 </div>
-//                             ) : isLoadingFeed ? (
-//                                 // Skeleton message rows preserve the feed's vertical footprint
-//                                 // so the composer / header / sidebar do NOT shift while the
-//                                 // channel's first batch of messages arrives from Firestore.
-//                                 <div className="mlab-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px', padding: '4px 0', minHeight: '420px' }}>
-//                                     {Array.from({ length: 6 }).map((_, i) => (
-//                                         <MessageSkeletonRow
-//                                             key={`msg-skel-${i}`}
-//                                             isOwn={i % 3 === 1}
-//                                             widthVariance={0.7 + ((i * 37) % 60) / 100}
-//                                         />
-//                                     ))}
-//                                 </div>
-//                             ) : messages.length === 0 ? (
-//                                 <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', height: '100%', color: '#94a3b8', gap: '16px' }}>
-//                                     <div style={{ background: '#f1f5f9', padding: '20px', borderRadius: '50%' }}>
-//                                         <MessageSquare color="#cbd5e1" size={32} />
-//                                     </div>
-//                                     <p style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: '#64748b' }}>
-//                                         Welcome to {activeDmUser?.fullName ? activeDmUser.fullName : activeChannelData?.isPrivate ? 'this private group' : `#${activeChannelData?.name || 'chat'}`}!
-//                                     </p>
-//                                     <span style={{ fontSize: '0.85rem' }}>Be the first to start the conversation.</span>
-//                                 </div>
-//                             ) : (
-//                                 <div className="mlab-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-//                                     {messages.map((msg, idx) => {
-//                                         const isOwnMessage = msg.senderId === user.uid;
-//                                         const showUnreadDivider = initialUnreadId !== null && msg.id === initialUnreadId;
-
-//                                         return (
-//                                             <React.Fragment key={msg.id}>
-//                                                 {/* STABLE UNREAD DIVIDER LINE */}
-//                                                 {showUnreadDivider && (
-//                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '12px 0' }}>
-//                                                         <div style={{ flex: 1, height: '1px', background: '#f87171' }} />
-//                                                         <span style={{ fontSize: '0.65rem', fontWeight: 800, color: '#dc2626', background: '#fef2f2', border: '1px solid #fecaca', padding: '3px 10px', borderRadius: '12px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-//                                                             New Messages
-//                                                         </span>
-//                                                         <div style={{ flex: 1, height: '1px', background: '#f87171' }} />
-//                                                     </div>
-//                                                 )}
-
-//                                                 <div
-//                                                     ref={(el) => {
-//                                                         if (el) messageElementsRef.current.set(msg.id, el);
-//                                                         else messageElementsRef.current.delete(msg.id);
-//                                                     }}
-//                                                     data-msg-id={msg.id}
-//                                                     style={{ display: 'flex', gap: '14px', flexDirection: isOwnMessage ? 'row-reverse' : 'row', alignItems: 'flex-end', position: 'relative' }}
-//                                                     onMouseEnter={() => setHoveredMsgId(msg.id)}
-//                                                     onMouseLeave={() => setHoveredMsgId(null)}
-//                                                 >
-//                                                     {/* Hover Actions Menu */}
-//                                                     {hoveredMsgId === msg.id && (
-//                                                         <div style={{
-//                                                             position: 'absolute',
-//                                                             top: '-15px',
-//                                                             [isOwnMessage ? 'right' : 'left']: '45px',
-//                                                             background: '#ffffff',
-//                                                             border: '1px solid #cbd5e1',
-//                                                             borderRadius: '6px',
-//                                                             boxShadow: '0 4px 6px -1px rgba(0,0,0,0.1)',
-//                                                             display: 'flex',
-//                                                             alignItems: 'center',
-//                                                             gap: '2px',
-//                                                             padding: '2px',
-//                                                             zIndex: 10
-//                                                         }}>
-//                                                             {['👍', '❤️', '🔥', '😂'].map(emoji => (
-//                                                                 <button key={emoji} onClick={() => toggleReaction(msg.id, emoji)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '1.1rem', padding: '4px', borderRadius: '4px', transition: 'background 0.2s' }} onMouseEnter={e => e.currentTarget.style.background = '#f1f5f9'} onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
-//                                                                     {emoji}
-//                                                                 </button>
-//                                                             ))}
-//                                                             <div style={{ width: '1px', height: '16px', background: '#cbd5e1', margin: '0 4px' }} />
-//                                                             <button onClick={() => setReplyingTo(msg)} title="Reply" style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b', padding: '4px', display: 'flex', borderRadius: '4px' }} onMouseEnter={e => e.currentTarget.style.background = '#f1f5f9'} onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
-//                                                                 <CornerUpLeft size={16} />
-//                                                             </button>
-//                                                             <button onClick={() => { setForwardingMsg(msg); setShowForwardModal(true); }} title="Forward" style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b', padding: '4px', display: 'flex', borderRadius: '4px' }} onMouseEnter={e => e.currentTarget.style.background = '#f1f5f9'} onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
-//                                                                 <Share2 size={16} />
-//                                                             </button>
-//                                                         </div>
-//                                                     )}
-
-//                                                     {/* Muted Circular Avatar */}
-//                                                     <div style={{
-//                                                         width: '32px',
-//                                                         height: '32px',
-//                                                         borderRadius: '50%',
-//                                                         background: '#F5EFE6',
-//                                                         color: '#78716C',
-//                                                         border: '1px solid #E8DFD3',
-//                                                         display: 'flex',
-//                                                         alignItems: 'center',
-//                                                         justifyContent: 'center',
-//                                                         fontSize: '0.75rem',
-//                                                         fontWeight: 600,
-//                                                         flexShrink: 0
-//                                                     }}>
-//                                                         {msg.senderName.substring(0, 2).toUpperCase()}
-//                                                     </div>
-
-//                                                     <div style={{ display: 'flex', flexDirection: 'column', maxWidth: '82%', alignItems: isOwnMessage ? 'flex-end' : 'flex-start' }}>
-//                                                         {/* Header Bar */}
-//                                                         <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '6px', justifyContent: isOwnMessage ? 'flex-end' : 'flex-start', width: '100%' }}>
-//                                                             <span style={{ fontSize: '0.8rem', fontWeight: 800, color: '#1e293b' }}>{isOwnMessage ? 'You' : msg.senderName}</span>
-//                                                             {!isOwnMessage && getRoleBadge(msg.senderRole)}
-//                                                             <span style={{ fontSize: '0.65rem', color: '#94a3b8', fontWeight: 600 }}>
-//                                                                 {msg.createdAt?.toDate ? moment(msg.createdAt.toDate()).format('HH:mm') : 'Sending...'}
-//                                                             </span>
-//                                                         </div>
-
-//                                                         {/* Forward / Reply Badges */}
-//                                                         {msg.forwardedFrom && (
-//                                                             <div style={{ fontSize: '0.68rem', fontStyle: 'italic', color: '#64748b', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-//                                                                 <Share2 size={10} /> Forwarded from #{msg.forwardedFrom.channelName}
-//                                                             </div>
-//                                                         )}
-
-//                                                         {/* Chat Bubble Body */}
-//                                                         <div style={{
-//                                                             background: isOwnMessage ? 'var(--mlab-blue)' : '#FAF7F2',
-//                                                             color: isOwnMessage ? '#ffffff' : '#292524',
-//                                                             padding: '12px 16px',
-//                                                             borderRadius: '14px',
-//                                                             borderBottomRightRadius: isOwnMessage ? '3px' : '14px',
-//                                                             borderBottomLeftRadius: isOwnMessage ? '14px' : '3px',
-//                                                             border: isOwnMessage ? '1px solid var(--mlab-blue)' : '1px solid #E8DFD3',
-//                                                             fontSize: '0.9rem',
-//                                                             lineHeight: 1.5,
-//                                                             boxShadow: isOwnMessage ? '0 2px 6px rgba(37,99,235,0.2)' : '0 1px 2px rgba(0,0,0,0.04)',
-//                                                             wordBreak: 'break-word',
-//                                                             overflowWrap: 'anywhere'
-//                                                         }}>
-//                                                             {msg.replyTo && (
-//                                                                 <div style={{
-//                                                                     borderLeft: '3px solid #38bdf8',
-//                                                                     padding: '6px 10px',
-//                                                                     marginBottom: '8px',
-//                                                                     background: isOwnMessage ? 'rgba(255,255,255,0.15)' : '#EDE4D6',
-//                                                                     borderRadius: '0 4px 4px 0',
-//                                                                     fontSize: '0.75rem'
-//                                                                 }}>
-//                                                                     <span style={{ fontWeight: 800, color: isOwnMessage ? '#38bdf8' : '#0284c7', display: 'block', marginBottom: '2px' }}>{msg.replyTo.senderName}</span>
-//                                                                     <span style={{ opacity: 0.85, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
-//                                                                         {msg.replyTo.text}
-//                                                                     </span>
-//                                                                 </div>
-//                                                             )}
-//                                                             {/* RENDER ATTACHMENTS WITH PREVIEW & DOWNLOAD */}
-//                                                             {/* INLINE EMBEDDED ATTACHMENT CARDS */}
-//                                                             {msg.attachments && msg.attachments.length > 0 && (
-//                                                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: msg.text ? '10px' : '0' }}>
-//                                                                     {msg.attachments.map((att, attIdx) => {
-//                                                                         const lowerName = att.name.toLowerCase();
-//                                                                         const isImage = att.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(lowerName);
-//                                                                         const isPdf = att.type === 'application/pdf' || lowerName.endsWith('.pdf');
-
-//                                                                         if (isImage) {
-//                                                                             return (
-//                                                                                 <div
-//                                                                                     key={attIdx}
-//                                                                                     onClick={() => setPreviewFile(att)}
-//                                                                                     style={{
-//                                                                                         position: 'relative',
-//                                                                                         borderRadius: '8px',
-//                                                                                         overflow: 'hidden',
-//                                                                                         border: isOwnMessage ? '1px solid rgba(255,255,255,0.2)' : '1px solid #cbd5e1',
-//                                                                                         cursor: 'pointer',
-//                                                                                         maxHeight: '220px',
-//                                                                                         maxWidth: '320px',
-//                                                                                         background: '#0f172a'
-//                                                                                     }}
-//                                                                                     title="Click to view full image"
-//                                                                                 >
-//                                                                                     <img
-//                                                                                         src={att.url}
-//                                                                                         alt={att.name}
-//                                                                                         style={{ width: '100%', height: '100%', maxHeight: '220px', objectFit: 'cover', display: 'block' }}
-//                                                                                     />
-//                                                                                     <div style={{
-//                                                                                         position: 'absolute',
-//                                                                                         bottom: '6px',
-//                                                                                         right: '6px',
-//                                                                                         background: 'rgba(0,0,0,0.65)',
-//                                                                                         color: '#ffffff',
-//                                                                                         borderRadius: '4px',
-//                                                                                         padding: '3px 7px',
-//                                                                                         display: 'flex',
-//                                                                                         alignItems: 'center',
-//                                                                                         gap: '4px',
-//                                                                                         fontSize: '0.65rem',
-//                                                                                         fontWeight: 700
-//                                                                                     }}>
-//                                                                                         <Eye size={11} /> View
-//                                                                                     </div>
-//                                                                                 </div>
-//                                                                             );
-//                                                                         }
-
-//                                                                         if (isPdf) {
-//                                                                             return (
-//                                                                                 <div
-//                                                                                     key={attIdx}
-//                                                                                     style={{
-//                                                                                         width: '260px',
-//                                                                                         borderRadius: '8px',
-//                                                                                         overflow: 'hidden',
-//                                                                                         border: isOwnMessage ? '1px solid rgba(255,255,255,0.3)' : '1px solid #cbd5e1',
-//                                                                                         background: isOwnMessage ? 'rgba(255,255,255,0.1)' : '#ffffff',
-//                                                                                         boxShadow: '0 2px 4px rgba(0,0,0,0.06)'
-//                                                                                     }}
-//                                                                                 >
-//                                                                                     {/* Mini Viewport */}
-//                                                                                     <div
-//                                                                                         onClick={() => setPreviewFile(att)}
-//                                                                                         style={{ height: '140px', overflow: 'hidden', position: 'relative', cursor: 'pointer', background: '#f8fafc' }}
-//                                                                                         title="Click to view PDF"
-//                                                                                     >
-//                                                                                         <iframe
-//                                                                                             src={`${att.url}#view=FitH&toolbar=0&navpanes=0&scrollbar=0`}
-//                                                                                             title={att.name}
-//                                                                                             style={{ width: '100%', height: '100%', border: 'none', pointerEvents: 'none' }}
-//                                                                                         />
-//                                                                                         <div style={{
-//                                                                                             position: 'absolute',
-//                                                                                             inset: 0,
-//                                                                                             background: 'rgba(7,63,78,0.15)',
-//                                                                                             display: 'flex',
-//                                                                                             alignItems: 'center',
-//                                                                                             justifyContent: 'center',
-//                                                                                             opacity: 0,
-//                                                                                             transition: 'opacity 0.2s ease'
-//                                                                                         }}
-//                                                                                             onMouseEnter={e => e.currentTarget.style.opacity = '1'}
-//                                                                                             onMouseLeave={e => e.currentTarget.style.opacity = '0'}
-//                                                                                         >
-//                                                                                             <span style={{ background: '#073f4e', color: '#ffffff', padding: '5px 10px', borderRadius: '4px', fontSize: '0.7rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '4px' }}>
-//                                                                                                 <Eye size={12} /> Expand PDF
-//                                                                                             </span>
-//                                                                                         </div>
-//                                                                                     </div>
-//                                                                                     {/* Footer bar */}
-//                                                                                     <div style={{ padding: '8px 10px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid rgba(0,0,0,0.08)' }}>
-//                                                                                         <div style={{ minWidth: 0, flex: 1, paddingRight: '8px' }}>
-//                                                                                             <span style={{ fontSize: '0.75rem', fontWeight: 700, display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-//                                                                                                 {att.name}
-//                                                                                             </span>
-//                                                                                             <span style={{ fontSize: '0.65rem', opacity: 0.75 }}>{formatBytes(att.size)}</span>
-//                                                                                         </div>
-//                                                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-//                                                                                             <button
-//                                                                                                 type="button"
-//                                                                                                 onClick={() => setPreviewFile(att)}
-//                                                                                                 style={{ background: 'transparent', border: 'none', color: isOwnMessage ? '#ffffff' : '#0284c7', cursor: 'pointer', padding: '4px' }}
-//                                                                                                 title="Full Screen"
-//                                                                                             >
-//                                                                                                 <Eye size={14} />
-//                                                                                             </button>
-//                                                                                             <a
-//                                                                                                 href={att.url}
-//                                                                                                 download={att.name}
-//                                                                                                 target="_blank"
-//                                                                                                 rel="noopener noreferrer"
-//                                                                                                 style={{ color: isOwnMessage ? '#ffffff' : '#0284c7', padding: '4px', display: 'flex' }}
-//                                                                                                 title="Download"
-//                                                                                             >
-//                                                                                                 <Download size={14} />
-//                                                                                             </a>
-//                                                                                         </div>
-//                                                                                     </div>
-//                                                                                 </div>
-//                                                                             );
-//                                                                         }
-
-//                                                                         // Generic Document Card
-//                                                                         return (
-//                                                                             <div key={attIdx} style={{
-//                                                                                 display: 'flex',
-//                                                                                 alignItems: 'center',
-//                                                                                 justifyContent: 'space-between',
-//                                                                                 gap: '12px',
-//                                                                                 background: isOwnMessage ? 'rgba(255,255,255,0.12)' : '#ffffff',
-//                                                                                 border: isOwnMessage ? '1px solid rgba(255,255,255,0.2)' : '1px solid #cbd5e1',
-//                                                                                 padding: '8px 12px',
-//                                                                                 borderRadius: '6px'
-//                                                                             }}>
-//                                                                                 <div
-//                                                                                     onClick={() => setPreviewFile(att)}
-//                                                                                     style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, cursor: 'pointer', flex: 1 }}
-//                                                                                     title="Click to view file"
-//                                                                                 >
-//                                                                                     <FileText size={18} color={isOwnMessage ? '#ffffff' : 'var(--mlab-blue)'} />
-//                                                                                     <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-//                                                                                         <span style={{ fontSize: '0.8rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '160px' }}>
-//                                                                                             {att.name}
-//                                                                                         </span>
-//                                                                                         <span style={{ fontSize: '0.65rem', opacity: 0.8 }}>
-//                                                                                             {formatBytes(att.size)}
-//                                                                                         </span>
-//                                                                                     </div>
-//                                                                                 </div>
-
-//                                                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-//                                                                                     <button
-//                                                                                         type="button"
-//                                                                                         onClick={() => setPreviewFile(att)}
-//                                                                                         style={{
-//                                                                                             background: isOwnMessage ? 'rgba(255,255,255,0.22)' : '#e0f2fe',
-//                                                                                             border: 'none',
-//                                                                                             color: isOwnMessage ? '#ffffff' : '#0284c7',
-//                                                                                             padding: '4px 8px',
-//                                                                                             borderRadius: '4px',
-//                                                                                             cursor: 'pointer',
-//                                                                                             display: 'flex',
-//                                                                                             alignItems: 'center',
-//                                                                                             gap: '4px',
-//                                                                                             fontSize: '0.7rem',
-//                                                                                             fontWeight: 700
-//                                                                                         }}
-//                                                                                     >
-//                                                                                         <Eye size={12} /> View
-//                                                                                     </button>
-
-//                                                                                     <a
-//                                                                                         href={att.url}
-//                                                                                         target="_blank"
-//                                                                                         download={att.name}
-//                                                                                         rel="noopener noreferrer"
-//                                                                                         style={{
-//                                                                                             color: isOwnMessage ? '#ffffff' : 'var(--mlab-blue)',
-//                                                                                             padding: '4px 6px',
-//                                                                                             display: 'flex',
-//                                                                                             alignItems: 'center'
-//                                                                                         }}
-//                                                                                     >
-//                                                                                         <Download size={14} />
-//                                                                                     </a>
-//                                                                                 </div>
-//                                                                             </div>
-//                                                                         );
-//                                                                     })}
-//                                                                 </div>
-//                                                             )}
-
-//                                                             <ReactMarkdown
-//                                                                 components={{
-//                                                                     code({ node, inline, className, children, ...props }: any) {
-//                                                                         const match = /language-(\w+)/.exec(className || '');
-//                                                                         const codeString = String(children).replace(/\n$/, '');
-
-//                                                                         if (!inline) {
-//                                                                             const language = match ? match[1] : 'markup';
-//                                                                             const uniqueBlockId = `${msg.id}_${language}_${codeString.slice(0, 10)}`;
-//                                                                             const isCopied = typeof copiedCodeId !== 'undefined' && copiedCodeId === uniqueBlockId;
-//                                                                             return (
-//                                                                                 <ChatCodeBlock
-//                                                                                     language={language}
-//                                                                                     codeString={codeString}
-//                                                                                     isCopied={isCopied}
-//                                                                                     onCopy={() => handleCopyCode(codeString, uniqueBlockId)}
-//                                                                                     onOpenModal={(code, lang, count) => setActiveCodeModal({ code, language: lang, lineCount: count })}
-//                                                                                 />
-//                                                                             );
-//                                                                         }
-
-//                                                                         return (
-//                                                                             <code
-//                                                                                 style={{
-//                                                                                     background: isOwnMessage ? 'rgba(255,255,255,0.2)' : '#EDE4D6',
-//                                                                                     color: isOwnMessage ? '#ffffff' : '#292524',
-//                                                                                     padding: '2px 6px',
-//                                                                                     borderRadius: '4px',
-//                                                                                     fontSize: '0.85em',
-//                                                                                     fontFamily: 'monospace'
-//                                                                                 }}
-//                                                                                 {...props}
-//                                                                             >
-//                                                                                 {children}
-//                                                                             </code>
-//                                                                         );
-//                                                                     },
-//                                                                     p({ children }: any) {
-//                                                                         return <p style={{ margin: '0 0 6px 0', padding: 0 }}>{children}</p>;
-//                                                                     },
-//                                                                     a({ href, children, ...props }: any) {
-//                                                                         // Highlight @ Mentions with a pill badge
-//                                                                         if (href === '#mention') {
-//                                                                             return (
-//                                                                                 <span style={{
-//                                                                                     display: 'inline-flex',
-//                                                                                     alignItems: 'center',
-//                                                                                     gap: '2px',
-//                                                                                     background: isOwnMessage ? 'rgba(255, 255, 255, 0.28)' : '#e0f2fe',
-//                                                                                     color: isOwnMessage ? '#ffffff' : '#0284c7',
-//                                                                                     border: isOwnMessage ? '1px solid rgba(255,255,255,0.45)' : '1px solid #bae6fd',
-//                                                                                     padding: '1px 7px',
-//                                                                                     borderRadius: '12px',
-//                                                                                     fontWeight: 800,
-//                                                                                     fontSize: '0.82em',
-//                                                                                     margin: '0 2px',
-//                                                                                     verticalAlign: 'middle',
-//                                                                                     boxShadow: '0 1px 2px rgba(0,0,0,0.04)'
-//                                                                                 }}>
-//                                                                                     <AtSign size={11} style={{ opacity: 0.85 }} />
-//                                                                                     <span>{String(children).replace(/^@/, '')}</span>
-//                                                                                 </span>
-//                                                                             );
-//                                                                         }
-//                                                                         return (
-//                                                                             <a href={href} target="_blank" rel="noopener noreferrer" style={{ color: isOwnMessage ? '#ffffff' : '#0284c7', textDecoration: 'underline' }} {...props}>
-//                                                                                 {children}
-//                                                                             </a>
-//                                                                         );
-//                                                                     }
-//                                                                 }}
-//                                                             >
-//                                                                 {formatChatText(msg.text, [...allMentionableUsers.map(u => u.fullName), user.fullName])}
-//                                                             </ReactMarkdown>
-
-//                                                             {/* RICH LINK PREVIEW CARDS */}
-//                                                             {(() => {
-//                                                                 const urls = extractUrls(msg.text);
-//                                                                 if (urls.length === 0) return null;
-//                                                                 return (
-//                                                                     <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-//                                                                         {urls.map((linkUrl, lIdx) => {
-//                                                                             let host = linkUrl;
-//                                                                             try { host = new URL(linkUrl).hostname; } catch { }
-//                                                                             return (
-//                                                                                 <a
-//                                                                                     key={lIdx}
-//                                                                                     href={linkUrl}
-//                                                                                     target="_blank"
-//                                                                                     rel="noopener noreferrer"
-//                                                                                     style={{
-//                                                                                         display: 'flex',
-//                                                                                         alignItems: 'center',
-//                                                                                         gap: '8px',
-//                                                                                         padding: '6px 10px',
-//                                                                                         background: isOwnMessage ? 'rgba(255,255,255,0.1)' : '#ffffff',
-//                                                                                         border: isOwnMessage ? '1px solid rgba(255,255,255,0.2)' : '1px solid #cbd5e1',
-//                                                                                         borderRadius: '4px',
-//                                                                                         textDecoration: 'none',
-//                                                                                         color: isOwnMessage ? '#ffffff' : '#0284c7',
-//                                                                                         fontSize: '0.75rem',
-//                                                                                         fontWeight: 600
-//                                                                                     }}
-//                                                                                 >
-//                                                                                     <ExternalLink size={13} style={{ flexShrink: 0 }} />
-//                                                                                     <span style={{ textDecoration: 'underline', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{host}</span>
-//                                                                                 </a>
-//                                                                             );
-//                                                                         })}
-//                                                                     </div>
-//                                                                 );
-//                                                             })()}
-//                                                         </div>
-
-//                                                         {/* Reactions Row */}
-//                                                         {msg.reactions && Object.entries(msg.reactions).some(([_, uids]) => uids.length > 0) && (
-//                                                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px', alignSelf: isOwnMessage ? 'flex-end' : 'flex-start' }}>
-//                                                                 {Object.entries(msg.reactions).map(([emoji, uids]) => {
-//                                                                     if (!uids || uids.length === 0) return null;
-//                                                                     const reacted = uids.includes(user.uid);
-//                                                                     return (
-//                                                                         <button
-//                                                                             key={emoji}
-//                                                                             type="button"
-//                                                                             onClick={() => toggleReaction(msg.id, emoji)}
-//                                                                             style={{
-//                                                                                 display: 'inline-flex',
-//                                                                                 alignItems: 'center',
-//                                                                                 gap: '4px',
-//                                                                                 padding: '2px 7px',
-//                                                                                 borderRadius: '12px',
-//                                                                                 fontSize: '0.75rem',
-//                                                                                 background: reacted ? '#e0f2fe' : '#f1f5f9',
-//                                                                                 border: reacted ? '1px solid #38bdf8' : '1px solid #cbd5e1',
-//                                                                                 cursor: 'pointer'
-//                                                                             }}
-//                                                                         >
-//                                                                             <span>{emoji}</span>
-//                                                                             <span style={{ fontWeight: 700, color: '#334155' }}>{uids.length}</span>
-//                                                                         </button>
-//                                                                     );
-//                                                                 })}
-//                                                             </div>
-//                                                         )}
-//                                                     </div>
-//                                                 </div>
-//                                             </React.Fragment>
-//                                         );
-//                                     })}
-//                                 </div>
-//                             )}
-//                             <div ref={messagesEndRef} />
-//                         </div>
-//                     </div>
-
-//                     {/* COMPOSER WITH FORMATTING TOOLBAR */}
-//                     <div style={{ padding: '16px 24px', background: '#f8fafc', borderTop: '1px solid #cbd5e1', position: 'relative' }}>
-//                         <div style={{
-//                             background: 'white',
-//                             border: '1px solid #cbd5e1',
-//                             borderRadius: '8px',
-//                             boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-//                             position: 'relative'
-//                         }}>
-//                             {replyingTo && (
-//                                 <div style={{
-//                                     padding: '8px 12px',
-//                                     background: '#f1f5f9',
-//                                     borderBottom: '1px solid #cbd5e1',
-//                                     borderTopLeftRadius: '8px',
-//                                     borderTopRightRadius: '8px',
-//                                     display: 'flex',
-//                                     justifyContent: 'space-between',
-//                                     alignItems: 'center'
-//                                 }}>
-//                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
-//                                         <CornerUpLeft size={14} color="#64748b" />
-//                                         <span style={{ fontSize: '0.75rem', color: '#64748b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-//                                             Replying to <strong>{replyingTo.senderName}</strong>: {replyingTo.text}
-//                                         </span>
-//                                     </div>
-//                                     <button onClick={() => setReplyingTo(null)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#94a3b8', display: 'flex' }}>
-//                                         <X size={14} />
-//                                     </button>
-//                                 </div>
-//                             )}
-
-//                             {/* FORMATTING TOOLBAR */}
-//                             <div style={{
-//                                 display: 'flex',
-//                                 alignItems: 'center',
-//                                 gap: '4px',
-//                                 padding: '6px 12px',
-//                                 borderBottom: '1px solid #f1f5f9',
-//                                 background: '#fafafa'
-//                             }}>
-//                                 <button
-//                                     type="button"
-//                                     onClick={() => typeof insertFormatting === 'function' && insertFormatting('**', '**', 'bold text')}
-//                                     disabled={!activeChannel}
-//                                     title="Bold"
-//                                     style={{ background: 'transparent', border: 'none', padding: '4px 6px', borderRadius: '4px', cursor: 'pointer', color: '#64748b', display: 'flex' }}
-//                                 >
-//                                     <Bold size={15} />
-//                                 </button>
-//                                 <button
-//                                     type="button"
-//                                     onClick={() => typeof insertFormatting === 'function' && insertFormatting('*', '*', 'italic text')}
-//                                     disabled={!activeChannel}
-//                                     title="Italic"
-//                                     style={{ background: 'transparent', border: 'none', padding: '4px 6px', borderRadius: '4px', cursor: 'pointer', color: '#64748b', display: 'flex' }}
-//                                 >
-//                                     <Italic size={15} />
-//                                 </button>
-//                                 <div style={{ width: '1px', height: '14px', background: '#cbd5e1', margin: '0 4px' }} />
-//                                 <button
-//                                     type="button"
-//                                     onClick={() => typeof insertFormatting === 'function' && insertFormatting('`', '`', 'inline code')}
-//                                     disabled={!activeChannel}
-//                                     title="Inline Code"
-//                                     style={{ background: 'transparent', border: 'none', padding: '4px 6px', borderRadius: '4px', cursor: 'pointer', color: '#64748b', display: 'flex' }}
-//                                 >
-//                                     <Code size={15} />
-//                                 </button>
-
-//                                 {/* SLACK-STYLE SNIPPET BUTTON */}
-//                                 {typeof setShowSnippetModal !== 'undefined' && (
-//                                     <button
-//                                         type="button"
-//                                         onClick={() => setShowSnippetModal(true)}
-//                                         disabled={!activeChannel}
-//                                         title="Create Code Snippet"
-//                                         style={{
-//                                             background: '#e0f2fe',
-//                                             border: '1px solid #bae6fd',
-//                                             padding: '2px 8px',
-//                                             borderRadius: '4px',
-//                                             cursor: 'pointer',
-//                                             color: '#0284c7',
-//                                             display: 'flex',
-//                                             alignItems: 'center',
-//                                             gap: '4px',
-//                                             fontSize: '0.72rem',
-//                                             fontWeight: 700
-//                                         }}
-//                                     >
-//                                         <Terminal size={13} /> {`{ ; }`} Snippet
-//                                     </button>
-//                                 )}
-//                             </div>
-
-//                             {/* @ MENTION AUTOCOMPLETE POPOVER */}
-//                             {mentionSearch !== null && filteredMentionUsers.length > 0 && (
-//                                 <div style={{
-//                                     position: 'absolute',
-//                                     bottom: 'calc(100% + 8px)',
-//                                     left: '12px',
-//                                     background: '#ffffff',
-//                                     border: '1px solid #cbd5e1',
-//                                     borderRadius: '6px',
-//                                     boxShadow: '0 8px 24px rgba(0,0,0,0.15)',
-//                                     maxHeight: '200px',
-//                                     overflowY: 'auto',
-//                                     width: '280px',
-//                                     zIndex: 1000
-//                                 }}>
-//                                     <div style={{ padding: '6px 10px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', fontSize: '0.65rem', fontWeight: 800, color: '#64748b', textTransform: 'uppercase' }}>
-//                                         Mention someone
-//                                     </div>
-//                                     {filteredMentionUsers.map((person, mIdx) => (
-//                                         <div
-//                                             key={person.uid}
-//                                             onClick={() => insertMention(person)}
-//                                             style={{
-//                                                 padding: '8px 12px',
-//                                                 cursor: 'pointer',
-//                                                 display: 'flex',
-//                                                 justifyContent: 'space-between',
-//                                                 alignItems: 'center',
-//                                                 background: mentionSelectedIdx === mIdx ? 'var(--mlab-light-blue)' : 'transparent'
-//                                             }}
-//                                             onMouseEnter={() => setMentionSelectedIdx(mIdx)}
-//                                         >
-//                                             <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#1e293b' }}>
-//                                                 {person.fullName}
-//                                             </span>
-//                                             <span style={{ fontSize: '0.65rem', color: '#64748b', textTransform: 'capitalize' }}>
-//                                                 {person.role}
-//                                             </span>
-//                                         </div>
-//                                     ))}
-//                                 </div>
-//                             )}
-
-//                             {/* STAGED ATTACHMENT PREVIEW BANNER */}
-//                             {stagedAttachment && (
-//                                 <div style={{
-//                                     padding: '8px 14px',
-//                                     background: '#f0fdf4',
-//                                     borderBottom: '1px solid #bbf7d0',
-//                                     display: 'flex',
-//                                     alignItems: 'center',
-//                                     justifyContent: 'space-between',
-//                                     gap: '10px'
-//                                 }}>
-//                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-//                                         <FileText size={16} color="#16a34a" />
-//                                         <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#166534', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '240px' }}>
-//                                             {stagedAttachment.name}
-//                                         </span>
-//                                         <span style={{ fontSize: '0.7rem', color: '#64748b' }}>
-//                                             ({formatBytes(stagedAttachment.size)})
-//                                         </span>
-//                                     </div>
-//                                     {isUploadingAttachment ? (
-//                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', color: '#16a34a', fontWeight: 700 }}>
-//                                             <Loader2 size={13} className="lfm-spin" /> {uploadProgress}%
-//                                         </div>
-//                                     ) : (
-//                                         <button
-//                                             type="button"
-//                                             onClick={() => { setStagedAttachment(null); if (fileInputRef.current) fileInputRef.current.value = ''; }}
-//                                             style={{ background: 'transparent', border: 'none', color: '#b91c1c', cursor: 'pointer', padding: 0 }}
-//                                         >
-//                                             <X size={15} />
-//                                         </button>
-//                                     )}
-//                                 </div>
-//                             )}
-
-//                             {/* ATTACHMENT ERROR BANNER */}
-//                             {attachmentError && (
-//                                 <div style={{ padding: '6px 14px', background: '#fee2e2', borderBottom: '1px solid #fecaca', display: 'flex', alignItems: 'center', justifyContent: 'space-between', color: '#991b1b', fontSize: '0.75rem', fontWeight: 600 }}>
-//                                     <span>{attachmentError}</span>
-//                                     <button type="button" onClick={() => setAttachmentError(null)} style={{ background: 'transparent', border: 'none', color: '#991b1b', cursor: 'pointer' }}><X size={13} /></button>
-//                                 </div>
-//                             )}
-
-//                             {/* INPUT ROW */}
-//                             <form onSubmit={handleSendMessage} style={{ display: 'flex', alignItems: 'flex-end', padding: '8px 12px', gap: '8px' }}>
-//                                 {/* HIDDEN FILE INPUT */}
-//                                 <input
-//                                     type="file"
-//                                     ref={fileInputRef}
-//                                     onChange={handleFileSelect}
-//                                     style={{ display: 'none' }}
-//                                 />
-
-//                                 <button
-//                                     type="button"
-//                                     onClick={() => fileInputRef.current?.click()}
-//                                     disabled={!activeChannel || isUploadingAttachment}
-//                                     style={{
-//                                         background: stagedAttachment ? '#dcfce7' : 'transparent',
-//                                         border: 'none',
-//                                         color: stagedAttachment ? '#15803d' : '#64748b',
-//                                         padding: '8px 6px',
-//                                         cursor: !activeChannel ? 'not-allowed' : 'pointer',
-//                                         alignSelf: 'center',
-//                                         borderRadius: '4px'
-//                                     }}
-//                                     title="Attach a file (Max 10MB)"
-//                                 >
-//                                     <Paperclip size={18} />
-//                                 </button>
-
-//                                 <textarea
-//                                     ref={textareaRef}
-//                                     rows={Math.min(6, Math.max(1, newMessage.split('\n').length))}
-//                                     placeholder={
-//                                         activeChannel
-//                                             ? activeDmUser?.fullName
-//                                                 ? `Message @${activeDmUser.fullName}...`
-//                                                 : activeChannelData?.name
-//                                                     ? `Message #${activeChannelData.name} (type @ to mention)...`
-//                                                     : 'Type a message...'
-//                                             : 'Select a channel first...'
-//                                     }
-//                                     value={newMessage}
-
-//                                     onChange={handleTextareaChange}
-//                                     onKeyDown={handleKeyDown}
-//                                     disabled={!activeChannel}
-//                                     style={{
-//                                         flex: 1,
-//                                         border: 'none',
-//                                         outline: 'none',
-//                                         resize: 'none',
-//                                         fontSize: '0.9rem',
-//                                         padding: '6px 4px',
-//                                         minHeight: '40px',
-//                                         maxHeight: '120px',
-//                                         overflowY: 'auto',
-//                                         background: 'transparent',
-//                                         color: '#0f172a',
-//                                         lineHeight: 1.4
-//                                     }}
-//                                 />
-
-//                                 <button
-//                                     type="submit"
-//                                     disabled={isSending || (!newMessage.trim() && !stagedAttachment) || !activeChannel}
-//                                     style={{
-//                                         background: (!newMessage.trim() && !stagedAttachment) || isSending || !activeChannel ? '#e2e8f0' : 'var(--mlab-green)',
-//                                         color: (!newMessage.trim() && !stagedAttachment) || isSending || !activeChannel ? '#94a3b8' : 'var(--mlab-blue)',
-//                                         border: 'none',
-//                                         borderRadius: '6px',
-//                                         padding: '8px 14px',
-//                                         height: '38px',
-//                                         cursor: (!newMessage.trim() && !stagedAttachment) || isSending || !activeChannel ? 'not-allowed' : 'pointer',
-//                                         display: 'flex',
-//                                         alignItems: 'center',
-//                                         justifyContent: 'center',
-//                                         transition: 'all 0.2s ease',
-//                                         flexShrink: 0
-//                                     }}
-//                                 >
-//                                     {isSending ? <Loader2 className="lfm-spin" size={16} /> : <Send size={16} />}
-//                                 </button>
-//                             </form>
-//                         </div>
-
-//                         <div style={{ fontSize: '0.65rem', color: '#94a3b8', marginTop: '8px', textAlign: 'right', paddingRight: '4px' }}>
-//                             <strong>Return</strong> to send • <strong>Shift + Return</strong> for new line • Use <strong>Snippet</strong> for code formatting
-//                         </div>
-//                     </div>
-//                 </div>
-//             </div>
-//         </div>
-//     );
-// };
