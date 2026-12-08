@@ -430,10 +430,12 @@ export const LearnerContentHub: React.FC = () => {
         setView('player');
     };
 
+    const resolvedPlayerUnit = (activeUnit || selectedUnit) as LearnerUnitProgress | null;
+
     if (loading || !hydrated) {
         return (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '60vh', color: 'var(--mlab-blue)' }}>
-                <Loader message="Loading Catalog &amp; Progress..." />
+                <Loader message="Loading Catalog & Progress..." />
             </div>
         );
     }
@@ -468,10 +470,10 @@ export const LearnerContentHub: React.FC = () => {
                     />
                 )}
 
-                {view === 'player' && selectedCourse && (activeUnit || selectedUnit) && (
+                {view === 'player' && selectedCourse && resolvedPlayerUnit && (
                     <CoursePlayerView
                         selectedCourse={selectedCourse}
-                        selectedUnit={activeUnit || selectedUnit}
+                        selectedUnit={resolvedPlayerUnit}
                         courseUnits={courseUnits}
                         groupedSyllabus={groupedSyllabus}
                         onBackToOverview={() => setView('overview')}

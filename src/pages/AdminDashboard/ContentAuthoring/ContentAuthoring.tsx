@@ -4,22 +4,21 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
     collection, query, where, onSnapshot,
     doc, setDoc, serverTimestamp,
-    updateDoc
+    updateDoc, writeBatch
 } from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 import { useStore } from '../../../store/useStore';
 import { useToast } from '../../../components/common/Toast/Toast';
 import { createPortal } from 'react-dom';
-import Tooltip from '../../../components/common/Tooltip/Tooltip';
 import {
     Video, FileText, Code,
     PlayCircle, Bot, Sparkles,
     Bug, Search, BookOpen, Clock, Layers, Zap, GraduationCap,
     ChevronDown, FolderOpen, Bookmark, Briefcase, Award, Building2, FolderPlus, BarChart3, Trash2, X,
-    Calendar, Package
+    Calendar, Package, Share2, Copy, Users, Lock, Globe, Eye, UserPlus, AlertCircle, History, User as UserIcon
 } from 'lucide-react';
 import type { LearningUnit, ContentContainer, CohortRun, AccreditationConfig, TimeBoundConfig, AccreditationBody } from '../../../types/content.types';
-import type { ProgrammeTemplate, Cohort } from '../../../types';
+import type { ProgrammeTemplate } from '../../../types';
 import { ContentBuilderModal } from './ContentBuilderModal';
 import { LaunchCohortModal } from './LaunchCohortModal';
 import { CohortRunsDrawer } from './CohortRunsDrawer';
@@ -31,6 +30,10 @@ import { StatusModal, type StatusType } from '../../../components/common/StatusM
 import { CourseIllustrationGraphic } from '../../LearnerPortal/LearnerContentHub/types';
 import { CurriculumAnalyticsDashboard } from './LessonAnalyticsModal';
 import type { FacilitatorInfo } from '../../../components/common/CourseMetadataSettingsPanel/CourseMetadataSettingsPanel';
+
+/* ============================================================
+   TYPES (exported — other modules import these)
+   ============================================================ */
 
 export interface ExtendedLearningUnit extends LearningUnit {
     containerName?: string;
@@ -44,7 +47,28 @@ export interface ExtendedLearningUnit extends LearningUnit {
     _isSaving?: boolean;
 }
 
+export type CollaboratorRole = 'co_author' | 'editor' | 'viewer';
+
+export interface PackageCollaborator {
+    uid: string;
+    fullName: string;
+    email?: string;
+    role: CollaboratorRole;
+    status?: 'active' | 'pending_approval' | 'pending_acceptance';
+    addedAt: string;
+    approvedAt?: string;
+    acceptedAt?: string;
+}
+
 export interface EnrichedContentContainer extends Omit<ContentContainer, 'accreditationBody'> {
+    createdBy?: string;
+    createdByName?: string;
+    visibility?: 'private' | 'shared' | 'org';
+    collaboratorIds?: string[];
+    collaborators?: Record<string, PackageCollaborator>;
+    currentVersion?: string;
+    versionNumber?: number;
+    lastVersionNote?: string;
     defaultAccreditation?: AccreditationConfig;
     accreditationBody?: AccreditationBody | string;
     courseworkHours?: number;
@@ -71,6 +95,15 @@ export interface EnrichedContentContainer extends Omit<ContentContainer, 'accred
     };
 }
 
+/* Tree shapes: group (type / sprint) → module / day → bucket (topic / '_units') → units */
+type UnitBuckets = Record<string, ExtendedLearningUnit[]>;
+type ModuleMap = Record<string, UnitBuckets>;
+type GroupMap = Record<string, ModuleMap>;
+
+/* ============================================================
+   HELPERS
+   ============================================================ */
+
 const generateReferenceId = (
     title: string,
     framework: 'qcto' | 'secam',
@@ -79,7 +112,6 @@ const generateReferenceId = (
     const year = new Date().getFullYear();
     const prefix = framework === 'qcto' ? 'REF-QCTO' : 'REF-SECAM';
 
-    // Extract up to 4 uppercase initials from meaningful words (fallback to 'PKG')
     const stopWords = new Set(['and', 'the', 'for', 'of', 'in', 'to', 'a', 'an']);
     const words = title
         .replace(/[^a-zA-Z0-9\s]/g, ' ')
@@ -100,7 +132,6 @@ const generateReferenceId = (
         existingContainers.map((c) => (c.referenceId || '').toUpperCase())
     );
 
-    // Guarantee uniqueness against existing containers in Firestore
     let candidate = '';
     let attempts = 0;
     do {
@@ -112,14 +143,176 @@ const generateReferenceId = (
     return candidate;
 };
 
+const staffHasContentAccess = (member: any): boolean => {
+    if (!member) return false;
+    const role = String(member.role || '').toLowerCase();
+    if (member.isSuperAdmin === true || role === 'admin' || role === 'super_admin') return true;
+    if (['facilitator', 'assistant_facilitator', 'support_facilitator'].includes(role)) return true;
+    if (Array.isArray(member.secondaryRoles) && member.secondaryRoles.includes('facilitator')) return true;
+    if (member.privileges?.content === true) return true;
+    return false;
+};
+
+const naturalCompare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+const byOrder = (a: ExtendedLearningUnit, b: ExtendedLearningUnit) => (Number(a.orderIndex) || 0) - (Number(b.orderIndex) || 0);
+const initialsOf = (name: string) =>
+    name.split(/\s+/).filter(Boolean).slice(0, 2).map(s => s[0]?.toUpperCase() || '').join('') || '?';
+
+/* ============================================================
+   SMALL UI PIECES
+   ============================================================ */
+
+const Skel: React.FC<{ w?: number | string; h?: number | string; dark?: boolean; style?: React.CSSProperties }> = ({ w = '100%', h = 12, dark, style }) => (
+    <div className={dark ? 'skeleton-box-dark' : 'skeleton-box'} style={{ width: w, height: h, ...style }} />
+);
+
+const Kpi: React.FC<{
+    icon: React.ReactNode;
+    label: string;
+    value: React.ReactNode;
+    hint: string;
+    tone?: 'blue' | 'green' | 'dark' | 'amber';
+    loading?: boolean;
+    active?: boolean;
+    onClick?: () => void;
+}> = ({ icon, label, value, hint, tone = 'blue', loading, active, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`ca-kpi ${tone !== 'blue' ? `ca-kpi--${tone}` : ''} ${active ? 'is-active' : ''}`}
+        >
+            <span className="ca-kpi__icon">{icon}</span>
+            <span style={{ minWidth: 0, flex: 1 }}>
+                <span className="ca-kpi__label" style={{ display: 'block' }}>{label}</span>
+                {loading ? (
+                    <Skel w={56} h={24} style={{ margin: '4px 0' }} />
+                ) : (
+                    <span className="ca-kpi__value" style={{ display: 'block' }}>{value}</span>
+                )}
+                <span className="ca-kpi__hint">{hint}</span>
+            </span>
+        </Tag>
+    );
+};
+
+const CheckBadges: React.FC<{ unit: ExtendedLearningUnit }> = ({ unit }) => {
+    const ic = unit.interactiveCheck;
+    const hasExam = Boolean(unit.linkedAssessmentId || unit.assessmentId || unit.formalAssessmentId);
+    const none = (!ic || ic.checkType === 'none') && !hasExam;
+    return (
+        <div className="ca-checks">
+            {ic?.checkType === 'socratic_dialogue' && <span className="ca-check ca-check--socratic"><Bot size={11} /> Socratic AI Chat</span>}
+            {ic?.checkType === 'oral_defense' && <span className="ca-check ca-check--oral"><Sparkles size={11} /> AI Oral Defense</span>}
+            {ic?.checkType === 'spot_the_bug' && <span className="ca-check ca-check--bug"><Bug size={11} /> Spot-the-Bug</span>}
+            {hasExam && <span className="ca-check ca-check--exam"><Award size={11} /> Exam Linked</span>}
+            {none && <span className="ca-none">None</span>}
+        </div>
+    );
+};
+
+const FormatChip: React.FC<{ type: string }> = ({ type }) => (
+    <span className="ca-format">
+        {type === 'video' && <Video size={12} />}
+        {type === 'reading' && <FileText size={12} />}
+        {type === 'interactive_code' && <Code size={12} />}
+        {String(type || '').replace(/_/g, ' ')}
+    </span>
+);
+
+const UnitRow: React.FC<{
+    unit: ExtendedLearningUnit;
+    depth: number;
+    topicLabel: string;
+    canEdit: boolean;
+    isDeleting: boolean;
+    onAnalytics: (u: ExtendedLearningUnit) => void;
+    onDelete: (id: string) => void;
+}> = ({ unit, depth, topicLabel, canEdit, isDeleting, onAnalytics, onDelete }) => (
+    <tr className={`ca-unit ${isDeleting ? 'is-leaving' : 'is-entering'}`}>
+        <td style={{ paddingLeft: 20 + depth * 24 }}><span className="ca-order">#{unit.orderIndex}</span></td>
+        <td>
+            <div className="ca-unit__title">
+                <strong>{unit.title}</strong>
+                <span className="ca-unit__meta">
+                    <Clock size={11} /> ~{unit.estimatedMinutes ?? 0} mins
+                    {unit.isRequired && <em className="ca-req">• Mandatory</em>}
+                </span>
+            </div>
+        </td>
+        <td><span className="ca-unit__topic">{topicLabel}</span></td>
+        <td><FormatChip type={unit.unitType as string} /></td>
+        <td><CheckBadges unit={unit} /></td>
+        <td className="ca-actions-cell">
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+                <button type="button" className="lfm-btn lfm-btn--ghost" title="Inspect unit submissions and completion stats."
+                    onClick={(e) => { e.stopPropagation(); onAnalytics(unit); }}>
+                    <BarChart3 size={12} /> Analytics
+                </button>
+                {canEdit && (
+                    <button type="button" className="ca-btn-danger" title="Delete this single lesson unit." onClick={() => onDelete(unit.id)}>
+                        <Trash2 size={12} />
+                    </button>
+                )}
+            </div>
+        </td>
+    </tr>
+);
+
+const GroupRow: React.FC<{
+    level: 1 | 2 | 3;
+    tone?: 'knowledge' | 'practical' | 'workplace' | 'sprint' | 'neutral';
+    icon: React.ReactNode;
+    label: string;
+    chips?: React.ReactNode;
+    expanded: boolean;
+    onToggle: () => void;
+    actions?: React.ReactNode;
+}> = ({ level, tone = 'neutral', icon, label, chips, expanded, onToggle, actions }) => (
+    <tr className={`ca-group ca-group--l${level} ca-group--${tone}`} onClick={onToggle} role="button" aria-expanded={expanded}>
+        <td colSpan={6}>
+            <div className="ca-group__inner">
+                <span className="ca-group__left">
+                    <ChevronDown size={level === 1 ? 17 : 15} className={`ca-chev ${expanded ? 'is-open' : ''}`} />
+                    <span className="ca-group__icon">{icon}</span>
+                    <strong className="ca-group__label">{label}</strong>
+                    {chips}
+                </span>
+                {actions && <span className="ca-group__actions" onClick={e => e.stopPropagation()}>{actions}</span>}
+            </div>
+        </td>
+    </tr>
+);
+
+const EmptyState: React.FC<{ icon: React.ReactNode; title: string; text?: string; actions?: React.ReactNode }> = ({ icon, title, text, actions }) => (
+    <div className="ca-empty">
+        <div className="ca-empty__icon">{icon}</div>
+        <h3>{title}</h3>
+        {text && <p>{text}</p>}
+        {actions && <div className="ca-empty__actions">{actions}</div>}
+    </div>
+);
+
+/* ============================================================
+   MAIN COMPONENT
+   ============================================================ */
+
 export const ContentAuthoring: React.FC = () => {
     const toast = useToast();
 
-    // Isolated Zustand Selectors to avoid full-store re-renders
+    const user = useStore((s: any) => s.user);
+    const staff = useStore((s: any) => s.staff) || [];
     const programmes = useStore((s: any) => s.programmes) || [];
     const cohorts = useStore((s: any) => s.cohorts) || [];
     const fetchProgrammes = useStore((s: any) => s.fetchProgrammes);
     const fetchCohorts = useStore((s: any) => s.fetchCohorts);
+    const fetchStaff = useStore((s: any) => s.fetchStaff);
+
+    const isSuperOrAdmin = useMemo(() => {
+        const r = String(user?.role || '').toLowerCase();
+        return Boolean(user?.isSuperAdmin || r === 'admin' || r === 'super_admin' || r === 'assistant_admin');
+    }, [user]);
 
     const [containers, setContainers] = useState<EnrichedContentContainer[]>([]);
     const [selectedContainerId, setSelectedContainerId] = useState<string>('all');
@@ -130,6 +323,14 @@ export const ContentAuthoring: React.FC = () => {
 
     const [deletingUnitIds, setDeletingUnitIds] = useState<Set<string>>(new Set());
     const [activeFramework, setActiveFramework] = useState<'qcto' | 'secam'>('secam');
+    const [packageScope, setPackageScope] = useState<'mine' | 'shared' | 'org'>('mine');
+
+    const [showShareModal, setShowShareModal] = useState(false);
+    const [shareSearch, setShareSearch] = useState('');
+    const [selectedStaffUid, setSelectedStaffUid] = useState('');
+    const [selectedCollabRole, setSelectedCollabRole] = useState<CollaboratorRole>('editor');
+    const [isSharing, setIsSharing] = useState(false);
+    const [isCloningPackage, setIsCloningPackage] = useState(false);
 
     const [collapsedTypes, setCollapsedTypes] = useState<Set<string>>(new Set());
     const [collapsedModules, setCollapsedModules] = useState<Set<string>>(new Set());
@@ -161,14 +362,16 @@ export const ContentAuthoring: React.FC = () => {
         cancelText?: string;
     }>({ isOpen: false, type: 'info', title: '', message: '' });
 
-    // Initial URL synchronization on mount
+    /* ── URL sync (restore on mount) ── */
     useEffect(() => {
         const searchParams = new URLSearchParams(window.location.search);
         const fwParam = searchParams.get('framework') as 'qcto' | 'secam' | null;
+        const scopeParam = searchParams.get('scope') as 'mine' | 'shared' | 'org' | null;
         const containerParam = searchParams.get('containerId');
         const modalParam = searchParams.get('modal');
 
         if (fwParam === 'qcto' || fwParam === 'secam') setActiveFramework(fwParam);
+        if (scopeParam === 'mine' || scopeParam === 'shared' || scopeParam === 'org') setPackageScope(scopeParam);
         if (containerParam) setSelectedContainerId(containerParam);
         if (modalParam === 'builder') setShowBuilder(true);
         else if (modalParam === 'launch') setShowLaunchCohortModal(true);
@@ -176,10 +379,11 @@ export const ContentAuthoring: React.FC = () => {
         else if (modalParam === 'root') setShowRootModal(true);
     }, []);
 
-    // Sync URL when UI states update
+    /* ── URL sync (persist) ── */
     useEffect(() => {
         const searchParams = new URLSearchParams(window.location.search);
         if (activeFramework) searchParams.set('framework', activeFramework);
+        if (packageScope) searchParams.set('scope', packageScope);
         if (selectedContainerId) searchParams.set('containerId', selectedContainerId);
 
         if (showBuilder) searchParams.set('modal', 'builder');
@@ -196,19 +400,20 @@ export const ContentAuthoring: React.FC = () => {
 
         const newRelativePathQuery = window.location.pathname + '?' + searchParams.toString();
         window.history.replaceState(null, '', newRelativePathQuery);
-    }, [activeFramework, selectedContainerId, showBuilder, showLaunchCohortModal, launchModalRun, showPackageAnalytics, analyticsUnit, showRootModal]);
+    }, [activeFramework, packageScope, selectedContainerId, showBuilder, showLaunchCohortModal, launchModalRun, showPackageAnalytics, analyticsUnit, showRootModal]);
 
-    // Guard store fetches to execute strictly once on mount
+    /* ── one-time store fetches ── */
     const hasFetchedStoreRef = useRef(false);
     useEffect(() => {
         if (!hasFetchedStoreRef.current) {
             hasFetchedStoreRef.current = true;
             if (fetchProgrammes) fetchProgrammes();
             if (fetchCohorts) fetchCohorts();
+            if (fetchStaff) fetchStaff();
         }
-    }, [fetchProgrammes, fetchCohorts]);
+    }, [fetchProgrammes, fetchCohorts, fetchStaff]);
 
-    // Live listener for content containers
+    /* ── live containers ── */
     useEffect(() => {
         setLoadingContainers(true);
         const unsub = onSnapshot(collection(db, 'content_containers'), (snap) => {
@@ -222,29 +427,111 @@ export const ContentAuthoring: React.FC = () => {
         return () => unsub();
     }, []);
 
-    const filteredContainers = useMemo(() => {
+    const frameworkContainers = useMemo(() => {
         return containers.filter(c => (c.framework || '').toLowerCase() === activeFramework.toLowerCase());
     }, [containers, activeFramework]);
 
+    const scopeCounts = useMemo(() => {
+        const uid = user?.uid || '';
+        let mine = 0;
+        let shared = 0;
+        let org = 0;
+
+        frameworkContainers.forEach(c => {
+            const isLegacyUnowned = !c.createdBy;
+            const isOwner = Boolean(uid && c.createdBy === uid) || (isLegacyUnowned && isSuperOrAdmin);
+            const isSharedWithMe = Boolean(
+                uid &&
+                c.createdBy !== uid &&
+                Array.isArray(c.collaboratorIds) &&
+                c.collaboratorIds.includes(uid) &&
+                c.collaborators?.[uid]?.status !== 'pending_approval'
+            );
+            const isOrg = c.visibility === 'org' || isLegacyUnowned;
+
+            if (isOwner) mine++;
+            if (isSharedWithMe) shared++;
+            if (isOrg) org++;
+        });
+
+        return { mine, shared, org };
+    }, [frameworkContainers, user?.uid, isSuperOrAdmin]);
+
+    const filteredContainers = useMemo(() => {
+        const uid = user?.uid || '';
+        return frameworkContainers.filter(c => {
+            const isLegacyUnowned = !c.createdBy;
+            const isOwner = Boolean(uid && c.createdBy === uid) || (isLegacyUnowned && isSuperOrAdmin);
+            const isSharedWithMe = Boolean(
+                uid &&
+                c.createdBy !== uid &&
+                Array.isArray(c.collaboratorIds) &&
+                c.collaboratorIds.includes(uid) &&
+                c.collaborators?.[uid]?.status !== 'pending_approval'
+            );
+            const isOrg = c.visibility === 'org' || isLegacyUnowned;
+
+            if (packageScope === 'mine') return isOwner;
+            if (packageScope === 'shared') return isSharedWithMe;
+            return isOrg;
+        });
+    }, [frameworkContainers, packageScope, user?.uid, isSuperOrAdmin]);
+
     const activeContainer = useMemo<EnrichedContentContainer | null>(() => {
         if (selectedContainerId === 'all') {
+            if (filteredContainers.length === 0) return null;
+            const scopeLabel = packageScope === 'mine' ? 'My' : packageScope === 'shared' ? 'Shared' : 'Org Catalog';
             return {
                 id: 'all',
-                title: `All ${activeFramework.toUpperCase()} Content Packages`,
+                title: `${scopeLabel} ${activeFramework.toUpperCase()} Content Packages`,
                 referenceId: 'GLOBAL-FRAMEWORK-VIEW',
                 framework: activeFramework,
                 createdAt: ''
             } as EnrichedContentContainer;
         }
         return filteredContainers.find(c => c.id === selectedContainerId) || filteredContainers[0] || null;
-    }, [filteredContainers, selectedContainerId, activeFramework]);
+    }, [filteredContainers, selectedContainerId, activeFramework, packageScope]);
+
+    const canEditActiveContainer = useMemo(() => {
+        if (!activeContainer || activeContainer.id === 'all') return false;
+        if (isSuperOrAdmin) return true;
+        const uid = user?.uid || '';
+        if (!uid) return false;
+        if (activeContainer.createdBy === uid) return true;
+        const collab = activeContainer.collaborators?.[uid];
+        return (collab?.role === 'editor' || collab?.role === 'co_author') && collab?.status !== 'pending_approval';
+    }, [activeContainer, isSuperOrAdmin, user?.uid]);
+
+    const isOwnerOrAdmin = useMemo(() => {
+        if (!activeContainer || activeContainer.id === 'all') return false;
+        if (isSuperOrAdmin) return true;
+        const uid = user?.uid || '';
+        if (!uid) return false;
+        if (activeContainer.createdBy === uid) return true;
+        const collab = activeContainer.collaborators?.[uid];
+        return collab?.role === 'co_author' && collab?.status !== 'pending_approval';
+    }, [activeContainer, isSuperOrAdmin, user?.uid]);
+
+    /* ── auto-accept invite on open ── */
+    useEffect(() => {
+        const uid = user?.uid;
+        if (!uid || !activeContainer || activeContainer.id === 'all') return;
+        const myCollab = activeContainer.collaborators?.[uid];
+        if (myCollab && myCollab.status === 'pending_acceptance') {
+            updateDoc(doc(db, 'content_containers', activeContainer.id), {
+                [`collaborators.${uid}.status`]: 'active',
+                [`collaborators.${uid}.acceptedAt`]: new Date().toISOString(),
+                updatedAt: serverTimestamp()
+            }).catch((err) => console.warn('Failed to mark share accepted:', err));
+        }
+    }, [activeContainer, user?.uid]);
 
     const linkedTemplate = useMemo(() => {
         if (activeFramework !== 'qcto' || !activeContainer?.programmeTemplateId) return null;
         return programmes.find((t: ProgrammeTemplate) => t.id === activeContainer.programmeTemplateId) || null;
     }, [activeFramework, activeContainer, programmes]);
 
-    // Load units once per framework; filter locally in memory
+    /* ── units (per framework, filtered in memory) ── */
     useEffect(() => {
         let isMounted = true;
         setLoadingUnits(true);
@@ -291,6 +578,11 @@ export const ContentAuthoring: React.FC = () => {
         setSelectedContainerId('all');
     };
 
+    const handleScopeChange = (scope: 'mine' | 'shared' | 'org') => {
+        setPackageScope(scope);
+        setSelectedContainerId('all');
+    };
+
     const handleOpenRootModal = () => {
         setRootTitle('');
         setIsRefIdManuallyEdited(false);
@@ -310,20 +602,28 @@ export const ContentAuthoring: React.FC = () => {
 
         try {
             const newRef = doc(collection(db, 'content_containers'));
-            const payload: ContentContainer = {
+            const payload: EnrichedContentContainer = {
                 id: newRef.id,
                 title: rootTitle.trim(),
-                referenceId: rootRefId.trim(),
+                referenceId: finalRefId,
                 framework: rootFramework,
                 accreditationBody: (rootFramework === 'qcto' ? 'qcto' : 'secam') as AccreditationBody,
                 ...(rootFramework === 'qcto' && rootTemplateId ? { programmeTemplateId: rootTemplateId } : {}),
+                createdBy: user?.uid || '',
+                createdByName: user?.fullName || user?.email || 'Facilitator',
+                visibility: 'private',
+                collaboratorIds: [],
+                collaborators: {},
+                currentVersion: 'v1',
+                versionNumber: 1,
                 createdAt: new Date().toISOString()
             };
 
             await setDoc(newRef, payload);
             setActiveFramework(rootFramework);
+            setPackageScope('mine');
             setSelectedContainerId(newRef.id);
-            toast.success(`Root Content "${rootTitle}" created successfully!`);
+            toast.success(`Root Content "${rootTitle}" created in My Packages!`);
         } catch (err) {
             console.error("Error creating root container:", err);
             toast.error("Failed to create root content container.");
@@ -335,7 +635,260 @@ export const ContentAuthoring: React.FC = () => {
         }
     };
 
+    const selectedStaffMember = useMemo(() => {
+        if (!selectedStaffUid) return null;
+        return staff.find((s: any) => (s.authUid || s.id) === selectedStaffUid || s.id === selectedStaffUid) || null;
+    }, [staff, selectedStaffUid]);
+
+    const selectedStaffLacksContentAccess = useMemo(() => {
+        if (!selectedStaffMember) return false;
+        return !staffHasContentAccess(selectedStaffMember);
+    }, [selectedStaffMember]);
+
+    const handleAddCollaborator = async () => {
+        if (!activeContainer || activeContainer.id === 'all' || !selectedStaffUid) return;
+        const member = selectedStaffMember;
+        const targetUid = member?.authUid || member?.id || selectedStaffUid;
+        const ownerUid = activeContainer.createdBy || user?.uid || '';
+        if (!targetUid || targetUid === ownerUid || member?.id === ownerUid || member?.authUid === ownerUid) {
+            toast.warning('Cannot add the package owner as a collaborator.');
+            return;
+        }
+
+        const recipientHasAccess = staffHasContentAccess(member);
+        const requiresAdminApproval = !recipientHasAccess && !isSuperOrAdmin;
+        const hasActivatedAccount = Boolean(member?.authUid && member?.status !== 'pending' && member?.authStatus !== 'pending');
+
+        const initialCollabStatus: PackageCollaborator['status'] = requiresAdminApproval
+            ? 'pending_approval'
+            : hasActivatedAccount
+                ? 'active'
+                : 'pending_acceptance';
+
+        const nextCollaborators: Record<string, PackageCollaborator> = {
+            ...(activeContainer.collaborators || {}),
+            [targetUid]: {
+                uid: targetUid,
+                fullName: member?.fullName || 'Staff Member',
+                email: member?.email || '',
+                role: selectedCollabRole,
+                status: initialCollabStatus,
+                addedAt: new Date().toISOString()
+            }
+        };
+
+        const activeCollabIds = Object.values(nextCollaborators)
+            .filter((c) => c.status !== 'pending_approval')
+            .map((c) => c.uid);
+
+        const nextVisibility = activeContainer.visibility === 'org'
+            ? 'org'
+            : (activeCollabIds.length > 0 ? 'shared' : (activeContainer.visibility || 'private'));
+
+        setIsSharing(true);
+        try {
+            const batch = writeBatch(db);
+
+            batch.update(doc(db, 'content_containers', activeContainer.id), {
+                collaborators: nextCollaborators,
+                collaboratorIds: activeCollabIds,
+                visibility: nextVisibility,
+                lastSharedBy: user?.uid || null,
+                ...(activeContainer.createdBy ? {} : {
+                    createdBy: user?.uid || '',
+                    createdByName: user?.fullName || user?.email || 'Administrator'
+                }),
+                updatedAt: serverTimestamp()
+            });
+
+            if (requiresAdminApproval) {
+                const reqRef = doc(collection(db, 'permission_requests'));
+                batch.set(reqRef, {
+                    type: 'module_access_and_share',
+                    requestedModule: 'content',
+                    targetUserUid: targetUid,
+                    targetUserId: targetUid,
+                    targetUserName: member?.fullName || 'Staff Member',
+                    targetUserEmail: member?.email || '',
+                    targetUserRole: member?.role || '',
+                    resourceType: 'content_container',
+                    containerId: activeContainer.id,
+                    containerTitle: activeContainer.title,
+                    resourceId: activeContainer.id,
+                    resourceTitle: activeContainer.title,
+                    requestedRole: selectedCollabRole,
+                    requestedAccessRole: selectedCollabRole,
+                    requestedByUid: user?.uid || '',
+                    requestedBy: user?.uid || '',
+                    requestedByName: user?.fullName || user?.email || 'Facilitator',
+                    requestedByEmail: user?.email || '',
+                    status: 'pending',
+                    createdAt: serverTimestamp()
+                });
+
+                const pendingNotifRef = doc(collection(db, 'notifications'));
+                batch.set(pendingNotifRef, {
+                    recipientId: targetUid,
+                    userId: targetUid,
+                    senderId: user?.uid || 'system',
+                    type: 'warning',
+                    title: 'Content Studio Invite — Awaiting Admin Approval',
+                    message: `${user?.fullName || 'A colleague'} invited you to "${activeContainer.title}" (${selectedCollabRole}). An Administrator must approve your Content Studio access before the Content Studio tab becomes available.`,
+                    read: false,
+                    createdAt: serverTimestamp()
+                });
+            } else {
+                if (!recipientHasAccess && isSuperOrAdmin) {
+                    batch.set(doc(db, 'users', targetUid), {
+                        uid: targetUid,
+                        fullName: member?.fullName || 'Staff Member',
+                        email: member?.email || '',
+                        role: member?.role || 'facilitator',
+                        privileges: { content: true },
+                        updatedAt: serverTimestamp()
+                    }, { merge: true });
+                }
+
+                const notifRef = doc(collection(db, 'notifications'));
+                batch.set(notifRef, {
+                    recipientId: targetUid,
+                    userId: targetUid,
+                    senderId: user?.uid || 'system',
+                    type: 'collaboration',
+                    title: 'Content Package Shared With You',
+                    message: `${user?.fullName || 'A colleague'} shared "${activeContainer.title}" with you (${selectedCollabRole}).`,
+                    link: `/admin?tab=content&scope=shared&containerId=${activeContainer.id}`,
+                    read: false,
+                    createdAt: serverTimestamp()
+                });
+            }
+
+            await batch.commit();
+            setSelectedStaffUid('');
+
+            if (requiresAdminApproval) {
+                toast.info(`Access request sent to Admin for ${member?.fullName || 'collaborator'}. Share will activate once approved.`);
+            } else {
+                toast.success(`Shared with ${member?.fullName || 'collaborator'} (${selectedCollabRole}).`);
+            }
+        } catch (err) {
+            console.error('Failed to add collaborator:', err);
+            toast.error('Failed to update collaborators.');
+        } finally {
+            setIsSharing(false);
+        }
+    };
+
+    const handleRemoveCollaborator = async (targetUid: string) => {
+        if (!activeContainer || activeContainer.id === 'all') return;
+        const nextCollaborators = { ...(activeContainer.collaborators || {}) };
+        delete nextCollaborators[targetUid];
+        const nextIds = Object.values(nextCollaborators)
+            .filter((c) => c.status !== 'pending_approval')
+            .map((c) => c.uid);
+        const nextVisibility = activeContainer.visibility === 'org'
+            ? 'org'
+            : (nextIds.length > 0 ? 'shared' : 'private');
+
+        try {
+            await updateDoc(doc(db, 'content_containers', activeContainer.id), {
+                collaborators: nextCollaborators,
+                collaboratorIds: nextIds,
+                visibility: nextVisibility,
+                updatedAt: serverTimestamp()
+            });
+            toast.success('Collaborator removed.');
+        } catch (err) {
+            console.error('Failed to remove collaborator:', err);
+            toast.error('Failed to remove collaborator.');
+        }
+    };
+
+    const handleToggleOrgCatalog = async (publishToOrg: boolean) => {
+        if (!activeContainer || activeContainer.id === 'all') return;
+        const hasCollabs = (activeContainer.collaboratorIds || []).length > 0;
+        const nextVisibility = publishToOrg ? 'org' : (hasCollabs ? 'shared' : 'private');
+
+        try {
+            await updateDoc(doc(db, 'content_containers', activeContainer.id), {
+                visibility: nextVisibility,
+                ...(activeContainer.createdBy ? {} : {
+                    createdBy: user?.uid || '',
+                    createdByName: user?.fullName || user?.email || 'Administrator'
+                }),
+                updatedAt: serverTimestamp()
+            });
+            toast.success(publishToOrg ? 'Published to Organization Catalog.' : 'Unpublished from Organization Catalog.');
+        } catch (err) {
+            console.error('Failed to update visibility:', err);
+            toast.error('Failed to update package visibility.');
+        }
+    };
+
+    const handleClonePackage = async () => {
+        if (!activeContainer || activeContainer.id === 'all' || !user?.uid) return;
+        setIsCloningPackage(true);
+        try {
+            const batch = writeBatch(db);
+            const newContainerRef = doc(collection(db, 'content_containers'));
+            const clonedTitle = `${activeContainer.title} (Copy)`;
+            const clonedRefId = generateReferenceId(clonedTitle, activeFramework, containers);
+
+            const {
+                id: _oldId,
+                createdAt: _oldCreated,
+                updatedAt: _oldUpdated,
+                collaborators: _oldCollabs,
+                collaboratorIds: _oldCollabIds,
+                ...restContainer
+            } = activeContainer as any;
+
+            batch.set(newContainerRef, {
+                ...restContainer,
+                id: newContainerRef.id,
+                title: clonedTitle,
+                referenceId: clonedRefId,
+                createdBy: user.uid,
+                createdByName: user.fullName || user.email || 'Facilitator',
+                visibility: 'private',
+                collaboratorIds: [],
+                collaborators: {},
+                currentVersion: 'v1',
+                versionNumber: 1,
+                clonedFromId: activeContainer.id,
+                createdAt: new Date().toISOString()
+            });
+
+            const unitsToClone = units.filter(u => u.containerId === activeContainer.id);
+            unitsToClone.forEach((u) => {
+                const newUnitRef = doc(collection(db, 'learning_units'));
+                const { id: _uId, _isDraft, _expanded, _isSaving, ...restUnit } = u;
+                batch.set(newUnitRef, {
+                    ...restUnit,
+                    id: newUnitRef.id,
+                    containerId: newContainerRef.id,
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString()
+                });
+            });
+
+            await batch.commit();
+            setPackageScope('mine');
+            setSelectedContainerId(newContainerRef.id);
+            toast.success(`Cloned "${activeContainer.title}" (${unitsToClone.length} units) into My Packages!`);
+        } catch (err) {
+            console.error('Failed to clone package:', err);
+            toast.error('Failed to duplicate content package.');
+        } finally {
+            setIsCloningPackage(false);
+        }
+    };
+
     const handleDeleteUnit = (unitId: string) => {
+        if (!canEditActiveContainer) {
+            toast.warning('View-only package. Duplicate it to My Packages to edit or delete units.');
+            return;
+        }
         setStatusModal({
             isOpen: true,
             type: 'warning',
@@ -367,6 +920,10 @@ export const ContentAuthoring: React.FC = () => {
     };
 
     const handleDeleteSprintGroup = (sprintName: string) => {
+        if (!canEditActiveContainer) {
+            toast.warning('View-only package. Duplicate it to My Packages to edit or delete sprints.');
+            return;
+        }
         setStatusModal({
             isOpen: true,
             type: 'warning',
@@ -424,6 +981,10 @@ export const ContentAuthoring: React.FC = () => {
     };
 
     const handleDeleteModuleGroup = (moduleCode: string) => {
+        if (!canEditActiveContainer) {
+            toast.warning('View-only package. Duplicate it to My Packages to edit or delete modules.');
+            return;
+        }
         setStatusModal({
             isOpen: true,
             type: 'warning',
@@ -465,29 +1026,15 @@ export const ContentAuthoring: React.FC = () => {
         });
     };
 
-    const toggleType = useCallback((key: string) => {
-        setCollapsedTypes(prev => {
+    const makeToggler = (setter: React.Dispatch<React.SetStateAction<Set<string>>>) => (key: string) =>
+        setter(prev => {
             const next = new Set(prev);
             if (next.has(key)) next.delete(key); else next.add(key);
             return next;
         });
-    }, []);
-
-    const toggleModule = useCallback((id: string) => {
-        setCollapsedModules(prev => {
-            const next = new Set(prev);
-            if (next.has(id)) next.delete(id); else next.add(id);
-            return next;
-        });
-    }, []);
-
-    const toggleTopic = useCallback((id: string) => {
-        setCollapsedTopics(prev => {
-            const next = new Set(prev);
-            if (next.has(id)) next.delete(id); else next.add(id);
-            return next;
-        });
-    }, []);
+    const toggleType = useCallback(makeToggler(setCollapsedTypes), []);
+    const toggleModule = useCallback(makeToggler(setCollapsedModules), []);
+    const toggleTopic = useCallback(makeToggler(setCollapsedTopics), []);
 
     const calculateTimeLabel = useCallback((unitList: ExtendedLearningUnit[]) => {
         const totalMins = unitList.reduce((acc, u) => acc + (Number(u.estimatedMinutes) || 0), 0);
@@ -498,88 +1045,94 @@ export const ContentAuthoring: React.FC = () => {
         return `${totalMins} mins`;
     }, []);
 
-    // Filter units in memory based on container selection
     const activeUnits = useMemo(() => {
-        if (selectedContainerId === 'all') return units;
-        return units.filter(u => u.containerId === selectedContainerId);
-    }, [units, selectedContainerId]);
+        const validScopeIds = new Set(filteredContainers.map(c => c.id));
+        if (selectedContainerId === 'all') {
+            return units.filter(u => validScopeIds.has(u.containerId));
+        }
+        const targetId = activeContainer?.id || selectedContainerId;
+        return units.filter(u => u.containerId === targetId);
+    }, [units, selectedContainerId, filteredContainers, activeContainer?.id]);
 
     const catalogStats = useMemo(() => {
         const totalPackages = containers.length;
         const secamPackages = containers.filter(c => (c.framework || '').toLowerCase() === 'secam').length;
         const qctoPackages = containers.filter(c => (c.framework || '').toLowerCase() === 'qcto').length;
-        const activeFrameworkPackages = filteredContainers.length;
-
         const totalUnitsCount = activeUnits.length;
         const totalNotionalMins = activeUnits.reduce((acc, u) => acc + (Number(u.estimatedMinutes) || 0), 0);
         const totalNotionalHours = Math.round((totalNotionalMins / 60) * 10) / 10;
 
-        return {
-            totalPackages,
-            secamPackages,
-            qctoPackages,
-            activeFrameworkPackages,
-            totalUnitsCount,
-            totalNotionalHours
-        };
-    }, [containers, filteredContainers.length, activeUnits]);
+        return { totalPackages, secamPackages, qctoPackages, totalUnitsCount, totalNotionalHours };
+    }, [containers, activeUnits]);
 
     const contentTree = useMemo(() => {
-        const searched = searchTerm.trim()
+        const term = searchTerm.trim().toLowerCase();
+        const searched = term
             ? activeUnits.filter(u =>
-                u.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                (u.moduleCode && u.moduleCode.toLowerCase().includes(searchTerm.toLowerCase())) ||
-                (u.sprintTitle && u.sprintTitle.toLowerCase().includes(searchTerm.toLowerCase())) ||
-                (u.containerName && u.containerName.toLowerCase().includes(searchTerm.toLowerCase()))
+                u.title.toLowerCase().includes(term) ||
+                (u.moduleCode && u.moduleCode.toLowerCase().includes(term)) ||
+                (u.sprintTitle && u.sprintTitle.toLowerCase().includes(term)) ||
+                (u.containerName && u.containerName.toLowerCase().includes(term))
             )
             : activeUnits;
 
         if (!activeContainer) return {};
 
-        const rootHeaderKey = activeContainer.referenceId === 'GLOBAL-FRAMEWORK-VIEW'
-            ? activeContainer.title
-            : `${activeContainer.title} [Ref ID: ${activeContainer.referenceId}]`;
+        const targetPackages: EnrichedContentContainer[] =
+            selectedContainerId === 'all' ? filteredContainers : [activeContainer];
 
-        const tree: Record<string, Record<string, Record<string, Record<string, ExtendedLearningUnit[]>>>> = {
-            [rootHeaderKey]: {}
-        };
+        const tree: Record<string, { container: EnrichedContentContainer; subMap: GroupMap }> = {};
 
-        searched.forEach(unit => {
-            if (activeFramework === 'qcto') {
-                let typeKey = 'Knowledge Modules (KM)';
-                if (unit.moduleType === 'practical') typeKey = 'Practical Skill Modules (PM)';
-                else if (unit.moduleType === 'workplace') typeKey = 'Work Experience Modules (WM)';
+        targetPackages.forEach((pkg) => {
+            const pkgUnits = searched.filter((u) => u.containerId === pkg.id);
+            if (selectedContainerId === 'all' && term && pkgUnits.length === 0) return;
 
-                if (!tree[rootHeaderKey][typeKey]) tree[rootHeaderKey][typeKey] = {};
-                const modKey = unit.moduleCode || 'Unassigned Module';
-                if (!tree[rootHeaderKey][typeKey][modKey]) tree[rootHeaderKey][typeKey][modKey] = {};
-                const topKey = unit.topicId || 'General Logbook Topics';
-                if (!tree[rootHeaderKey][typeKey][modKey][topKey]) tree[rootHeaderKey][typeKey][modKey][topKey] = [];
+            const subMap: GroupMap = {};
+            const push = (group: string, mod: string, bucket: string, unit: ExtendedLearningUnit) => {
+                ((subMap[group] ??= {})[mod] ??= {})[bucket] ??= [];
+                subMap[group][mod][bucket].push(unit);
+            };
 
-                (tree[rootHeaderKey][typeKey][modKey][topKey] as unknown as ExtendedLearningUnit[]).push(unit);
-            } else {
-                const sprintKey = unit.sprintTitle || 'Unassigned Sprint';
-                if (!tree[rootHeaderKey][sprintKey]) tree[rootHeaderKey][sprintKey] = {};
-                const dayKey = unit.dayOrLessonTitle || 'General Lessons';
-                if (!tree[rootHeaderKey][sprintKey][dayKey]) tree[rootHeaderKey][sprintKey][dayKey] = {};
-
-                if (!tree[rootHeaderKey][sprintKey][dayKey]['_units']) {
-                    (tree[rootHeaderKey][sprintKey][dayKey]['_units'] as unknown as ExtendedLearningUnit[]) = [];
+            pkgUnits.forEach((unit) => {
+                if (activeFramework === 'qcto') {
+                    let typeKey = 'Knowledge Modules (KM)';
+                    if (unit.moduleType === 'practical') typeKey = 'Practical Skill Modules (PM)';
+                    else if (unit.moduleType === 'workplace') typeKey = 'Work Experience Modules (WM)';
+                    push(typeKey, unit.moduleCode || 'Unassigned Module', unit.topicId || 'General Logbook Topics', unit);
+                } else {
+                    push(unit.sprintTitle || 'Unassigned Sprint', unit.dayOrLessonTitle || 'General Lessons', '_units', unit);
                 }
+            });
 
-                (tree[rootHeaderKey][sprintKey][dayKey]['_units'] as unknown as ExtendedLearningUnit[]).push(unit);
-            }
+            tree[pkg.id] = { container: pkg, subMap };
         });
 
         return tree;
-    }, [activeUnits, activeContainer, activeFramework, searchTerm]);
+    }, [activeUnits, activeContainer, selectedContainerId, filteredContainers, activeFramework, searchTerm]);
 
-    const getTypeColor = (typeLabel: string) => {
-        if (typeLabel.includes('Knowledge')) return { bg: '#e0f2fe', text: '#0369a1', border: '#bae6fd' };
-        if (typeLabel.includes('Practical')) return { bg: '#f3e8ff', text: '#6d28d9', border: '#e9d5ff' };
-        if (typeLabel.includes('Work Experience')) return { bg: '#fff7ed', text: '#c2410c', border: '#fed7aa' };
-        return { bg: '#f0f9ff', text: '#0284c7', border: '#bae6fd' };
-    };
+    const filteredStaffForShare = useMemo(() => {
+        const q = shareSearch.trim().toLowerCase();
+        const ownerUid = activeContainer?.createdBy || user?.uid || '';
+        const currentUserEmail = String(user?.email || '').trim().toLowerCase();
+
+        return staff.filter((s: any) => {
+            const targetUid = s.authUid || s.id;
+            if (!targetUid || s.status === 'archived') return false;
+            if (ownerUid && (targetUid === ownerUid || s.id === ownerUid || s.authUid === ownerUid)) return false;
+            if (!activeContainer?.createdBy && currentUserEmail && String(s.email || '').trim().toLowerCase() === currentUserEmail) {
+                return false;
+            }
+            if (!q) return true;
+            return (
+                String(s.fullName || '').toLowerCase().includes(q) ||
+                String(s.email || '').toLowerCase().includes(q) ||
+                String(s.role || '').toLowerCase().includes(q)
+            );
+        });
+    }, [staff, shareSearch, activeContainer?.createdBy, user?.uid, user?.email]);
+
+    const isLoading = loadingContainers || loadingUnits;
+    const scopeNoun = packageScope === 'mine' ? 'My' : packageScope === 'shared' ? 'Shared' : 'Org Catalog';
 
     if ((showPackageAnalytics || analyticsUnit) && activeContainer) {
         return (
@@ -598,8 +1151,247 @@ export const ContentAuthoring: React.FC = () => {
         );
     }
 
+    /* ============================================================
+       TABLE RENDERERS
+       ============================================================ */
+
+    const timeChip = (list: ExtendedLearningUnit[], noun = 'lessons') => (
+        <span className="ca-chip ca-chip--blue"><Clock size={11} /> {calculateTimeLabel(list)} • {list.length} {noun}</span>
+    );
+
+    const deleteBtn = (label: string, title: string, onClick: () => void) => (
+        <button type="button" className="ca-btn-danger" title={title} onClick={onClick}><Trash2 size={12} /> {label}</button>
+    );
+
+    const renderQcto = (pkgId: string, subMap: GroupMap) =>
+        Object.entries(subMap).map(([typeLabel, modulesMap]) => {
+            const typeKey = `${pkgId}::${typeLabel}`;
+            const typeOpen = !collapsedTypes.has(typeKey);
+            const tone = typeLabel.includes('Practical') ? 'practical' : typeLabel.includes('Work') ? 'workplace' : 'knowledge';
+            const typeIcon = tone === 'workplace' ? <Briefcase size={16} /> : tone === 'practical' ? <Award size={16} /> : <BookOpen size={16} />;
+            const typeUnits = Object.values(modulesMap).flatMap(b => Object.values(b).flat());
+
+            return (
+                <React.Fragment key={typeKey}>
+                    <GroupRow level={1} tone={tone} icon={typeIcon} label={typeLabel} expanded={typeOpen}
+                        onToggle={() => toggleType(typeKey)}
+                        chips={<span className="ca-chip ca-chip--ghost" style={{ background: 'rgba(255,255,255,0.7)', color: 'inherit' }}>{typeUnits.length} lessons</span>} />
+
+                    {typeOpen && Object.entries(modulesMap)
+                        .sort(([a], [b]) => naturalCompare(a, b))
+                        .map(([modName, topicsMap]) => {
+                            const modKey = `${typeKey}::${modName}`;
+                            const modOpen = !collapsedModules.has(modKey);
+                            const moduleUnits = Object.values(topicsMap).flat();
+
+                            return (
+                                <React.Fragment key={modKey}>
+                                    <GroupRow level={2} icon={<FolderOpen size={15} />} label={modName} expanded={modOpen}
+                                        onToggle={() => toggleModule(modKey)} chips={timeChip(moduleUnits)}
+                                        actions={canEditActiveContainer ? deleteBtn('Delete Module', 'Delete this module group and all its units.', () => handleDeleteModuleGroup(modName)) : undefined} />
+
+                                    {modOpen && Object.entries(topicsMap)
+                                        .sort(([a], [b]) => naturalCompare(a, b))
+                                        .map(([topName, topicUnits]) => {
+                                            const topKey = `${modKey}::${topName}`;
+                                            const topOpen = !collapsedTopics.has(topKey);
+                                            return (
+                                                <React.Fragment key={topKey}>
+                                                    <GroupRow level={3} icon={<Bookmark size={13} />} label={topName} expanded={topOpen}
+                                                        onToggle={() => toggleTopic(topKey)}
+                                                        chips={<span className="ca-chip">{topicUnits.length} lessons</span>} />
+                                                    {topOpen && topicUnits.slice().sort(byOrder).map(unit => (
+                                                        <UnitRow key={unit.id} unit={unit} depth={3} topicLabel={unit.topicId}
+                                                            canEdit={canEditActiveContainer} isDeleting={deletingUnitIds.has(unit.id)}
+                                                            onAnalytics={setAnalyticsUnit} onDelete={handleDeleteUnit} />
+                                                    ))}
+                                                </React.Fragment>
+                                            );
+                                        })}
+                                </React.Fragment>
+                            );
+                        })}
+                </React.Fragment>
+            );
+        });
+
+    const renderSecam = (pkgId: string, subMap: GroupMap) =>
+        Object.entries(subMap)
+            .sort(([a], [b]) => naturalCompare(a, b))
+            .map(([sprintName, daysMap]) => {
+                const sprintKey = `${pkgId}::${sprintName}`;
+                const sprintOpen = !collapsedModules.has(sprintKey);
+                const sprintUnits = Object.values(daysMap).flatMap(b => b._units || []);
+
+                return (
+                    <React.Fragment key={sprintKey}>
+                        <GroupRow level={1} tone="sprint" icon={<Zap size={16} />} label={sprintName} expanded={sprintOpen}
+                            onToggle={() => toggleModule(sprintKey)} chips={timeChip(sprintUnits)}
+                            actions={canEditActiveContainer ? deleteBtn('Delete Sprint', 'Delete this entire sprint and all contained lessons.', () => handleDeleteSprintGroup(sprintName)) : undefined} />
+
+                        {sprintOpen && Object.entries(daysMap)
+                            .sort(([a], [b]) => naturalCompare(a, b))
+                            .map(([dayName, buckets]) => {
+                                const dayKey = `${sprintKey}::${dayName}`;
+                                const dayOpen = !collapsedTopics.has(dayKey);
+                                const dayUnits = buckets._units || [];
+                                return (
+                                    <React.Fragment key={dayKey}>
+                                        <GroupRow level={2} icon={<Bookmark size={14} />} label={dayName} expanded={dayOpen}
+                                            onToggle={() => toggleTopic(dayKey)} chips={timeChip(dayUnits)} />
+                                        {dayOpen && dayUnits.slice().sort(byOrder).map(unit => (
+                                            <UnitRow key={unit.id} unit={unit} depth={2} topicLabel={unit.dayOrLessonTitle}
+                                                canEdit={canEditActiveContainer} isDeleting={deletingUnitIds.has(unit.id)}
+                                                onAnalytics={setAnalyticsUnit} onDelete={handleDeleteUnit} />
+                                        ))}
+                                    </React.Fragment>
+                                );
+                            })}
+                    </React.Fragment>
+                );
+            });
+
+    const renderTableBody = () => {
+        if (isLoading) {
+            return Array.from({ length: 7 }).map((_, i) => (
+                <tr key={i} className="ca-unit">
+                    <td style={{ paddingLeft: 24 }}><Skel w={34} h={20} /></td>
+                    <td><Skel w={`${55 + (i % 3) * 12}%`} h={14} /><Skel w="30%" h={9} style={{ marginTop: 6 }} /></td>
+                    <td><Skel w="70%" h={12} /></td>
+                    <td><Skel w={80} h={12} /></td>
+                    <td><Skel w={110} h={20} /></td>
+                    <td style={{ textAlign: 'right' }}><Skel w={90} h={26} style={{ marginLeft: 'auto' }} /></td>
+                </tr>
+            ));
+        }
+
+        if (!activeContainer) {
+            return (
+                <tr><td colSpan={6}>
+                    <EmptyState
+                        icon={<FolderPlus size={32} />}
+                        title={packageScope === 'mine'
+                            ? `No personal ${activeFramework.toUpperCase()} packages yet`
+                            : packageScope === 'shared'
+                                ? `No ${activeFramework.toUpperCase()} packages shared with you`
+                                : `No ${activeFramework.toUpperCase()} packages in the org catalog`}
+                        text={packageScope === 'mine' ? 'Create your first root package to start authoring learning units.' : 'Packages will appear here as soon as colleagues share or publish them.'}
+                        actions={packageScope === 'mine' ? (
+                            <button className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}>
+                                <FolderPlus size={14} /> Provision First {activeFramework.toUpperCase()} Package
+                            </button>
+                        ) : undefined}
+                    />
+                </td></tr>
+            );
+        }
+
+        if (Object.keys(contentTree).length === 0 || activeUnits.length === 0) {
+            return (
+                <tr><td colSpan={6}>
+                    <EmptyState
+                        icon={<BookOpen size={32} />}
+                        title={searchTerm.trim() ? 'No lessons match your search' : 'No learning units authored yet'}
+                        text={searchTerm.trim() ? `Nothing in "${activeContainer.title}" matches “${searchTerm.trim()}”.` : `"${activeContainer.title}" doesn't have any lessons yet.`}
+                        actions={
+                            <>
+                                {searchTerm.trim() && <button className="lfm-btn lfm-btn--ghost" onClick={() => setSearchTerm('')}><X size={14} /> Clear search</button>}
+                                {!searchTerm.trim() && activeContainer.id !== 'all' && canEditActiveContainer && (
+                                    <button className="lfm-btn lfm-btn--green" onClick={() => setShowBuilder(true)}><Layers size={14} /> Author Learning Units</button>
+                                )}
+                                {!searchTerm.trim() && activeContainer.id !== 'all' && isOwnerOrAdmin && (
+                                    <button className="lfm-btn lfm-btn--ghost" onClick={() => setShowShareModal(true)}><Share2 size={14} /> Share / Publish</button>
+                                )}
+                            </>
+                        }
+                    />
+                </td></tr>
+            );
+        }
+
+        return Object.entries(contentTree).map(([pkgId, { container: pkg, subMap }]) => {
+            const uid = user?.uid || '';
+            const pkgCollab = uid ? pkg.collaborators?.[uid] : undefined;
+            const canEditPkg = Boolean(
+                isSuperOrAdmin ||
+                (uid && pkg.createdBy === uid) ||
+                ((pkgCollab?.role === 'editor' || pkgCollab?.role === 'co_author') && pkgCollab?.status !== 'pending_approval')
+            );
+            const isPkgOwnerOrAdmin = Boolean(
+                isSuperOrAdmin ||
+                (uid && pkg.createdBy === uid) ||
+                (pkgCollab?.role === 'co_author' && pkgCollab?.status !== 'pending_approval')
+            );
+            const pkgUnitCount = activeUnits.filter((u) => u.containerId === pkg.id).length;
+            const select = () => setSelectedContainerId(pkg.id);
+
+            return (
+                <React.Fragment key={pkgId}>
+                    <tr>
+                        <th colSpan={6} className="ca-pkg-cell">
+                            <div className="ca-pkg">
+                                <div className="ca-pkg__left">
+                                    <div className="ca-pkg__art">
+                                        <CourseIllustrationGraphic type={pkg.illustrationType || 'code'} themeColor={pkg.themeColor} framework={activeFramework} size={22} />
+                                    </div>
+                                    <div style={{ minWidth: 0 }}>
+                                        <span className="ca-pkg__title">{pkg.title}</span>
+                                        <span className="ca-pkg__ref">Ref ID: {pkg.referenceId}</span>
+                                        <div className="ca-pkg__tags">
+                                            <span className="ca-chip ca-chip--glass">{pkg.currentVersion || 'v1'} • {pkgUnitCount} units</span>
+                                            {!canEditPkg && <span className="ca-chip ca-chip--ghost"><Eye size={11} /> View only</span>}
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div className="ca-pkg__actions">
+                                    {canEditPkg ? (
+                                        <button type="button" className="lfm-btn lfm-btn--green" onClick={(e) => { e.stopPropagation(); select(); setShowBuilder(true); }}>
+                                            <Layers size={13} /> Edit Curriculum
+                                        </button>
+                                    ) : (
+                                        <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowBuilder(true); }}>
+                                            <Eye size={13} /> Inspect Curriculum
+                                        </button>
+                                    )}
+                                    {isPkgOwnerOrAdmin && (
+                                        <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowShareModal(true); }}>
+                                            <Share2 size={13} /> Share ({Object.keys(pkg.collaborators || {}).length})
+                                        </button>
+                                    )}
+                                    <button type="button" className="lfm-btn ca-btn-glass" disabled={isCloningPackage}
+                                        onClick={(e) => { e.stopPropagation(); select(); handleClonePackage(); }}>
+                                        <Copy size={13} /> {isCloningPackage ? 'Cloning…' : 'Duplicate'}
+                                    </button>
+                                    <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowRunsDrawer(true); }}>
+                                        <Calendar size={13} /> Timelines
+                                    </button>
+                                    <button type="button" className="lfm-btn lfm-btn--ghost" onClick={(e) => { e.stopPropagation(); select(); setShowPackageAnalytics(true); }}>
+                                        <BarChart3 size={13} /> Analytics
+                                    </button>
+                                </div>
+                            </div>
+                        </th>
+                    </tr>
+                    {activeFramework === 'qcto' ? renderQcto(pkgId, subMap) : renderSecam(pkgId, subMap)}
+                </React.Fragment>
+            );
+        });
+    };
+
+    /* ============================================================
+       RENDER
+       ============================================================ */
+
+    const showContext = activeContainer && activeContainer.id !== 'all';
+    const accreditation = showContext
+        ? (activeContainer!.defaultAccreditation?.body || activeContainer!.accreditationBody || 'qcto').toString().toUpperCase().replace('_', ' ')
+        : '';
+    const tb = showContext ? (activeContainer!.defaultTimeBoundConfig || activeContainer!.timeBoundConfig) : undefined;
+    const unitHours = Math.round(activeUnits.reduce((acc, u) => acc + (u.estimatedMinutes || 0), 0) / 60);
+
     return (
-        <div className="mlab-staff animate-fade-in" style={{ padding: '1.5rem', background: 'var(--mlab-bg, #f8fafc)' }}>
+        <div className="ca-page mlab-staff">
 
             {statusModal.isOpen && createPortal(
                 <StatusModal
@@ -617,813 +1409,272 @@ export const ContentAuthoring: React.FC = () => {
                 document.body
             )}
 
-            <div className="qcto-card" style={{ marginBottom: '1rem' }}>
-                <div className="qcto-hdr" style={{ padding: '1rem 1.25rem' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <PlayCircle size={22} color="var(--mlab-green)" />
-                        <span style={{ fontSize: '1.05rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>Content Authoring Studio</span>
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-                        <button
-                            type="button"
-                            className="lfm-btn lfm-btn--ghost"
-                            style={{ background: 'white', color: 'var(--mlab-blue)', borderColor: 'var(--mlab-border)' }}
-                            onClick={handleOpenRootModal}
-                            title="Create a new root content container to group units and modules."
-                        >
-                            <FolderPlus size={15} /> New Root Package
-                        </button>
+            {/* ── HERO ── */}
+            <header className="ca-hero">
+                <div className="ca-hero__left">
+                    <div className="ca-hero__icon"><PlayCircle size={26} /></div>
+                    <div>
+                        <h1 className="ca-hero__title">Content Authoring Studio</h1>
+                        <p className="ca-hero__sub">Build, share and launch curriculum packages for QCTO qualifications and SECAM bootcamps.</p>
                     </div>
                 </div>
+                <div className="ca-hero__actions">
+                    <button type="button" className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}
+                        title="Create a new root content container to group units and modules.">
+                        <FolderPlus size={15} /> New Root Package
+                    </button>
+                </div>
+            </header>
 
-                <div style={{ padding: '1.25rem', background: 'var(--mlab-white)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', borderTop: '1px solid var(--mlab-border)' }}>
-
-                    {/* Isolated select element for fast, native dropdown response */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <span
-                            style={{
-                                fontSize: '0.75rem',
-                                fontWeight: 800,
-                                color: 'var(--mlab-grey)',
-                                fontFamily: 'var(--font-heading)',
-                                textTransform: 'uppercase',
-                                userSelect: 'none',
-                                whiteSpace: 'nowrap'
-                            }}
-                        >
-                            Active {activeFramework.toUpperCase()} Package:
-                        </span>
-                        <select
-                            value={selectedContainerId}
-                            onChange={e => setSelectedContainerId(e.target.value)}
-                            disabled={loadingContainers || filteredContainers.length === 0}
-                            style={{
-                                minWidth: '320px',
-                                height: '36px',
-                                padding: '4px 10px',
-                                fontWeight: 700,
-                                color: 'var(--mlab-blue)',
-                                backgroundColor: '#ffffff',
-                                border: '1px solid var(--mlab-border, #cbd5e1)',
-                                borderRadius: '0px',
-                                cursor: 'pointer',
-                                outline: 'none'
-                            }}
-                        >
-                            <option value="all">🌍 All {activeFramework.toUpperCase()} Packages (Global View)</option>
-                            {filteredContainers.map((c: EnrichedContentContainer) => (
-                                <option key={c.id} value={c.id}>
-                                    {c.title} [{c.referenceId}]
-                                </option>
+            {/* ── TOOLBAR ── */}
+            <section className="ca-toolbar">
+                <div className="ca-toolbar__row">
+                    <div className="ca-field">
+                        <label>Library</label>
+                        <div className="ca-seg" role="tablist" aria-label="Package scope">
+                            {([
+                                { k: 'mine', label: 'My Packages', icon: <Lock size={12} />, n: scopeCounts.mine },
+                                { k: 'shared', label: 'Shared', icon: <Users size={12} />, n: scopeCounts.shared },
+                                { k: 'org', label: 'Org Catalog', icon: <Globe size={12} />, n: scopeCounts.org },
+                            ] as const).map(t => (
+                                <button key={t.k} type="button" role="tab" aria-selected={packageScope === t.k}
+                                    className={`ca-seg__btn ${packageScope === t.k ? 'is-active' : ''}`} onClick={() => handleScopeChange(t.k)}>
+                                    {t.icon} {t.label} <span className="ca-seg__count">{loadingContainers ? '–' : t.n}</span>
+                                </button>
                             ))}
-                        </select>
+                        </div>
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                        <div style={{ display: 'inline-flex', border: '1px solid var(--mlab-border)', padding: '2px', background: 'var(--mlab-bg)' }}>
-                            <button
-                                type="button"
-                                onClick={() => handleFrameworkChange('qcto')}
-                                title="Switch to QCTO occupational qualifications."
-                                style={{
-                                    padding: '6px 14px',
-                                    border: 'none',
-                                    fontSize: '0.72rem',
-                                    fontWeight: 800,
-                                    fontFamily: 'var(--font-heading)',
-                                    cursor: 'pointer',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    textTransform: 'uppercase',
-                                    background: activeFramework === 'qcto' ? 'var(--mlab-blue)' : 'transparent',
-                                    color: activeFramework === 'qcto' ? 'white' : 'var(--mlab-grey)'
-                                }}
-                            >
+                    <div className="ca-field">
+                        <label>Framework</label>
+                        <div className="ca-seg" role="tablist" aria-label="Framework">
+                            <button type="button" role="tab" aria-selected={activeFramework === 'qcto'} title="Switch to QCTO occupational qualifications."
+                                className={`ca-seg__btn ${activeFramework === 'qcto' ? 'is-active' : ''}`} onClick={() => handleFrameworkChange('qcto')}>
                                 <GraduationCap size={14} /> QCTO Packages
                             </button>
-                            <button
-                                type="button"
-                                onClick={() => handleFrameworkChange('secam')}
-                                title="Switch to SECAM Agile bootcamp tracks."
-                                style={{
-                                    padding: '6px 14px',
-                                    border: 'none',
-                                    fontSize: '0.72rem',
-                                    fontWeight: 800,
-                                    fontFamily: 'var(--font-heading)',
-                                    cursor: 'pointer',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    textTransform: 'uppercase',
-                                    background: activeFramework === 'secam' ? 'var(--mlab-blue)' : 'transparent',
-                                    color: activeFramework === 'secam' ? 'white' : 'var(--mlab-grey)'
-                                }}
-                            >
+                            <button type="button" role="tab" aria-selected={activeFramework === 'secam'} title="Switch to SECAM Agile bootcamp tracks."
+                                className={`ca-seg__btn ${activeFramework === 'secam' ? 'is-active' : ''}`} onClick={() => handleFrameworkChange('secam')}>
                                 <Zap size={14} /> SECAM Bootcamp
                             </button>
                         </div>
                     </div>
                 </div>
 
-                {activeContainer && selectedContainerId !== 'all' && (
-                    <div style={{ padding: '10px 1.25rem', background: '#f0f9ff', borderTop: '1px solid #bae6fd', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', fontSize: '0.78rem' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#0369a1', fontWeight: 700 }}>
-                                <Award size={15} color="#0284c7" />
-                                <span>Accreditation: <strong>{(activeContainer.defaultAccreditation?.body || activeContainer.accreditationBody || 'qcto').toUpperCase().replace('_', ' ')}</strong></span>
-                                {activeContainer.defaultAccreditation?.saqaId && <span style={{ opacity: 0.8 }}>• SAQA ID: <strong>{activeContainer.defaultAccreditation.saqaId}</strong></span>}
-                                {activeContainer.defaultAccreditation?.nqfLevel && <span style={{ opacity: 0.8 }}>• NQF {activeContainer.defaultAccreditation.nqfLevel}</span>}
-                            </div>
+                <div className="ca-toolbar__row" style={{ alignItems: 'flex-end' }}>
+                    <div className="ca-field">
+                        <label htmlFor="ca-package-select">Package</label>
+                        <select id="ca-package-select" className="lfm-input lfm-select ca-select" value={selectedContainerId}
+                            onChange={e => setSelectedContainerId(e.target.value)}
+                            disabled={loadingContainers || filteredContainers.length === 0}>
+                            <option value="all">All {scopeNoun} {activeFramework.toUpperCase()} Packages</option>
+                            {filteredContainers.map((c: EnrichedContentContainer) => (
+                                <option key={c.id} value={c.id}>{c.title} [{c.referenceId}]</option>
+                            ))}
+                        </select>
+                    </div>
 
-                            <span style={{ color: '#cbd5e1' }}>|</span>
-
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#0369a1', fontWeight: 700 }}>
-                                <Clock size={15} color="#0284c7" />
-                                <span>
-                                    Workload: <strong>
-                                        {activeContainer.courseworkHours && activeContainer.courseworkHours > 0 ? (
-                                            <>{activeContainer.contentHours || Math.round(activeUnits.reduce((acc, u) => acc + (u.estimatedMinutes || 0), 0) / 60)}h lessons + {activeContainer.courseworkHours}h projects ({activeContainer.estimatedTotalHours || 0}h total)</>
-                                        ) : (
-                                            <>{activeContainer.estimatedTotalHours || Math.round(activeUnits.reduce((acc, u) => acc + (u.estimatedMinutes || 0), 0) / 60)} Hours Total</>
-                                        )}
-                                    </strong>
-                                </span>
-                            </div>
-
-                            <span style={{ color: '#cbd5e1' }}>|</span>
-
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#0369a1', fontWeight: 700 }}>
-                                <Calendar size={15} color="#0284c7" />
-                                {(activeContainer.defaultTimeBoundConfig?.isTimeBound || activeContainer.timeBoundConfig?.isTimeBound) ? (
-                                    <span>Default Window: <strong>{activeContainer.defaultTimeBoundConfig?.startDate || activeContainer.timeBoundConfig?.startDate || 'Start TBD'}</strong> → <strong>{activeContainer.defaultTimeBoundConfig?.endDate || activeContainer.timeBoundConfig?.endDate || 'End TBD'}</strong></span>
-                                ) : (
-                                    <span style={{ color: '#64748b' }}>Schedule: <strong>Self-Paced / Flexible Blueprint</strong></span>
-                                )}
-                            </div>
+                    <div className="ca-field" style={{ flex: 1, minWidth: 240 }}>
+                        <label htmlFor="ca-search">Search lessons</label>
+                        <div className="ca-search">
+                            <Search size={15} className="ca-search__icon" />
+                            <input id="ca-search" type="text" className="lfm-input"
+                                placeholder={`Search ${activeFramework.toUpperCase()} units by lesson, sprint or module…`}
+                                value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
+                            {searchTerm && (
+                                <button type="button" className="ca-search__clear" onClick={() => setSearchTerm('')} aria-label="Clear search"><X size={14} /></button>
+                            )}
                         </div>
                     </div>
-                )}
-            </div>
+                </div>
+            </section>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
-                <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #0284c7', padding: '14px 16px' }}>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#0284c7', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Package size={14} /> Total Root Packages
+            {/* ── PACKAGE CONTEXT ── */}
+            {loadingContainers ? (
+                <div className="ca-context" aria-hidden>
+                    {[0, 1, 2, 3].map(i => (
+                        <div key={i} className="ca-context__item"><div style={{ flex: 1 }}><Skel w="50%" h={9} /><Skel w="80%" h={14} style={{ marginTop: 8 }} /></div></div>
+                    ))}
+                </div>
+            ) : showContext && (
+                <section className="ca-context">
+                    <div className="ca-context__item">
+                        <History size={16} className="ca-context__icon" />
+                        <div>
+                            <span className="ca-context__label">Version</span>
+                            <span className="ca-context__value">{activeContainer!.currentVersion || 'v1'}</span>
+                            {activeContainer!.lastVersionNote && <span className="ca-context__sub">{activeContainer!.lastVersionNote}</span>}
+                        </div>
                     </div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-                        {catalogStats.totalPackages}
+                    <div className="ca-context__item">
+                        <Award size={16} className="ca-context__icon" />
+                        <div>
+                            <span className="ca-context__label">Accreditation</span>
+                            <span className="ca-context__value">{accreditation}</span>
+                            <span className="ca-context__sub">
+                                {[activeContainer!.defaultAccreditation?.saqaId && `SAQA ${activeContainer!.defaultAccreditation.saqaId}`,
+                                activeContainer!.defaultAccreditation?.nqfLevel && `NQF ${activeContainer!.defaultAccreditation.nqfLevel}`].filter(Boolean).join(' • ') || 'No SAQA details'}
+                            </span>
+                        </div>
                     </div>
-                    <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-                        Across all frameworks
+                    <div className="ca-context__item">
+                        <Clock size={16} className="ca-context__icon" />
+                        <div>
+                            <span className="ca-context__label">Workload</span>
+                            <span className="ca-context__value">
+                                {activeContainer!.courseworkHours && activeContainer!.courseworkHours > 0
+                                    ? `${activeContainer!.estimatedTotalHours || 0}h total`
+                                    : `${activeContainer!.estimatedTotalHours || unitHours} hours total`}
+                            </span>
+                            {activeContainer!.courseworkHours && activeContainer!.courseworkHours > 0 ? (
+                                <span className="ca-context__sub">{activeContainer!.contentHours || unitHours}h lessons + {activeContainer!.courseworkHours}h projects</span>
+                            ) : null}
+                        </div>
                     </div>
+                    <div className="ca-context__item">
+                        <Calendar size={16} className="ca-context__icon" />
+                        <div>
+                            <span className="ca-context__label">Schedule</span>
+                            {tb?.isTimeBound ? (
+                                <>
+                                    <span className="ca-context__value">{tb.startDate || 'Start TBD'} → {tb.endDate || 'End TBD'}</span>
+                                    <span className="ca-context__sub">Default window</span>
+                                </>
+                            ) : (
+                                <span className="ca-context__value">Self-paced / flexible</span>
+                            )}
+                        </div>
+                    </div>
+                    {activeContainer!.createdByName && (
+                        <div className="ca-context__item">
+                            <UserIcon size={16} className="ca-context__icon" />
+                            <div>
+                                <span className="ca-context__label">Author</span>
+                                <span className="ca-context__value">{activeContainer!.createdByName}</span>
+                            </div>
+                        </div>
+                    )}
+                </section>
+            )}
+
+            {showContext && !canEditActiveContainer && !loadingContainers && (
+                <div className="ca-banner" role="status">
+                    <Eye size={16} />
+                    <span><strong>View-only package.</strong> Duplicate it into My Packages if you want to edit or delete its lessons.</span>
+                    <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleClonePackage} disabled={isCloningPackage}>
+                        <Copy size={13} /> {isCloningPackage ? 'Cloning…' : 'Duplicate to My Packages'}
+                    </button>
+                </div>
+            )}
+
+            {/* ── KPIs ── */}
+            <section className="ca-kpis">
+                <Kpi icon={<Package size={20} />} label="Root Packages" value={catalogStats.totalPackages} hint="Across all frameworks" loading={loadingContainers} />
+                <Kpi icon={<Zap size={20} />} tone="green" label="SECAM Bootcamps" value={catalogStats.secamPackages} hint="Agile sprint programmes"
+                    loading={loadingContainers} active={activeFramework === 'secam'} onClick={() => handleFrameworkChange('secam')} />
+                <Kpi icon={<GraduationCap size={20} />} tone="dark" label="QCTO Qualifications" value={catalogStats.qctoPackages} hint="Structured SETA curricula"
+                    loading={loadingContainers} active={activeFramework === 'qcto'} onClick={() => handleFrameworkChange('qcto')} />
+                <Kpi icon={<Layers size={20} />} tone="green" label="Authored Units" value={catalogStats.totalUnitsCount} hint="In the current view" loading={isLoading} />
+                <Kpi icon={<Clock size={20} />} tone="amber" label="Curriculum Hours" value={`${catalogStats.totalNotionalHours}h`} hint="Estimated learning content" loading={isLoading} />
+            </section>
+
+            {/* ── CONTENT TABLE ── */}
+            <section className="ca-card">
+                <div className="ca-card__hdr">
+                    <h2 className="ca-card__title"><Layers size={16} /> {activeContainer?.title || 'Package Hierarchy'} [{activeFramework.toUpperCase()}]</h2>
+                    <span className="ca-card__count">{isLoading ? '…' : activeUnits.length} UNITS</span>
                 </div>
 
-                <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #6366f1', padding: '14px 16px' }}>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6366f1', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Zap size={14} /> SECAM Bootcamps
-                    </div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-                        {catalogStats.secamPackages}
-                    </div>
-                    <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-                        Agile Sprint Programs
-                    </div>
-                </div>
-
-                <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #16a34a', padding: '14px 16px' }}>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#16a34a', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <GraduationCap size={14} /> QCTO Qualifications
-                    </div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-                        {catalogStats.qctoPackages}
-                    </div>
-                    <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-                        Structured SETA Curricula
-                    </div>
-                </div>
-
-                <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #7c3aed', padding: '14px 16px' }}>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#7c3aed', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Layers size={14} /> Authored Units
-                    </div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-                        {catalogStats.totalUnitsCount}
-                    </div>
-                    <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-                        Active Learning Lessons
-                    </div>
-                </div>
-
-                <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #f59e0b', padding: '14px 16px' }}>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b45309', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Clock size={14} /> Total Curriculum Hours
-                    </div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-                        {catalogStats.totalNotionalHours}h
-                    </div>
-                    <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-                        Estimated Learning Content
-                    </div>
-                </div>
-            </div>
-
-            <div className="qcto-card" style={{ padding: '12px 16px', marginBottom: '1.25rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', border: '1px solid var(--mlab-border)', background: 'var(--mlab-white)', padding: '0 10px' }}>
-                    <Search size={16} color="var(--mlab-grey)" />
-                    <input
-                        type="text"
-                        className="pfm-input"
-                        placeholder={`Search ${activeFramework.toUpperCase()} units by lesson title, sprint, or module...`}
-                        value={searchTerm}
-                        onChange={e => setSearchTerm(e.target.value)}
-                        style={{ border: 'none', flex: 1, height: '36px' }}
-                    />
-                </div>
-            </div>
-
-            <div className="qcto-card">
-                <div className="qcto-hdr" style={{ fontSize: '0.78rem' }}>
-                    <span>{activeContainer?.title || 'Package Hierarchy'} [{activeFramework.toUpperCase()}]</span>
-                    <span>{activeUnits.length} UNITS</span>
-                </div>
-
-                <div className="mlab-table-wrap">
-                    <table className="mlab-table">
-                        <thead style={{ background: 'var(--mlab-light-blue)' }}>
+                <div className="ca-table-wrap">
+                    <table className="ca-table">
+                        <thead>
                             <tr>
-                                <th style={{ width: '80px', color: 'var(--mlab-grey)' }}>Order</th>
-                                <th style={{ color: 'var(--mlab-grey)' }}>Lesson Title</th>
-                                <th style={{ color: 'var(--mlab-grey)' }}>Topic / Day Specification</th>
-                                <th style={{ color: 'var(--mlab-grey)' }}>Unit Format</th>
-                                <th style={{ color: 'var(--mlab-grey)' }}>Verification Check</th>
-                                <th style={{ textAlign: 'right', color: 'var(--mlab-grey)' }}>Actions</th>
+                                <th style={{ width: 90 }}>Order</th>
+                                <th>Lesson</th>
+                                <th>{activeFramework === 'qcto' ? 'Topic' : 'Day / Lesson group'}</th>
+                                <th>Format</th>
+                                <th>Verification</th>
+                                <th style={{ textAlign: 'right' }}>Actions</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            {loadingContainers || loadingUnits ? (
-                                <tr>
-                                    <td colSpan={6} style={{ textAlign: 'center', padding: '3rem' }}>
-                                        <div className="ap-spinner" style={{ margin: '0 auto 10px' }} />
-                                        <span style={{ fontFamily: 'var(--font-heading)', textTransform: 'uppercase', fontSize: '0.8rem' }}>Loading Content Engine...</span>
-                                    </td>
-                                </tr>
-                            ) : !activeContainer ? (
-                                <tr>
-                                    <td colSpan={6} style={{ textAlign: 'center', padding: '3rem', color: 'var(--mlab-grey)' }}>
-                                        <FolderPlus size={36} style={{ opacity: 0.4, marginBottom: '8px' }} />
-                                        <p style={{ margin: '0 0 12px 0', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                            No {activeFramework.toUpperCase()} Root Content Packages Provisioned
-                                        </p>
-                                        <button className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}>
-                                            <FolderPlus size={14} /> Provision First {activeFramework.toUpperCase()} Package
-                                        </button>
-                                    </td>
-                                </tr>
-                            ) : Object.keys(contentTree).length === 0 || activeUnits.length === 0 ? (
-                                <tr>
-                                    <td colSpan={6} style={{ textAlign: 'center', padding: '3rem', color: 'var(--mlab-grey)' }}>
-                                        <BookOpen size={36} style={{ opacity: 0.4, marginBottom: '8px' }} />
-                                        <p style={{ margin: '0 0 12px 0' }}>No learning units authored for "{activeContainer.title}".</p>
-                                        {selectedContainerId !== 'all' && (
-                                            <button className="lfm-btn lfm-btn--green" onClick={() => setShowBuilder(true)}>
-                                                <Layers size={14} /> Author Learning Units
-                                            </button>
-                                        )}
-                                    </td>
-                                </tr>
-                            ) : (
-                                Object.entries(contentTree).map(([rootContainerHeader, subMap]) => {
-                                    return (
-                                        <React.Fragment key={rootContainerHeader}>
-                                            <tr style={{ userSelect: 'none', cursor: 'default' }}>
-                                                <th
-                                                    colSpan={6}
-                                                    style={{
-                                                        padding: '12px 18px',
-                                                        background: 'var(--mlab-blue)',
-                                                        color: 'white',
-                                                        borderBottom: '3px solid var(--mlab-green)',
-                                                        textAlign: 'left',
-                                                        fontWeight: 'normal'
-                                                    }}
-                                                >
-                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                                            <div style={{ transform: 'scale(0.85)', transformOrigin: 'left center' }}>
-                                                                <CourseIllustrationGraphic
-                                                                    type={activeContainer.illustrationType || 'code'}
-                                                                    themeColor={activeContainer.themeColor}
-                                                                    framework={activeFramework}
-                                                                    size={20}
-                                                                />
-                                                            </div>
-                                                            <strong style={{ fontSize: '0.9rem', letterSpacing: '0.03em', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'white' }}>
-                                                                {rootContainerHeader}
-                                                            </strong>
-                                                        </div>
-
-                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                            {selectedContainerId !== 'all' && (
-                                                                <button
-                                                                    type="button"
-                                                                    className="lfm-btn lfm-btn--green"
-                                                                    style={{ padding: '4px 10px', height: '28px', fontSize: '0.72rem' }}
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        setShowBuilder(true);
-                                                                    }}
-                                                                >
-                                                                    <Layers size={13} /> Edit Curriculum
-                                                                </button>
-                                                            )}
-
-                                                            {selectedContainerId !== 'all' && (
-                                                                <button
-                                                                    type="button"
-                                                                    className="lfm-btn"
-                                                                    style={{ padding: '4px 10px', height: '28px', fontSize: '0.72rem', background: 'rgba(255,255,255,0.15)', color: 'white', border: '1px solid rgba(255,255,255,0.3)' }}
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        setShowRunsDrawer(true);
-                                                                    }}
-                                                                >
-                                                                    <Calendar size={13} /> Manage Timelines
-                                                                </button>
-                                                            )}
-
-                                                            <button
-                                                                type="button"
-                                                                className="lfm-btn lfm-btn--ghost"
-                                                                style={{ padding: '4px 10px', height: '28px', fontSize: '0.72rem', background: 'white', color: 'var(--mlab-blue)' }}
-                                                                onClick={(e) => {
-                                                                    e.stopPropagation();
-                                                                    setShowPackageAnalytics(true);
-                                                                }}
-                                                            >
-                                                                <BarChart3 size={13} /> Detailed Analytics
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                </th>
-                                            </tr>
-
-                                            {activeFramework === 'qcto' ? (
-                                                Object.entries(subMap).map(([typeLabel, modulesMap]) => {
-                                                    const isTypeExpanded = !collapsedTypes.has(typeLabel);
-                                                    const colors = getTypeColor(typeLabel);
-
-                                                    return (
-                                                        <React.Fragment key={typeLabel}>
-                                                            <tr
-                                                                className="row-animate-in"
-                                                                style={{ background: colors.bg, borderTop: `1px solid ${colors.border}`, cursor: 'pointer' }}
-                                                                onClick={() => toggleType(typeLabel)}
-                                                            >
-                                                                <td colSpan={6} style={{ padding: '10px 18px 10px 28px' }}>
-                                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                            {typeLabel.includes('Work') ? <Briefcase size={16} color={colors.text} /> : typeLabel.includes('Practical') ? <Award size={16} color={colors.text} /> : <BookOpen size={16} color={colors.text} />}
-                                                                            <strong style={{ color: colors.text, fontSize: '0.82rem', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                                                                {typeLabel}
-                                                                            </strong>
-                                                                        </div>
-                                                                        <ChevronDown size={16} color={colors.text} className={`chevron-rotate ${isTypeExpanded ? 'expanded' : ''}`} />
-                                                                    </div>
-                                                                </td>
-                                                            </tr>
-
-                                                            {isTypeExpanded && Object.entries(modulesMap as unknown as Record<string, Record<string, ExtendedLearningUnit[]>>)
-                                                                .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-                                                                .map(([modName, topicsMap]) => {
-                                                                    const isModExpanded = !collapsedModules.has(modName);
-                                                                    const moduleUnitsList = Object.values(topicsMap).flat();
-                                                                    const moduleDurationStr = calculateTimeLabel(moduleUnitsList);
-
-                                                                    return (
-                                                                        <React.Fragment key={modName}>
-                                                                            <tr className="row-animate-in" style={{ background: '#f8fafc', borderTop: '1px solid #e2e8f0', cursor: 'pointer' }} onClick={() => toggleModule(modName)}>
-                                                                                <td colSpan={6} style={{ padding: '8px 18px 8px 44px' }}>
-                                                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                                            <FolderOpen size={15} color="var(--mlab-blue)" />
-                                                                                            <strong style={{ color: 'var(--mlab-blue)', fontSize: '0.8rem', fontFamily: 'var(--font-heading)' }}>{modName}</strong>
-                                                                                            <span style={{ fontSize: '0.68rem', background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '2px 8px', fontWeight: 800, fontFamily: 'var(--font-heading)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                                                                                <Clock size={11} /> {moduleDurationStr} • {moduleUnitsList.length} lessons
-                                                                                            </span>
-                                                                                        </div>
-                                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                                            <button
-                                                                                                type="button"
-                                                                                                className="lfm-btn"
-                                                                                                title="Delete this module group and all its units."
-                                                                                                onClick={(e) => {
-                                                                                                    e.stopPropagation();
-                                                                                                    handleDeleteModuleGroup(modName);
-                                                                                                }}
-                                                                                                style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                                                                            >
-                                                                                                <Trash2 size={12} /> Delete Module
-                                                                                            </button>
-                                                                                            <ChevronDown size={14} color="#64748b" className={`chevron-rotate ${isModExpanded ? 'expanded' : ''}`} />
-                                                                                        </div>
-                                                                                    </div>
-                                                                                </td>
-                                                                            </tr>
-
-                                                                            {isModExpanded && Object.entries(topicsMap)
-                                                                                .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-                                                                                .map(([topName, topicUnits]) => {
-                                                                                    const isTopExpanded = !collapsedTopics.has(topName);
-
-                                                                                    return (
-                                                                                        <React.Fragment key={topName}>
-                                                                                            <tr className="row-animate-in" style={{ background: '#ffffff', borderTop: '1px solid #f1f5f9', cursor: 'pointer' }} onClick={() => toggleTopic(topName)}>
-                                                                                                <td colSpan={6} style={{ padding: '6px 18px 6px 60px' }}>
-                                                                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                                                            <Bookmark size={13} color="#0284c7" />
-                                                                                                            <span style={{ fontWeight: 700, color: '#334155', fontSize: '0.78rem' }}>{topName}</span>
-                                                                                                        </div>
-                                                                                                        <ChevronDown size={13} color="#94a3b8" className={`chevron-rotate ${isTopExpanded ? 'expanded' : ''}`} />
-                                                                                                    </div>
-                                                                                                </td>
-                                                                                            </tr>
-
-                                                                                            {isTopExpanded && (topicUnits as ExtendedLearningUnit[])
-                                                                                                .slice()
-                                                                                                .sort((a, b) => (Number(a.orderIndex) || 0) - (Number(b.orderIndex) || 0))
-                                                                                                .map((unit) => {
-                                                                                                    const ic = unit.interactiveCheck;
-                                                                                                    const isDeleting = deletingUnitIds.has(unit.id);
-                                                                                                    const hasExam = Boolean(unit.linkedAssessmentId || (unit as any).assessmentId || (unit as any).formalAssessmentId);
-
-                                                                                                    return (
-                                                                                                        <tr key={unit.id} className={isDeleting ? 'row-animate-out' : 'row-animate-in'} style={{ background: '#f8fafc', borderLeft: '4px solid #38bdf8' }}>
-                                                                                                            <td style={{ paddingLeft: '80px' }}>
-                                                                                                                <span style={{ fontFamily: 'var(--font-heading)', fontWeight: 800, color: '#64748b', fontSize: '0.78rem' }}>#{unit.orderIndex}</span>
-                                                                                                            </td>
-                                                                                                            <td><strong>{unit.title}</strong></td>
-                                                                                                            <td><span style={{ fontSize: '0.75rem', color: '#475569' }}>{unit.topicId}</span></td>
-                                                                                                            <td><span style={{ fontSize: '0.7rem', textTransform: 'uppercase', fontWeight: 800, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)' }}>{unit.unitType}</span></td>
-                                                                                                            <td>
-                                                                                                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                                                                                                                    {ic?.checkType === 'socratic_dialogue' && (
-                                                                                                                        <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b45309', background: '#fffbeb', padding: '2px 8px', border: '1px solid #fde68a', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-                                                                                                                            <Bot size={11} /> Socratic AI Chat
-                                                                                                                        </span>
-                                                                                                                    )}
-                                                                                                                    {ic?.checkType === 'oral_defense' && (
-                                                                                                                        <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6d28d9', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-                                                                                                                            <Sparkles size={11} /> AI Oral Defense
-                                                                                                                        </span>
-                                                                                                                    )}
-                                                                                                                    {ic?.checkType === 'spot_the_bug' && (
-                                                                                                                        <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#be123c', background: '#fff1f2', padding: '2px 8px', border: '1px solid #fecdd3', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-                                                                                                                            <Bug size={11} /> Spot-the-Bug
-                                                                                                                        </span>
-                                                                                                                    )}
-                                                                                                                    {hasExam && (
-                                                                                                                        <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6b21a8', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                                                                                            <Award size={11} /> Exam Linked
-                                                                                                                        </span>
-                                                                                                                    )}
-                                                                                                                    {(!ic || ic.checkType === 'none') && !hasExam && (
-                                                                                                                        <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>None</span>
-                                                                                                                    )}
-                                                                                                                </div>
-                                                                                                            </td>
-                                                                                                            <td style={{ textAlign: 'right' }}>
-                                                                                                                <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
-                                                                                                                    <button
-                                                                                                                        type="button"
-                                                                                                                        title="Inspect unit submissions and completion stats."
-                                                                                                                        onClick={(e) => {
-                                                                                                                            e.stopPropagation();
-                                                                                                                            setAnalyticsUnit(unit);
-                                                                                                                        }}
-                                                                                                                        className="lfm-btn lfm-btn--ghost"
-                                                                                                                        style={{ padding: '3px 8px', fontSize: '0.68rem' }}
-                                                                                                                    >
-                                                                                                                        <BarChart3 size={12} /> Lesson Analytics
-                                                                                                                    </button>
-                                                                                                                    <button
-                                                                                                                        type="button"
-                                                                                                                        title="Delete this single lesson unit."
-                                                                                                                        onClick={() => handleDeleteUnit(unit.id)}
-                                                                                                                        className="lfm-btn"
-                                                                                                                        style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer' }}
-                                                                                                                    >
-                                                                                                                        <Trash2 size={12} />
-                                                                                                                    </button>
-                                                                                                                </div>
-                                                                                                            </td>
-                                                                                                        </tr>
-                                                                                                    );
-                                                                                                })}
-                                                                                        </React.Fragment>
-                                                                                    );
-                                                                                })}
-                                                                        </React.Fragment>
-                                                                    );
-                                                                })}
-                                                        </React.Fragment>
-                                                    );
-                                                })
-                                            ) : (
-                                                /* SECAM Framework Mapping */
-                                                Object.entries(subMap)
-                                                    .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-                                                    .map(([sprintName, daysMap]) => {
-                                                        const isModExpanded = !collapsedModules.has(sprintName);
-                                                        const sprintUnitsList = Object.values(daysMap as Record<string, { _units?: ExtendedLearningUnit[] }>)
-                                                            .flatMap(d => d._units || []);
-                                                        const sprintDurationStr = calculateTimeLabel(sprintUnitsList);
-
-                                                        return (
-                                                            <React.Fragment key={sprintName}>
-                                                                <tr className="row-animate-in" style={{ background: '#f0f9ff', borderTop: '1px solid #bae6fd', cursor: 'pointer' }} onClick={() => toggleModule(sprintName)}>
-                                                                    <td colSpan={6} style={{ padding: '10px 18px 10px 28px' }}>
-                                                                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                                <Zap size={16} color="#0284c7" />
-                                                                                <strong style={{ color: '#0369a1', fontSize: '0.85rem', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                                                                    {sprintName}
-                                                                                </strong>
-
-                                                                                <span style={{ fontSize: '0.68rem', background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '2px 8px', fontWeight: 800, fontFamily: 'var(--font-heading)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                                                                    <Clock size={11} /> {sprintDurationStr} • {sprintUnitsList.length} lessons
-                                                                                </span>
-                                                                            </div>
-
-                                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                                <button
-                                                                                    type="button"
-                                                                                    className="lfm-btn"
-                                                                                    title="Delete this entire sprint and all contained lessons."
-                                                                                    onClick={(e) => {
-                                                                                        e.stopPropagation();
-                                                                                        handleDeleteSprintGroup(sprintName);
-                                                                                    }}
-                                                                                    style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                                                                >
-                                                                                    <Trash2 size={12} /> Delete Sprint
-                                                                                </button>
-                                                                                <ChevronDown size={16} color="#0284c7" className={`chevron-rotate ${isModExpanded ? 'expanded' : ''}`} />
-                                                                            </div>
-                                                                        </div>
-                                                                    </td>
-                                                                </tr>
-
-                                                                {isModExpanded && Object.entries(daysMap as unknown as Record<string, { _units?: ExtendedLearningUnit[] }>)
-                                                                    .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-                                                                    .map(([dayName, unitObj]) => {
-                                                                        const isTopExpanded = !collapsedTopics.has(dayName);
-                                                                        const dayUnits = unitObj._units || [];
-                                                                        const dayDurationStr = calculateTimeLabel(dayUnits);
-
-                                                                        return (
-                                                                            <React.Fragment key={dayName}>
-                                                                                <tr className="row-animate-in" style={{ background: '#ffffff', borderTop: '1px solid #e0f2fe', cursor: 'pointer' }} onClick={() => toggleTopic(dayName)}>
-                                                                                    <td colSpan={6} style={{ padding: '6px 18px 6px 44px' }}>
-                                                                                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                                                <Bookmark size={13} color="#0284c7" />
-                                                                                                <span style={{ fontWeight: 700, color: '#334155', fontSize: '0.78rem' }}>{dayName}</span>
-                                                                                                <span style={{ fontSize: '0.65rem', background: '#f1f5f9', padding: '1px 6px', color: '#64748b' }}>
-                                                                                                    {dayDurationStr} • {dayUnits.length} Lessons
-                                                                                                </span>
-                                                                                            </div>
-                                                                                            <ChevronDown size={13} color="#94a3b8" className={`chevron-rotate ${isTopExpanded ? 'expanded' : ''}`} />
-                                                                                        </div>
-                                                                                    </td>
-                                                                                </tr>
-
-                                                                                {isTopExpanded && dayUnits
-                                                                                    .slice()
-                                                                                    .sort((a, b) => (Number(a.orderIndex) || 0) - (Number(b.orderIndex) || 0))
-                                                                                    .map((unit) => {
-                                                                                        const ic = unit.interactiveCheck;
-                                                                                        const isDeleting = deletingUnitIds.has(unit.id);
-                                                                                        const hasExam = Boolean(unit.linkedAssessmentId || (unit as any).assessmentId || (unit as any).formalAssessmentId);
-
-                                                                                        return (
-                                                                                            <tr key={unit.id} className={isDeleting ? 'row-animate-out' : 'row-animate-in'} style={{ background: '#f8fafc', borderLeft: '4px solid #0284c7' }}>
-                                                                                                <td style={{ paddingLeft: '64px' }}>
-                                                                                                    <span style={{ fontFamily: 'var(--font-heading)', fontWeight: 800, color: '#64748b', fontSize: '0.78rem' }}>#{unit.orderIndex}</span>
-                                                                                                </td>
-                                                                                                <td>
-                                                                                                    <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                                                                                        <strong style={{ color: 'var(--mlab-blue)', fontSize: '0.85rem' }}>{unit.title}</strong>
-                                                                                                        <span style={{ fontSize: '0.7rem', color: 'var(--mlab-grey)', display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
-                                                                                                            <Clock size={10} /> ~{unit.estimatedMinutes} Mins {unit.isRequired && '• Mandatory'}
-                                                                                                        </span>
-                                                                                                    </div>
-                                                                                                </td>
-                                                                                                <td><span style={{ fontSize: '0.75rem', fontWeight: 600, color: '#475569' }}>{unit.dayOrLessonTitle}</span></td>
-                                                                                                <td>
-                                                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', textTransform: 'uppercase', fontWeight: 800, color: '#0284c7', fontFamily: 'var(--font-heading)' }}>
-                                                                                                        {unit.unitType === 'video' && <Video size={12} />}
-                                                                                                        {unit.unitType === 'reading' && <FileText size={12} />}
-                                                                                                        {unit.unitType === 'interactive_code' && <Code size={12} />}
-                                                                                                        {unit.unitType}
-                                                                                                    </span>
-                                                                                                </td>
-                                                                                                <td>
-                                                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                                                                                                        {ic?.checkType === 'socratic_dialogue' && (
-                                                                                                            <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b45309', background: '#fffbeb', padding: '2px 8px', border: '1px solid #fde68a', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-                                                                                                                <Bot size={11} /> Socratic AI Chat
-                                                                                                            </span>
-                                                                                                        )}
-                                                                                                        {ic?.checkType === 'oral_defense' && (
-                                                                                                            <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6d28d9', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-                                                                                                                <Sparkles size={11} /> AI Oral Defense
-                                                                                                            </span>
-                                                                                                        )}
-                                                                                                        {ic?.checkType === 'spot_the_bug' && (
-                                                                                                            <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#be123c', background: '#fff1f2', padding: '2px 8px', border: '1px solid #fecdd3', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-                                                                                                                <Bug size={11} /> Spot-the-Bug
-                                                                                                            </span>
-                                                                                                        )}
-                                                                                                        {hasExam && (
-                                                                                                            <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6b21a8', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                                                                                                <Award size={11} /> Exam Linked
-                                                                                                            </span>
-                                                                                                        )}
-                                                                                                        {(!ic || ic.checkType === 'none') && !hasExam && (
-                                                                                                            <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>None</span>
-                                                                                                        )}
-                                                                                                    </div>
-                                                                                                </td>
-                                                                                                <td style={{ textAlign: 'right' }}>
-                                                                                                    <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
-                                                                                                        <button
-                                                                                                            type="button"
-                                                                                                            title="Inspect unit submissions and completion stats."
-                                                                                                            onClick={(e) => {
-                                                                                                                e.stopPropagation();
-                                                                                                                setAnalyticsUnit(unit);
-                                                                                                            }}
-                                                                                                            className="lfm-btn lfm-btn--ghost"
-                                                                                                            style={{ padding: '3px 8px', fontSize: '0.68rem' }}
-                                                                                                        >
-                                                                                                            <BarChart3 size={12} /> Lesson Analytics
-                                                                                                        </button>
-                                                                                                        <button
-                                                                                                            type="button"
-                                                                                                            title="Delete this single lesson unit."
-                                                                                                            onClick={() => handleDeleteUnit(unit.id)}
-                                                                                                            className="lfm-btn"
-                                                                                                            style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer' }}
-                                                                                                        >
-                                                                                                            <Trash2 size={12} />
-                                                                                                        </button>
-                                                                                                    </div>
-                                                                                                </td>
-                                                                                            </tr>
-                                                                                        );
-                                                                                    })}
-                                                                            </React.Fragment>
-                                                                        );
-                                                                    })}
-                                                            </React.Fragment>
-                                                        );
-                                                    })
-                                            )}
-                                        </React.Fragment>
-                                    );
-                                })
-                            )}
-                        </tbody>
+                        <tbody>{renderTableBody()}</tbody>
                     </table>
                 </div>
-            </div>
+            </section>
 
-            {/* MODAL 1: NEW ROOT CONTAINER CREATION MODAL */}
+            {/* ── MODAL: NEW ROOT PACKAGE ── */}
             {showRootModal && createPortal(
-                <div className="lfm-overlay" style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
-                    <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', width: '100%', display: 'flex', flexDirection: 'column', backgroundColor: '#fff', borderRadius: '0px', overflow: 'hidden' }}>
-                        <div className="lfm-header" style={{ flexShrink: 0, borderRadius: '0px' }}>
-                            <h2 className="lfm-header__title">
-                                <FolderPlus size={18} /> Provision New Root Content Package
-                            </h2>
-                            <button className="lfm-close-btn" onClick={() => setShowRootModal(false)}><X size={20} /></button>
+                <div className="lfm-overlay" style={{ zIndex: 9999 }}>
+                    <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 640 }}>
+                        <div className="lfm-header">
+                            <h2 className="lfm-header__title"><FolderPlus size={18} /> Provision New Root Content Package</h2>
+                            <button type="button" className="lfm-close-btn" onClick={() => setShowRootModal(false)} aria-label="Close"><X size={20} /></button>
                         </div>
 
-                        <form onSubmit={handleSaveRootContainer} style={{ display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, overflow: 'hidden' }}>
-                            <div className="lfm-body" style={{ flex: '1 1 auto', overflowY: 'auto', minHeight: 0, padding: '20px' }}>
-                                <div className="lfm-section-hdr"><Building2 size={13} /> Framework Target</div>
-
-                                <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.25rem' }}>
-                                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 700, color: rootFramework === 'secam' ? '#0284c7' : '#64748b', background: rootFramework === 'secam' ? '#e0f2fe' : '#f8fafc', padding: '10px 16px', borderRadius: '0px', border: `1px solid ${rootFramework === 'secam' ? '#bae6fd' : '#cbd5e1'}`, flex: 1 }}>
-                                        <input
-                                            type="radio"
-                                            name="rootFramework"
-                                            value="secam"
-                                            checked={rootFramework === 'secam'}
-                                            onChange={() => {
-                                                setRootFramework('secam');
-                                                if (!isRefIdManuallyEdited) {
-                                                    setRootRefId(generateReferenceId(rootTitle, 'secam', containers));
-                                                }
-                                            }}
-                                        />
-                                        <Zap size={16} color="#0284c7" /> SECAM Bootcamp (CodeTribe)
-                                    </label>
-
-                                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 700, color: rootFramework === 'qcto' ? '#15803d' : '#64748b', background: rootFramework === 'qcto' ? '#dcfce7' : '#f8fafc', padding: '10px 16px', borderRadius: '0px', border: `1px solid ${rootFramework === 'qcto' ? '#bbf7d0' : '#cbd5e1'}`, flex: 1 }}>
-                                        <input
-                                            type="radio"
-                                            name="rootFramework"
-                                            value="qcto"
-                                            checked={rootFramework === 'qcto'}
-                                            onChange={() => {
-                                                setRootFramework('qcto');
-                                                if (!isRefIdManuallyEdited) {
-                                                    setRootRefId(generateReferenceId(rootTitle, 'qcto', containers));
-                                                }
-                                            }}
-                                        />
-                                        <GraduationCap size={16} color="#15803d" /> QCTO Qualification
-                                    </label>
+                        <form onSubmit={handleSaveRootContainer} noValidate style={{ display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, overflow: 'hidden' }}>
+                            <div className="lfm-body">
+                                <div>
+                                    <div className="lfm-section-hdr"><Building2 size={13} /> Framework Target</div>
+                                    <div className="ca-choice-grid">
+                                        {([
+                                            { k: 'secam', label: 'SECAM Bootcamp', sub: 'CodeTribe sprint-based programme', icon: <Zap size={16} color="var(--mlab-green-dark)" /> },
+                                            { k: 'qcto', label: 'QCTO Qualification', sub: 'Modules, topics & logbooks', icon: <GraduationCap size={16} color="var(--mlab-green-dark)" /> },
+                                        ] as const).map(o => (
+                                            <label key={o.k} className={`ca-choice ${rootFramework === o.k ? 'is-checked' : ''}`}>
+                                                <input type="radio" name="rootFramework" value={o.k} checked={rootFramework === o.k}
+                                                    onChange={() => {
+                                                        setRootFramework(o.k);
+                                                        if (!isRefIdManuallyEdited) setRootRefId(generateReferenceId(rootTitle, o.k, containers));
+                                                    }} />
+                                                <div><strong>{o.icon} {o.label}</strong><span>{o.sub}</span></div>
+                                            </label>
+                                        ))}
+                                    </div>
                                 </div>
 
-                                <div className="lfm-grid">
-                                    <div className="lfm-fg lfm-fg--full">
-                                        <label>Root Content Package Name *</label>
-                                        <input
-                                            className="lfm-input"
-                                            required
-                                            value={rootTitle}
-                                            onChange={e => {
-                                                const nextTitle = e.target.value;
-                                                setRootTitle(nextTitle);
-                                                if (!isRefIdManuallyEdited) {
-                                                    setRootRefId(generateReferenceId(nextTitle, rootFramework, containers));
-                                                }
-                                            }}
-                                            placeholder={rootFramework === 'secam' ? 'e.g. CodeTribe Academy' : 'e.g. MICT SETA 12-Month Internship (2026/2027)'}
-                                            style={{ borderRadius: '0px' }}
-                                        />
-                                    </div>
-                                    <div className="lfm-fg lfm-fg--full">
-                                        <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                            <span>Reference ID * (Auto-Generated)</span>
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    setIsRefIdManuallyEdited(false);
-                                                    setRootRefId(generateReferenceId(rootTitle, rootFramework, containers));
-                                                }}
-                                                style={{
-                                                    background: 'transparent',
-                                                    border: 'none',
-                                                    color: '#0284c7',
-                                                    fontSize: '0.72rem',
-                                                    fontWeight: 700,
-                                                    cursor: 'pointer',
-                                                    padding: 0,
-                                                    textTransform: 'uppercase'
-                                                }}
-                                            >
-                                                ↻ Regenerate
-                                            </button>
-                                        </label>
-                                        <input
-                                            className="lfm-input"
-                                            required
-                                            value={rootRefId}
-                                            onChange={e => {
-                                                setIsRefIdManuallyEdited(true);
-                                                setRootRefId(e.target.value.toUpperCase());
-                                            }}
-                                            placeholder={rootFramework === 'secam' ? 'e.g. REF-SECAM-CTA-2026-412' : 'e.g. REF-QCTO-MS1I-2026-809'}
-                                            style={{ borderRadius: '0px', fontFamily: 'monospace', fontWeight: 700 }}
-                                        />
-                                    </div>
-
-                                    {rootFramework === 'qcto' && (
+                                <div>
+                                    <div className="lfm-section-hdr"><Package size={13} /> Package Details</div>
+                                    <div className="lfm-grid">
                                         <div className="lfm-fg lfm-fg--full">
-                                            <label>Guide Blueprint Template (Optional)</label>
-                                            <select className="lfm-input" value={rootTemplateId} onChange={e => setRootTemplateId(e.target.value)} style={{ borderRadius: '0px' }}>
-                                                <option value="">-- No Structural Template --</option>
-                                                {programmes.map((t: ProgrammeTemplate) => (
-                                                    <option key={t.id} value={t.id}>{t.name} [{t.saqaId || (t as { code?: string }).code || t.id}]</option>
-                                                ))}
-                                            </select>
+                                            <label>Root Content Package Name *</label>
+                                            <input className="lfm-input" required autoFocus value={rootTitle}
+                                                onChange={e => {
+                                                    const nextTitle = e.target.value;
+                                                    setRootTitle(nextTitle);
+                                                    if (!isRefIdManuallyEdited) setRootRefId(generateReferenceId(nextTitle, rootFramework, containers));
+                                                }}
+                                                placeholder={rootFramework === 'secam' ? 'e.g. CodeTribe Academy' : 'e.g. MICT SETA 12-Month Internship (2026/2027)'} />
                                         </div>
-                                    )}
+                                        <div className="lfm-fg lfm-fg--full">
+                                            <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                                <span>Reference ID * (auto-generated)</span>
+                                                <button type="button" className="ca-link-btn"
+                                                    onClick={() => { setIsRefIdManuallyEdited(false); setRootRefId(generateReferenceId(rootTitle, rootFramework, containers)); }}>
+                                                    ↻ Regenerate
+                                                </button>
+                                            </label>
+                                            <input className="lfm-input ca-mono" required value={rootRefId}
+                                                onChange={e => { setIsRefIdManuallyEdited(true); setRootRefId(e.target.value.toUpperCase()); }}
+                                                placeholder={rootFramework === 'secam' ? 'e.g. REF-SECAM-CTA-2026-412' : 'e.g. REF-QCTO-MS1I-2026-809'} />
+                                        </div>
+
+                                        {rootFramework === 'qcto' && (
+                                            <div className="lfm-fg lfm-fg--full">
+                                                <label>Guide Blueprint Template (optional)</label>
+                                                <select className="lfm-input lfm-select" value={rootTemplateId} onChange={e => setRootTemplateId(e.target.value)}>
+                                                    <option value="">-- No Structural Template --</option>
+                                                    {programmes.map((t: ProgrammeTemplate) => (
+                                                        <option key={t.id} value={t.id}>{t.name} [{t.saqaId || (t as { code?: string }).code || t.id}]</option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
                             </div>
 
-                            <div className="lfm-footer" style={{ flexShrink: 0, borderRadius: '0px' }}>
+                            <div className="lfm-footer">
                                 <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setShowRootModal(false)}>Cancel</button>
-                                <button type="submit" className="lfm-btn lfm-btn--primary">
-                                    Create Content Package
-                                </button>
+                                <button type="submit" className="lfm-btn lfm-btn--primary"><FolderPlus size={13} /> Create Content Package</button>
                             </div>
                         </form>
                     </div>
@@ -1431,13 +1682,14 @@ export const ContentAuthoring: React.FC = () => {
                 document.body
             )}
 
-            {/* MODAL 2: CONTENT BUILDER MODAL */}
+            {/* ── MODAL: CONTENT BUILDER ── */}
             {showBuilder && activeContainer && createPortal(
                 <ContentBuilderModal
                     activeContainer={activeContainer}
                     activeFramework={activeFramework}
                     linkedTemplate={linkedTemplate}
                     initialUnits={activeUnits}
+                    readOnly={!canEditActiveContainer}
                     onClose={() => setShowBuilder(false)}
                     isMockMode={false}
                     onSaveBatch={async (drafts, toDeleteIds, checkpointMetadata) => {
@@ -1479,13 +1731,26 @@ export const ContentAuthoring: React.FC = () => {
                             }
                             setUnits(savedUnits);
 
-                            if (activeContainer?.id && activeContainer.id !== 'all' && checkpointMetadata) {
+                            if (activeContainer?.id && activeContainer.id !== 'all') {
                                 const containerRef = doc(db, 'content_containers', activeContainer.id);
+                                const ownershipPatch = !activeContainer.createdBy && user?.uid
+                                    ? {
+                                        createdBy: user.uid,
+                                        createdByName: user.fullName || user.email || 'Administrator',
+                                        visibility: activeContainer.visibility || 'org'
+                                    }
+                                    : {};
+
                                 await updateDoc(containerRef, {
-                                    checkpointMetadata,
+                                    ...(checkpointMetadata ? { checkpointMetadata } : {}),
+                                    ...ownershipPatch,
                                     updatedAt: serverTimestamp()
                                 }).catch(async () => {
-                                    await setDoc(containerRef, { checkpointMetadata, updatedAt: new Date().toISOString() }, { merge: true });
+                                    await setDoc(containerRef, {
+                                        ...(checkpointMetadata ? { checkpointMetadata } : {}),
+                                        ...ownershipPatch,
+                                        updatedAt: new Date().toISOString()
+                                    }, { merge: true });
                                 });
                             }
 
@@ -1500,9 +1765,10 @@ export const ContentAuthoring: React.FC = () => {
                 document.body
             )}
 
-            {/* MODAL 3: LAUNCH COHORT RUN MODAL */}
+            {/* ── MODAL: LAUNCH COHORT RUN ── */}
             {showLaunchCohortModal && launchModalRun && activeContainer && createPortal(
                 <LaunchCohortModal
+                    containerData={activeContainer}
                     isOpen={showLaunchCohortModal}
                     run={launchModalRun}
                     containerTitle={activeContainer.title}
@@ -1518,13 +1784,130 @@ export const ContentAuthoring: React.FC = () => {
                 document.body
             )}
 
-            {/* DRAWER: MANAGE TIMELINES / COHORT RUNS */}
+            {/* ── MODAL: SHARE & COLLABORATE ── */}
+            {showShareModal && activeContainer && activeContainer.id !== 'all' && createPortal(
+                <div className="lfm-overlay" onClick={() => setShowShareModal(false)} style={{ zIndex: 9999 }}>
+                    <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 620 }}>
+                        <div className="lfm-header">
+                            <h2 className="lfm-header__title"><Share2 size={18} /> Share &amp; Collaborate</h2>
+                            <button type="button" className="lfm-close-btn" onClick={() => setShowShareModal(false)} aria-label="Close"><X size={20} /></button>
+                        </div>
+
+                        <div className="lfm-body">
+                            <div style={{ fontFamily: 'var(--font-heading)', fontSize: '1rem', letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--mlab-blue)' }}>
+                                {activeContainer.title}
+                            </div>
+
+                            <div className="ca-panel">
+                                <div>
+                                    <strong><Globe size={15} color="var(--mlab-green-dark)" /> Publish to Organization Catalog</strong>
+                                    <span className="ca-panel__sub">All facilitators can view, duplicate to their workspace, or launch cohort runs (read-only).</span>
+                                </div>
+                                <label className="ca-switch" aria-label="Publish to organization catalog">
+                                    <input type="checkbox" checked={activeContainer.visibility === 'org' || !activeContainer.createdBy}
+                                        onChange={(e) => handleToggleOrgCatalog(e.target.checked)} />
+                                    <span className="ca-switch__track" />
+                                </label>
+                            </div>
+
+                            <div>
+                                <div className="lfm-section-hdr"><UserPlus size={13} /> Invite Staff Collaborator</div>
+                                <div className="lfm-fg" style={{ gap: 8 }}>
+                                    <input type="text" className="lfm-input" placeholder="Filter staff by name, email or role…"
+                                        value={shareSearch} onChange={(e) => setShareSearch(e.target.value)} />
+                                    <div className="ca-invite">
+                                        <select className="lfm-input lfm-select" value={selectedStaffUid} onChange={(e) => setSelectedStaffUid(e.target.value)}>
+                                            <option value="">-- Select Facilitator / Assessor --</option>
+                                            {filteredStaffForShare.map((s: any) => (
+                                                <option key={s.id} value={s.authUid || s.id}>
+                                                    {s.fullName} ({s.role}){!staffHasContentAccess(s) ? ' — Requires Admin Approval' : ''}
+                                                </option>
+                                            ))}
+                                        </select>
+                                        <select className="lfm-input lfm-select" value={selectedCollabRole} onChange={(e) => setSelectedCollabRole(e.target.value as CollaboratorRole)}>
+                                            <option value="co_author">Co-Author</option>
+                                            <option value="editor">Editor</option>
+                                            <option value="viewer">Viewer</option>
+                                        </select>
+                                        <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleAddCollaborator} disabled={!selectedStaffUid || isSharing}>
+                                            <UserPlus size={14} /> {isSharing ? 'Saving…' : 'Add'}
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {selectedStaffMember && selectedStaffLacksContentAccess && (
+                                    <div className="ca-notice">
+                                        <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                                        <span>
+                                            {isSuperOrAdmin
+                                                ? <><strong>{selectedStaffMember.fullName}</strong> doesn't have Content Studio privileges yet. Adding them will automatically enable access for their account.</>
+                                                : <><strong>{selectedStaffMember.fullName}</strong> doesn't have Content Studio privileges. Adding them will submit an <strong>access request to Admin</strong>; the share activates once approved.</>}
+                                        </span>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div>
+                                <div className="lfm-section-hdr"><Users size={13} /> People With Access</div>
+                                <div className="ca-people">
+                                    <div className="ca-person ca-person--owner">
+                                        <div className="ca-person__main">
+                                            <span className="ca-avatar">{initialsOf(activeContainer.createdByName || 'Owner')}</span>
+                                            <div>
+                                                <div className="ca-person__name">{activeContainer.createdByName || 'Package Owner'}</div>
+                                                <div className="ca-person__email">Creator</div>
+                                            </div>
+                                        </div>
+                                        <span className="ca-chip ca-chip--green">Owner</span>
+                                    </div>
+
+                                    {Object.values(activeContainer.collaborators || {}).map((c) => {
+                                        const pendingApproval = c.status === 'pending_approval';
+                                        const pendingAcceptance = c.status === 'pending_acceptance';
+                                        return (
+                                            <div key={c.uid} className={`ca-person ${pendingApproval || pendingAcceptance ? 'ca-person--pending' : ''}`}>
+                                                <div className="ca-person__main">
+                                                    <span className="ca-avatar">{initialsOf(c.fullName)}</span>
+                                                    <div style={{ minWidth: 0 }}>
+                                                        <div className="ca-person__name">{c.fullName}</div>
+                                                        {c.email && <div className="ca-person__email">{c.email}</div>}
+                                                        <div style={{ marginTop: 4 }}>
+                                                            {pendingApproval ? <span className="ca-chip" style={{ background: '#fef3c7', color: '#b45309', borderColor: '#fcd34d' }}>Pending admin approval</span>
+                                                                : pendingAcceptance ? <span className="ca-chip" style={{ background: '#fef3c7', color: '#b45309', borderColor: '#fcd34d' }}>Pending — not yet accessed</span>
+                                                                    : <span className="ca-chip ca-chip--green">Active</span>}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <div className="ca-person__side">
+                                                    <span className={`ca-chip ${c.role === 'viewer' ? '' : 'ca-chip--blue'}`}>{c.role === 'co_author' ? 'Co-Author' : c.role}</span>
+                                                    <button type="button" className="ca-iconbtn" onClick={() => handleRemoveCollaborator(c.uid)} title="Remove access" aria-label={`Remove ${c.fullName}`}>
+                                                        <Trash2 size={15} />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="lfm-footer">
+                            <button type="button" className="lfm-btn lfm-btn--primary" onClick={() => setShowShareModal(false)}>Done</button>
+                        </div>
+                    </div>
+                </div>,
+                document.body
+            )}
+
+            {/* ── DRAWER: MANAGE TIMELINES ── */}
             {showRunsDrawer && activeContainer && createPortal(
                 <CohortRunsDrawer
                     isOpen={showRunsDrawer}
                     onClose={() => setShowRunsDrawer(false)}
                     containerId={selectedContainerId}
                     containerName={activeContainer.title || 'Unknown Package'}
+                    containerData={activeContainer}
+                    canEdit={canEditActiveContainer}
                     cohorts={cohorts}
                     onLaunchNew={(run: CohortRun) => {
                         setLaunchModalRun(run);
@@ -1541,1532 +1924,3 @@ export const ContentAuthoring: React.FC = () => {
         </div>
     );
 };
-
-
-
-// // src/pages/AdminDashboard/ContentAuthoring/ContentAuthoring.tsx
-
-// import React, { useState, useEffect, useMemo } from 'react';
-// import {
-//     collection, query, where, onSnapshot,
-//     doc, setDoc, serverTimestamp,
-//     updateDoc
-// } from 'firebase/firestore';
-// import { db } from '../../../lib/firebase';
-// import { useStore } from '../../../store/useStore';
-// import { useToast } from '../../../components/common/Toast/Toast';
-// import { createPortal } from 'react-dom';
-// import Tooltip from '../../../components/common/Tooltip/Tooltip';
-// import {
-//     Video, FileText, Code,
-//     PlayCircle, Bot, Sparkles,
-//     Bug, Search, BookOpen, Clock, Layers, Zap, GraduationCap,
-//     ChevronDown, FolderOpen, Bookmark, Briefcase, Award, Building2, FolderPlus, BarChart3, Trash2, X,
-//     Calendar, Package
-// } from 'lucide-react';
-// import type { LearningUnit, ContentContainer, CohortRun, AccreditationConfig, TimeBoundConfig, AccreditationBody } from '../../../types/content.types';
-// import type { ProgrammeTemplate, Cohort } from '../../../types';
-// import { ContentBuilderModal } from './ContentBuilderModal';
-// import { LaunchCohortModal } from './LaunchCohortModal';
-// import { CohortRunsDrawer } from './CohortRunsDrawer';
-// import { saveLearningUnit, deleteLearningUnit } from '../../../services/contentService';
-
-// import '../../../components/admin/ProgrammeFormModal/ProgrammeFormModal.css';
-// import './ContentAuthoring.css';
-// import { StatusModal, type StatusType } from '../../../components/common/StatusModal/StatusModal';
-// import { CourseIllustrationGraphic } from '../../LearnerPortal/LearnerContentHub/types';
-// import { CurriculumAnalyticsDashboard } from './LessonAnalyticsModal';
-// import type { FacilitatorInfo } from '../../../components/common/CourseMetadataSettingsPanel/CourseMetadataSettingsPanel';
-
-// export interface ExtendedLearningUnit extends LearningUnit {
-//     containerName?: string;
-//     referenceId?: string;
-//     linkedAssessmentId?: string | null;
-//     assessmentId?: string | null;
-//     formalAssessmentId?: string | null;
-//     unlinkedPolicy?: 'soft_gate' | 'hard_gate';
-//     _isDraft?: boolean;
-//     _expanded?: boolean;
-//     _isSaving?: boolean;
-// }
-
-// export interface EnrichedContentContainer extends Omit<ContentContainer, 'accreditationBody'> {
-//     defaultAccreditation?: AccreditationConfig;
-//     accreditationBody?: AccreditationBody | string;
-//     courseworkHours?: number;
-//     contentHours?: number;
-//     estimatedTotalHours?: number;
-//     defaultTimeBoundConfig?: TimeBoundConfig;
-//     timeBoundConfig?: TimeBoundConfig;
-//     illustrationType?: string;
-//     themeColor?: string;
-//     description?: string;
-//     level?: string;
-//     prerequisites?: string[];
-//     learningOutcomes?: string[];
-//     targetAudience?: string[];
-//     isCertificateAwarded?: boolean;
-//     tags?: string[];
-//     instructors?: FacilitatorInfo[];
-//     materialIncludes?: string[];
-//     previewVideoUrl?: string;
-//     checkpointScope?: 'per_lesson' | 'per_day' | 'per_sprint';
-//     checkpointMetadata?: {
-//         secamStructure?: Array<{ title?: string;[key: string]: unknown }>;
-//         [key: string]: unknown;
-//     };
-// }
-
-// export const ContentAuthoring: React.FC = () => {
-//     const toast = useToast();
-
-//     const {
-//         programmes = [],
-//         cohorts = [],
-//         fetchProgrammes,
-//         fetchCohorts
-//     } = useStore() as {
-//         programmes: ProgrammeTemplate[];
-//         cohorts: Cohort[];
-//         fetchProgrammes: () => Promise<void>;
-//         fetchCohorts: () => Promise<void>;
-//     };
-
-//     const [containers, setContainers] = useState<EnrichedContentContainer[]>([]);
-//     const [selectedContainerId, setSelectedContainerId] = useState<string>('all');
-//     const [units, setUnits] = useState<ExtendedLearningUnit[]>([]);
-//     const [loadingContainers, setLoadingContainers] = useState(true);
-//     const [loadingUnits, setLoadingUnits] = useState(false);
-//     const [searchTerm, setSearchTerm] = useState('');
-
-//     const [deletingUnitIds, setDeletingUnitIds] = useState<Set<string>>(new Set());
-
-//     const [activeFramework, setActiveFramework] = useState<'qcto' | 'secam'>('secam');
-
-//     const [expandedTypes, setExpandedTypes] = useState<Set<string>>(new Set([
-//         'Knowledge Modules (KM)',
-//         'Practical Skill Modules (PM)',
-//         'Work Experience Modules (WM)',
-//         'Bootcamp Agile Sprints'
-//     ]));
-//     const [expandedModules, setExpandedModules] = useState<Set<string>>(new Set());
-//     const [expandedTopics, setExpandedTopics] = useState<Set<string>>(new Set());
-
-//     const [showRootModal, setShowRootModal] = useState(false);
-//     const [rootTitle, setRootTitle] = useState('');
-//     const [rootRefId, setRootRefId] = useState('');
-//     const [rootFramework, setRootFramework] = useState<'qcto' | 'secam'>('secam');
-//     const [rootTemplateId, setRootTemplateId] = useState('');
-
-//     const [showBuilder, setShowBuilder] = useState(false);
-
-//     const [showLaunchCohortModal, setShowLaunchCohortModal] = useState(false);
-//     const [launchModalRun, setLaunchModalRun] = useState<CohortRun | null>(null);
-
-//     const [showRunsDrawer, setShowRunsDrawer] = useState(false);
-
-//     const [showPackageAnalytics, setShowPackageAnalytics] = useState(false);
-//     const [analyticsUnit, setAnalyticsUnit] = useState<ExtendedLearningUnit | null>(null);
-//     const [selectedAnalyticsCohortId, setSelectedAnalyticsCohortId] = useState<string | null>(null);
-
-//     const [statusModal, setStatusModal] = useState<{
-//         isOpen: boolean;
-//         type: StatusType;
-//         title: string;
-//         message: string;
-//         onConfirm?: () => void;
-//         confirmText?: string;
-//         cancelText?: string;
-//     }>({ isOpen: false, type: 'info', title: '', message: '' });
-
-//     useEffect(() => {
-//         const searchParams = new URLSearchParams(window.location.search);
-//         const fwParam = searchParams.get('framework') as 'qcto' | 'secam' | null;
-//         const containerParam = searchParams.get('containerId');
-//         const modalParam = searchParams.get('modal');
-
-//         if (fwParam === 'qcto' || fwParam === 'secam') {
-//             setActiveFramework(fwParam);
-//         }
-//         if (containerParam) {
-//             setSelectedContainerId(containerParam);
-//         }
-//         if (modalParam === 'builder') {
-//             setShowBuilder(true);
-//         } else if (modalParam === 'launch') {
-//             setShowLaunchCohortModal(true);
-//         } else if (modalParam === 'package_analytics') {
-//             setShowPackageAnalytics(true);
-//         } else if (modalParam === 'root') {
-//             setShowRootModal(true);
-//         }
-//     }, []);
-
-//     useEffect(() => {
-//         const searchParams = new URLSearchParams(window.location.search);
-
-//         if (activeFramework) searchParams.set('framework', activeFramework);
-//         else searchParams.delete('framework');
-
-//         if (selectedContainerId) searchParams.set('containerId', selectedContainerId);
-//         else searchParams.delete('containerId');
-
-//         if (showBuilder) {
-//             searchParams.set('modal', 'builder');
-//             searchParams.delete('unitId');
-//         } else if (showLaunchCohortModal || launchModalRun) {
-//             searchParams.set('modal', 'launch');
-//             searchParams.delete('unitId');
-//         } else if (showPackageAnalytics) {
-//             searchParams.set('modal', 'package_analytics');
-//             searchParams.delete('unitId');
-//         } else if (analyticsUnit) {
-//             searchParams.set('modal', 'analytics');
-//             searchParams.set('unitId', analyticsUnit.id);
-//         } else if (showRootModal) {
-//             searchParams.set('modal', 'root');
-//             searchParams.delete('unitId');
-//         } else {
-//             searchParams.delete('modal');
-//             searchParams.delete('unitId');
-//         }
-
-//         const newRelativePathQuery = window.location.pathname + '?' + searchParams.toString();
-//         window.history.replaceState(null, '', newRelativePathQuery);
-//     }, [activeFramework, selectedContainerId, showBuilder, showLaunchCohortModal, launchModalRun, showPackageAnalytics, analyticsUnit, showRootModal]);
-
-//     useEffect(() => {
-//         if (!programmes.length && fetchProgrammes) {
-//             fetchProgrammes();
-//         }
-//         if (!cohorts.length && fetchCohorts) {
-//             fetchCohorts();
-//         }
-//     }, [programmes.length, cohorts.length, fetchProgrammes, fetchCohorts]);
-
-//     useEffect(() => {
-//         setLoadingContainers(true);
-//         const unsub = onSnapshot(collection(db, 'content_containers'), (snap) => {
-//             const fetchedContainers = snap.docs.map(d => ({ id: d.id, ...d.data() } as EnrichedContentContainer));
-//             setContainers(fetchedContainers);
-//             setLoadingContainers(false);
-//         }, (err) => {
-//             console.error("Firestore content_containers query error:", err);
-//             toast.error("Failed to load content packages.");
-//             setLoadingContainers(false);
-//         });
-
-//         return () => unsub();
-//     }, []);
-
-//     const filteredContainers = useMemo(() => {
-//         return containers.filter(c => c.framework === activeFramework);
-//     }, [containers, activeFramework]);
-
-//     const catalogStats = useMemo(() => {
-//         const totalPackages = containers.length;
-//         const secamPackages = containers.filter(c => c.framework === 'secam').length;
-//         const qctoPackages = containers.filter(c => c.framework === 'qcto').length;
-//         const activeFrameworkPackages = filteredContainers.length;
-
-//         const totalUnitsCount = units.length;
-//         const totalNotionalMins = units.reduce((acc, u) => acc + (Number(u.estimatedMinutes) || 0), 0);
-//         const totalNotionalHours = Math.round((totalNotionalMins / 60) * 10) / 10;
-
-//         return {
-//             totalPackages,
-//             secamPackages,
-//             qctoPackages,
-//             activeFrameworkPackages,
-//             totalUnitsCount,
-//             totalNotionalHours
-//         };
-//     }, [containers, filteredContainers, units]);
-
-//     const activeContainer = useMemo<EnrichedContentContainer | null>(() => {
-//         if (selectedContainerId === 'all') {
-//             return {
-//                 id: 'all',
-//                 title: `All ${activeFramework.toUpperCase()} Content Packages`,
-//                 referenceId: 'GLOBAL-FRAMEWORK-VIEW',
-//                 framework: activeFramework,
-//                 createdAt: new Date().toISOString()
-//             } as EnrichedContentContainer;
-//         }
-//         return filteredContainers.find(c => c.id === selectedContainerId) || filteredContainers[0] || null;
-//     }, [filteredContainers, selectedContainerId, activeFramework]);
-
-//     const linkedTemplate = useMemo(() => {
-//         if (activeFramework !== 'qcto' || !activeContainer?.programmeTemplateId) return null;
-//         return programmes.find((t: ProgrammeTemplate) => t.id === activeContainer.programmeTemplateId) || null;
-//     }, [activeFramework, activeContainer, programmes]);
-
-//     useEffect(() => {
-//         if (filteredContainers.length === 0) {
-//             setUnits([]);
-//             setLoadingUnits(false);
-//             return;
-//         }
-
-//         let isMounted = true;
-//         setLoadingUnits(true);
-
-//         const containerIds = filteredContainers.map(c => c.id);
-
-//         const q = (selectedContainerId === 'all' || !selectedContainerId)
-//             ? query(collection(db, 'learning_units'), where('framework', '==', activeFramework))
-//             : query(collection(db, 'learning_units'), where('containerId', '==', selectedContainerId));
-
-//         const unsub = onSnapshot(q,
-//             (snap) => {
-//                 if (!isMounted) return;
-//                 const fetched = snap.docs.map(d => {
-//                     const data = d.data();
-//                     const resolvedAssessmentId = data.linkedAssessmentId ||
-//                         data.assessmentId ||
-//                         data.formalAssessmentId ||
-//                         (typeof data.linkedAssessment === 'string' ? data.linkedAssessment : null) ||
-//                         null;
-
-//                     return {
-//                         id: d.id,
-//                         ...data,
-//                         linkedAssessmentId: resolvedAssessmentId,
-//                         unlinkedPolicy: data.unlinkedPolicy || 'soft_gate',
-//                     } as ExtendedLearningUnit;
-//                 });
-
-//                 const validContainerIds = new Set(containerIds);
-//                 const finalUnits = (selectedContainerId === 'all' || !selectedContainerId)
-//                     ? fetched.filter(u => validContainerIds.has(u.containerId))
-//                     : fetched;
-
-//                 setUnits(finalUnits);
-//                 setLoadingUnits(false);
-
-//                 const searchParams = new URLSearchParams(window.location.search);
-//                 const modalParam = searchParams.get('modal');
-//                 const unitIdParam = searchParams.get('unitId');
-//                 if (modalParam === 'analytics' && unitIdParam && !analyticsUnit) {
-//                     const target = finalUnits.find(u => u.id === unitIdParam);
-//                     if (target) setAnalyticsUnit(target);
-//                 }
-//             },
-//             (err) => {
-//                 if (!isMounted) return;
-//                 console.error("Firestore learning_units query error:", err);
-//                 toast.error("Failed to load learning units.");
-//                 setLoadingUnits(false);
-//             }
-//         );
-
-//         return () => {
-//             isMounted = false;
-//             try { unsub(); } catch (e) { }
-//         };
-//     }, [selectedContainerId, activeFramework, filteredContainers]);
-
-//     const handleFrameworkChange = (framework: 'qcto' | 'secam') => {
-//         setActiveFramework(framework);
-//         setSelectedContainerId('all');
-//     };
-
-//     const handleOpenRootModal = () => {
-//         setRootTitle('');
-//         setRootRefId('');
-//         setRootFramework(activeFramework);
-//         setRootTemplateId('');
-//         setShowRootModal(true);
-//     };
-
-//     const handleSaveRootContainer = async (e: React.FormEvent) => {
-//         e.preventDefault();
-//         if (!rootTitle.trim() || !rootRefId.trim()) {
-//             toast.warning("Root Container Name and Reference ID are required.");
-//             return;
-//         }
-
-//         try {
-//             const newRef = doc(collection(db, 'content_containers'));
-//             const payload: ContentContainer = {
-//                 id: newRef.id,
-//                 title: rootTitle.trim(),
-//                 referenceId: rootRefId.trim(),
-//                 framework: rootFramework,
-//                 accreditationBody: (rootFramework === 'qcto' ? 'qcto' : 'secam') as AccreditationBody,
-//                 ...(rootFramework === 'qcto' && rootTemplateId ? { programmeTemplateId: rootTemplateId } : {}),
-//                 createdAt: new Date().toISOString()
-//             };
-
-//             await setDoc(newRef, payload);
-//             setActiveFramework(rootFramework);
-//             setSelectedContainerId(newRef.id);
-//             toast.success(`Root Content "${rootTitle}" created successfully!`);
-//         } catch (err) {
-//             console.error("Error creating root container:", err);
-//             toast.error("Failed to create root content container.");
-//         } finally {
-//             setShowRootModal(false);
-//             setRootTitle('');
-//             setRootRefId('');
-//             setRootTemplateId('');
-//         }
-//     };
-
-//     const handleDeleteUnit = (unitId: string) => {
-//         setStatusModal({
-//             isOpen: true,
-//             type: 'warning',
-//             title: 'Delete Learning Unit',
-//             message: 'Are you sure you want to delete this learning unit? This action cannot be undone.',
-//             confirmText: 'Yes, Delete',
-//             cancelText: 'Cancel',
-//             onConfirm: () => {
-//                 setStatusModal(prev => ({ ...prev, isOpen: false }));
-//                 setDeletingUnitIds(prev => new Set(prev).add(unitId));
-
-//                 setTimeout(async () => {
-//                     try {
-//                         await deleteLearningUnit(unitId);
-//                         setUnits(prev => prev.filter(u => u.id !== unitId));
-//                         toast.success("Learning unit deleted.");
-//                     } catch (err) {
-//                         toast.error("Failed to delete unit.");
-//                     } finally {
-//                         setDeletingUnitIds(prev => {
-//                             const next = new Set(prev);
-//                             next.delete(unitId);
-//                             return next;
-//                         });
-//                     }
-//                 }, 320);
-//             }
-//         });
-//     };
-
-//     const handleDeleteSprintGroup = (sprintName: string) => {
-//         setStatusModal({
-//             isOpen: true,
-//             type: 'warning',
-//             title: `Delete Sprint: ${sprintName}`,
-//             message: `Are you sure you want to delete "${sprintName}" and all of its contained lessons? This action cannot be undone.`,
-//             confirmText: 'Yes, Delete Sprint',
-//             cancelText: 'Cancel',
-//             onConfirm: () => {
-//                 setStatusModal(prev => ({ ...prev, isOpen: false }));
-//                 const unitsToDelete = units.filter(u =>
-//                     (selectedContainerId === 'all' || u.containerId === selectedContainerId) && u.sprintTitle === sprintName
-//                 );
-
-//                 setDeletingUnitIds(prev => {
-//                     const next = new Set(prev);
-//                     unitsToDelete.forEach(u => next.add(u.id));
-//                     return next;
-//                 });
-
-//                 setTimeout(async () => {
-//                     try {
-//                         for (const u of unitsToDelete) {
-//                             await deleteLearningUnit(u.id);
-//                         }
-
-//                         if (activeContainer?.id && activeContainer.id !== 'all') {
-//                             const currentMeta = activeContainer.checkpointMetadata || {};
-//                             const currentSecamStructure = currentMeta.secamStructure || [];
-//                             const updatedSecamStructure = currentSecamStructure.filter(s => s.title !== sprintName);
-
-//                             const containerRef = doc(db, 'content_containers', activeContainer.id);
-//                             await updateDoc(containerRef, {
-//                                 'checkpointMetadata.secamStructure': updatedSecamStructure,
-//                                 updatedAt: serverTimestamp()
-//                             }).catch(async () => {
-//                                 await setDoc(containerRef, { checkpointMetadata: { ...currentMeta, secamStructure: updatedSecamStructure }, updatedAt: new Date().toISOString() }, { merge: true });
-//                             });
-//                         }
-
-//                         setUnits(prev => prev.filter(u => !(unitsToDelete.some(del => del.id === u.id))));
-//                         toast.success(`Deleted "${sprintName}" and all its lessons.`);
-//                     } catch (err) {
-//                         console.error("Error deleting sprint group:", err);
-//                         toast.error(`Failed to delete "${sprintName}".`);
-//                     } finally {
-//                         setDeletingUnitIds(prev => {
-//                             const next = new Set(prev);
-//                             unitsToDelete.forEach(u => next.delete(u.id));
-//                             return next;
-//                         });
-//                     }
-//                 }, 320);
-//             }
-//         });
-//     };
-
-//     const handleDeleteModuleGroup = (moduleCode: string) => {
-//         setStatusModal({
-//             isOpen: true,
-//             type: 'warning',
-//             title: `Delete Module: ${moduleCode}`,
-//             message: `Are you sure you want to delete module "${moduleCode}" and all of its contained lessons? This action cannot be undone.`,
-//             confirmText: 'Yes, Delete Module',
-//             cancelText: 'Cancel',
-//             onConfirm: () => {
-//                 setStatusModal(prev => ({ ...prev, isOpen: false }));
-//                 const unitsToDelete = units.filter(u =>
-//                     (selectedContainerId === 'all' || u.containerId === selectedContainerId) && u.moduleCode === moduleCode
-//                 );
-
-//                 setDeletingUnitIds(prev => {
-//                     const next = new Set(prev);
-//                     unitsToDelete.forEach(u => next.add(u.id));
-//                     return next;
-//                 });
-
-//                 setTimeout(async () => {
-//                     try {
-//                         for (const u of unitsToDelete) {
-//                             await deleteLearningUnit(u.id);
-//                         }
-
-//                         setUnits(prev => prev.filter(u => !(unitsToDelete.some(del => del.id === u.id))));
-//                         toast.success(`Deleted module "${moduleCode}" and its lessons.`);
-//                     } catch (err) {
-//                         console.error("Error deleting module group:", err);
-//                         toast.error(`Failed to delete module "${moduleCode}".`);
-//                     } finally {
-//                         setDeletingUnitIds(prev => {
-//                             const next = new Set(prev);
-//                             unitsToDelete.forEach(u => next.delete(u.id));
-//                             return next;
-//                         });
-//                     }
-//                 }, 320);
-//             }
-//         });
-//     };
-
-//     const toggleType = (key: string) => {
-//         setExpandedTypes(prev => {
-//             const next = new Set(prev);
-//             if (next.has(key)) next.delete(key); else next.add(key);
-//             return next;
-//         });
-//     };
-
-//     const toggleModule = (id: string) => {
-//         setExpandedModules(prev => {
-//             const next = new Set(prev);
-//             if (next.has(id)) next.delete(id); else next.add(id);
-//             return next;
-//         });
-//     };
-
-//     const toggleTopic = (id: string) => {
-//         setExpandedTopics(prev => {
-//             const next = new Set(prev);
-//             if (next.has(id)) next.delete(id); else next.add(id);
-//             return next;
-//         });
-//     };
-
-//     const contentTree = useMemo(() => {
-//         const filtered = selectedContainerId === 'all'
-//             ? units
-//             : units.filter(u => u.containerId === selectedContainerId);
-
-//         const searched = searchTerm.trim()
-//             ? filtered.filter(u =>
-//                 u.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-//                 (u.moduleCode && u.moduleCode.toLowerCase().includes(searchTerm.toLowerCase())) ||
-//                 (u.sprintTitle && u.sprintTitle.toLowerCase().includes(searchTerm.toLowerCase())) ||
-//                 (u.containerName && u.containerName.toLowerCase().includes(searchTerm.toLowerCase()))
-//             )
-//             : filtered;
-
-//         if (!activeContainer) return {};
-
-//         const rootHeaderKey = activeContainer.referenceId === 'GLOBAL-FRAMEWORK-VIEW'
-//             ? activeContainer.title
-//             : `${activeContainer.title} [Ref ID: ${activeContainer.referenceId}]`;
-
-//         const tree: Record<string, Record<string, Record<string, Record<string, ExtendedLearningUnit[]>>>> = {
-//             [rootHeaderKey]: {}
-//         };
-
-//         searched.forEach(unit => {
-//             if (activeFramework === 'qcto') {
-//                 let typeKey = 'Knowledge Modules (KM)';
-//                 if (unit.moduleType === 'practical') typeKey = 'Practical Skill Modules (PM)';
-//                 else if (unit.moduleType === 'workplace') typeKey = 'Work Experience Modules (WM)';
-
-//                 if (!tree[rootHeaderKey][typeKey]) tree[rootHeaderKey][typeKey] = {};
-
-//                 const modKey = unit.moduleCode || 'Unassigned Module';
-//                 if (!tree[rootHeaderKey][typeKey][modKey]) tree[rootHeaderKey][typeKey][modKey] = {};
-
-//                 const topKey = unit.topicId || 'General Logbook Topics';
-//                 if (!tree[rootHeaderKey][typeKey][modKey][topKey]) tree[rootHeaderKey][typeKey][modKey][topKey] = [];
-
-//                 (tree[rootHeaderKey][typeKey][modKey][topKey] as unknown as ExtendedLearningUnit[]).push(unit);
-//             } else {
-//                 const sprintKey = unit.sprintTitle || 'Unassigned Sprint';
-//                 if (!tree[rootHeaderKey][sprintKey]) tree[rootHeaderKey][sprintKey] = {};
-
-//                 const dayKey = unit.dayOrLessonTitle || 'General Lessons';
-//                 if (!tree[rootHeaderKey][sprintKey][dayKey]) tree[rootHeaderKey][sprintKey][dayKey] = {};
-
-//                 if (!tree[rootHeaderKey][sprintKey][dayKey]['_units']) {
-//                     (tree[rootHeaderKey][sprintKey][dayKey]['_units'] as unknown as ExtendedLearningUnit[]) = [];
-//                 }
-
-//                 (tree[rootHeaderKey][sprintKey][dayKey]['_units'] as unknown as ExtendedLearningUnit[]).push(unit);
-//             }
-//         });
-
-//         if (expandedModules.size === 0) {
-//             Object.values(tree[rootHeaderKey] || {}).forEach((mods) => {
-//                 Object.keys(mods).forEach(mKey => expandedModules.add(mKey));
-//             });
-//         }
-//         if (expandedTopics.size === 0) {
-//             Object.values(tree[rootHeaderKey] || {}).forEach((mods) => {
-//                 Object.values(mods).forEach((tops) => {
-//                     Object.keys(tops).forEach(tKey => expandedTopics.add(tKey));
-//                 });
-//             });
-//         }
-
-//         return tree;
-//     }, [units, selectedContainerId, activeContainer, activeFramework, searchTerm]);
-
-//     const getTypeColor = (typeLabel: string) => {
-//         if (typeLabel.includes('Knowledge')) return { bg: '#e0f2fe', text: '#0369a1', border: '#bae6fd' };
-//         if (typeLabel.includes('Practical')) return { bg: '#f3e8ff', text: '#6d28d9', border: '#e9d5ff' };
-//         if (typeLabel.includes('Work Experience')) return { bg: '#fff7ed', text: '#c2410c', border: '#fed7aa' };
-//         return { bg: '#f0f9ff', text: '#0284c7', border: '#bae6fd' };
-//     };
-
-//     const calculateTimeLabel = (unitList: ExtendedLearningUnit[]) => {
-//         const totalMins = unitList.reduce((acc, u) => acc + (Number(u.estimatedMinutes) || 0), 0);
-//         if (totalMins >= 60) {
-//             const hrs = Math.round((totalMins / 60) * 10) / 10;
-//             return `${hrs}h (${totalMins} mins)`;
-//         }
-//         return `${totalMins} mins`;
-//     };
-
-//     if ((showPackageAnalytics || analyticsUnit) && activeContainer) {
-//         return (
-//             <CurriculumAnalyticsDashboard
-//                 container={activeContainer as ContentContainer}
-//                 units={selectedContainerId === 'all' ? units : units.filter(u => u.containerId === selectedContainerId)}
-//                 initialLesson={analyticsUnit}
-//                 initialCohortId={selectedAnalyticsCohortId}
-//                 onClose={() => {
-//                     setShowPackageAnalytics(false);
-//                     setAnalyticsUnit(null);
-//                     setSelectedAnalyticsCohortId(null);
-//                 }}
-//                 onSelectLesson={(u) => setAnalyticsUnit(u)}
-//             />
-//         );
-//     }
-
-//     return (
-//         <div className="mlab-staff animate-fade-in" style={{ padding: '1.5rem', background: 'var(--mlab-bg, #f8fafc)' }}>
-
-//             {statusModal.isOpen && createPortal(
-//                 <StatusModal
-//                     type={statusModal.type}
-//                     title={statusModal.title}
-//                     message={statusModal.message}
-//                     confirmText={statusModal.confirmText}
-//                     cancelText={statusModal.cancelText}
-//                     onClose={() => {
-//                         if (statusModal.onConfirm) statusModal.onConfirm();
-//                         else setStatusModal(prev => ({ ...prev, isOpen: false }));
-//                     }}
-//                     onCancel={() => setStatusModal(prev => ({ ...prev, isOpen: false }))}
-//                 />,
-//                 document.body
-//             )}
-
-//             <div className="qcto-card" style={{ marginBottom: '1rem' }}>
-//                 <div className="qcto-hdr" style={{ padding: '1rem 1.25rem' }}>
-//                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-//                         <PlayCircle size={22} color="var(--mlab-green)" />
-//                         <span style={{ fontSize: '1.05rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>Content Authoring Studio</span>
-//                     </div>
-
-//                     <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-//                         <Tooltip content="Create a new root content container to group units and modules." placement="left">
-//                             <button
-//                                 type="button"
-//                                 className="lfm-btn lfm-btn--ghost"
-//                                 style={{ background: 'white', color: 'var(--mlab-blue)', borderColor: 'var(--mlab-border)' }}
-//                                 onClick={handleOpenRootModal}
-//                             >
-//                                 <FolderPlus size={15} /> New Root Package
-//                             </button>
-//                         </Tooltip>
-//                     </div>
-//                 </div>
-
-//                 <div style={{ padding: '1.25rem', background: 'var(--mlab-white)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', borderTop: '1px solid var(--mlab-border)' }}>
-
-//                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', flex: 1 }}>
-//                         <span style={{ fontSize: '0.75rem', fontWeight: 800, color: 'var(--mlab-grey)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-//                             Active {activeFramework.toUpperCase()} Package:
-//                         </span>
-//                         <Tooltip content="Select a specific package or view all packages globally." placement="top">
-//                             <select
-//                                 className="pfm-input"
-//                                 value={selectedContainerId}
-//                                 onChange={e => setSelectedContainerId(e.target.value)}
-//                                 disabled={loadingContainers || filteredContainers.length === 0}
-//                                 style={{ minWidth: '320px', fontWeight: 700, color: 'var(--mlab-blue)' }}
-//                             >
-//                                 <option value="all">🌍 All {activeFramework.toUpperCase()} Packages (Global View)</option>
-//                                 {filteredContainers.map((c: EnrichedContentContainer) => (
-//                                     <option key={c.id} value={c.id}>
-//                                         {c.title} [{c.referenceId}]
-//                                     </option>
-//                                 ))}
-//                             </select>
-//                         </Tooltip>
-//                     </div>
-
-//                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-//                         <div style={{ display: 'inline-flex', border: '1px solid var(--mlab-border)', padding: '2px', background: 'var(--mlab-bg)' }}>
-//                             <Tooltip content="Switch to QCTO occupational qualifications." placement="top">
-//                                 <button
-//                                     type="button"
-//                                     onClick={() => handleFrameworkChange('qcto')}
-//                                     style={{
-//                                         padding: '6px 14px',
-//                                         border: 'none',
-//                                         fontSize: '0.72rem',
-//                                         fontWeight: 800,
-//                                         fontFamily: 'var(--font-heading)',
-//                                         cursor: 'pointer',
-//                                         display: 'flex',
-//                                         alignItems: 'center',
-//                                         gap: '6px',
-//                                         textTransform: 'uppercase',
-//                                         background: activeFramework === 'qcto' ? 'var(--mlab-blue)' : 'transparent',
-//                                         color: activeFramework === 'qcto' ? 'white' : 'var(--mlab-grey)'
-//                                     }}
-//                                 >
-//                                     <GraduationCap size={14} /> QCTO Packages
-//                                 </button>
-//                             </Tooltip>
-//                             <Tooltip content="Switch to SECAM Agile bootcamp tracks." placement="top">
-//                                 <button
-//                                     type="button"
-//                                     onClick={() => handleFrameworkChange('secam')}
-//                                     style={{
-//                                         padding: '6px 14px',
-//                                         border: 'none',
-//                                         fontSize: '0.72rem',
-//                                         fontWeight: 800,
-//                                         fontFamily: 'var(--font-heading)',
-//                                         cursor: 'pointer',
-//                                         display: 'flex',
-//                                         alignItems: 'center',
-//                                         gap: '6px',
-//                                         textTransform: 'uppercase',
-//                                         background: activeFramework === 'secam' ? 'var(--mlab-blue)' : 'transparent',
-//                                         color: activeFramework === 'secam' ? 'white' : 'var(--mlab-grey)'
-//                                     }}
-//                                 >
-//                                     <Zap size={14} /> SECAM Bootcamp
-//                                 </button>
-//                             </Tooltip>
-//                         </div>
-//                     </div>
-//                 </div>
-
-//                 {activeContainer && selectedContainerId !== 'all' && (
-//                     <div style={{ padding: '10px 1.25rem', background: '#f0f9ff', borderTop: '1px solid #bae6fd', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', fontSize: '0.78rem' }}>
-//                         <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-//                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#0369a1', fontWeight: 700 }}>
-//                                 <Award size={15} color="#0284c7" />
-//                                 <span>Accreditation: <strong>{(activeContainer.defaultAccreditation?.body || activeContainer.accreditationBody || 'qcto').toUpperCase().replace('_', ' ')}</strong></span>
-//                                 {activeContainer.defaultAccreditation?.saqaId && <span style={{ opacity: 0.8 }}>• SAQA ID: <strong>{activeContainer.defaultAccreditation.saqaId}</strong></span>}
-//                                 {activeContainer.defaultAccreditation?.nqfLevel && <span style={{ opacity: 0.8 }}>• NQF {activeContainer.defaultAccreditation.nqfLevel}</span>}
-//                             </div>
-
-//                             <span style={{ color: '#cbd5e1' }}>|</span>
-
-//                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#0369a1', fontWeight: 700 }}>
-//                                 <Clock size={15} color="#0284c7" />
-//                                 <span>
-//                                     Workload: <strong>
-//                                         {activeContainer.courseworkHours && activeContainer.courseworkHours > 0 ? (
-//                                             <>{activeContainer.contentHours || Math.round(units.reduce((acc, u) => acc + (u.estimatedMinutes || 0), 0) / 60)}h lessons + {activeContainer.courseworkHours}h projects ({activeContainer.estimatedTotalHours || 0}h total)</>
-//                                         ) : (
-//                                             <>{activeContainer.estimatedTotalHours || Math.round(units.reduce((acc, u) => acc + (u.estimatedMinutes || 0), 0) / 60)} Hours Total</>
-//                                         )}
-//                                     </strong>
-//                                 </span>
-//                             </div>
-
-//                             <span style={{ color: '#cbd5e1' }}>|</span>
-
-//                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#0369a1', fontWeight: 700 }}>
-//                                 <Calendar size={15} color="#0284c7" />
-//                                 {(activeContainer.defaultTimeBoundConfig?.isTimeBound || activeContainer.timeBoundConfig?.isTimeBound) ? (
-//                                     <span>Default Window: <strong>{activeContainer.defaultTimeBoundConfig?.startDate || activeContainer.timeBoundConfig?.startDate || 'Start TBD'}</strong> → <strong>{activeContainer.defaultTimeBoundConfig?.endDate || activeContainer.timeBoundConfig?.endDate || 'End TBD'}</strong></span>
-//                                 ) : (
-//                                     <span style={{ color: '#64748b' }}>Schedule: <strong>Self-Paced / Flexible Blueprint</strong></span>
-//                                 )}
-//                             </div>
-//                         </div>
-//                     </div>
-//                 )}
-//             </div>
-
-//             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
-//                 <Tooltip content="Total root packages created across all frameworks." placement="top">
-//                     <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #0284c7', padding: '14px 16px' }}>
-//                         <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#0284c7', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                             <Package size={14} /> Total Root Packages
-//                         </div>
-//                         <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-//                             {catalogStats.totalPackages}
-//                         </div>
-//                         <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-//                             Across all frameworks
-//                         </div>
-//                     </div>
-//                 </Tooltip>
-
-//                 <Tooltip content="Total SECAM Agile Bootcamp packages authored." placement="top">
-//                     <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #6366f1', padding: '14px 16px' }}>
-//                         <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6366f1', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                             <Zap size={14} /> SECAM Bootcamps
-//                         </div>
-//                         <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-//                             {catalogStats.secamPackages}
-//                         </div>
-//                         <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-//                             Agile Sprint Programs
-//                         </div>
-//                     </div>
-//                 </Tooltip>
-
-//                 <Tooltip content="Total QCTO qualification packages registered." placement="top">
-//                     <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #16a34a', padding: '14px 16px' }}>
-//                         <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#16a34a', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                             <GraduationCap size={14} /> QCTO Qualifications
-//                         </div>
-//                         <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-//                             {catalogStats.qctoPackages}
-//                         </div>
-//                         <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-//                             Structured SETA Curricula
-//                         </div>
-//                     </div>
-//                 </Tooltip>
-
-//                 <Tooltip content="Total individual learning units built inside this framework view." placement="top">
-//                     <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #7c3aed', padding: '14px 16px' }}>
-//                         <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#7c3aed', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                             <Layers size={14} /> Authored Units
-//                         </div>
-//                         <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-//                             {catalogStats.totalUnitsCount}
-//                         </div>
-//                         <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-//                             Active Learning Lessons
-//                         </div>
-//                     </div>
-//                 </Tooltip>
-
-//                 <Tooltip content="Sum of estimated learning time across all authored lessons." placement="top">
-//                     <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderTop: '3px solid #f59e0b', padding: '14px 16px' }}>
-//                         <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b45309', textTransform: 'uppercase', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                             <Clock size={14} /> Total Curriculum Hours
-//                         </div>
-//                         <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--mlab-midnight)', fontFamily: 'var(--font-heading)' }}>
-//                             {catalogStats.totalNotionalHours}h
-//                         </div>
-//                         <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
-//                             Estimated Learning Content
-//                         </div>
-//                     </div>
-//                 </Tooltip>
-//             </div>
-
-//             <div className="qcto-card" style={{ padding: '12px 16px', marginBottom: '1.25rem' }}>
-//                 <div style={{ display: 'flex', alignItems: 'center', border: '1px solid var(--mlab-border)', background: 'var(--mlab-white)', padding: '0 10px' }}>
-//                     <Search size={16} color="var(--mlab-grey)" />
-//                     <input
-//                         type="text"
-//                         className="pfm-input"
-//                         placeholder={`Search ${activeFramework.toUpperCase()} units by lesson title, sprint, or module...`}
-//                         value={searchTerm}
-//                         onChange={e => setSearchTerm(e.target.value)}
-//                         style={{ border: 'none', flex: 1, height: '36px' }}
-//                     />
-//                 </div>
-//             </div>
-
-//             <div className="qcto-card">
-//                 <div className="qcto-hdr" style={{ fontSize: '0.78rem' }}>
-//                     <span>{activeContainer?.title || 'Package Hierarchy'} [{activeFramework.toUpperCase()}]</span>
-//                     <span>{units.length} UNITS</span>
-//                 </div>
-
-//                 <div className="mlab-table-wrap">
-//                     <table className="mlab-table">
-//                         <thead style={{ background: 'var(--mlab-light-blue)' }}>
-//                             <tr>
-//                                 <th style={{ width: '80px', color: 'var(--mlab-grey)' }}>Order</th>
-//                                 <th style={{ color: 'var(--mlab-grey)' }}>Lesson Title</th>
-//                                 <th style={{ color: 'var(--mlab-grey)' }}>Topic / Day Specification</th>
-//                                 <th style={{ color: 'var(--mlab-grey)' }}>Unit Format</th>
-//                                 <th style={{ color: 'var(--mlab-grey)' }}>Verification Check</th>
-//                                 <th style={{ textAlign: 'right', color: 'var(--mlab-grey)' }}>Actions</th>
-//                             </tr>
-//                         </thead>
-//                         <tbody>
-//                             {loadingContainers || loadingUnits ? (
-//                                 <tr>
-//                                     <td colSpan={6} style={{ textAlign: 'center', padding: '3rem' }}>
-//                                         <div className="ap-spinner" style={{ margin: '0 auto 10px' }} />
-//                                         <span style={{ fontFamily: 'var(--font-heading)', textTransform: 'uppercase', fontSize: '0.8rem' }}>Loading Content Engine...</span>
-//                                     </td>
-//                                 </tr>
-//                             ) : !activeContainer ? (
-//                                 <tr>
-//                                     <td colSpan={6} style={{ textAlign: 'center', padding: '3rem', color: 'var(--mlab-grey)' }}>
-//                                         <FolderPlus size={36} style={{ opacity: 0.4, marginBottom: '8px' }} />
-//                                         <p style={{ margin: '0 0 12px 0', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-//                                             No {activeFramework.toUpperCase()} Root Content Packages Provisioned
-//                                         </p>
-//                                         <Tooltip content="Provision your first package to start authoring." placement="top">
-//                                             <button className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}>
-//                                                 <FolderPlus size={14} /> Provision First {activeFramework.toUpperCase()} Package
-//                                             </button>
-//                                         </Tooltip>
-//                                     </td>
-//                                 </tr>
-//                             ) : Object.keys(contentTree).length === 0 || units.length === 0 ? (
-//                                 <tr>
-//                                     <td colSpan={6} style={{ textAlign: 'center', padding: '3rem', color: 'var(--mlab-grey)' }}>
-//                                         <BookOpen size={36} style={{ opacity: 0.4, marginBottom: '8px' }} />
-//                                         <p style={{ margin: '0 0 12px 0' }}>No learning units authored for "{activeContainer.title}".</p>
-//                                         {selectedContainerId !== 'all' && (
-//                                             <Tooltip content="Open authoring modal to build modules and lessons." placement="top">
-//                                                 <button className="lfm-btn lfm-btn--green" onClick={() => setShowBuilder(true)}>
-//                                                     <Layers size={14} /> Author Learning Units
-//                                                 </button>
-//                                             </Tooltip>
-//                                         )}
-//                                     </td>
-//                                 </tr>
-//                             ) : (
-//                                 Object.entries(contentTree).map(([rootContainerHeader, subMap]) => {
-//                                     const isContainerExpanded = true;
-
-//                                     return (
-//                                         <React.Fragment key={rootContainerHeader}>
-//                                             <tr style={{ userSelect: 'none', cursor: 'default' }}>
-//                                                 <th
-//                                                     colSpan={6}
-//                                                     style={{
-//                                                         padding: '12px 18px',
-//                                                         background: 'var(--mlab-blue)',
-//                                                         color: 'white',
-//                                                         borderBottom: '3px solid var(--mlab-green)',
-//                                                         textAlign: 'left',
-//                                                         fontWeight: 'normal'
-//                                                     }}
-//                                                 >
-//                                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-//                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-//                                                             <div style={{ transform: 'scale(0.85)', transformOrigin: 'left center' }}>
-//                                                                 <CourseIllustrationGraphic
-//                                                                     type={activeContainer.illustrationType || 'code'}
-//                                                                     themeColor={activeContainer.themeColor}
-//                                                                     framework={activeFramework}
-//                                                                     size={20}
-//                                                                 />
-//                                                             </div>
-//                                                             <strong style={{ fontSize: '0.9rem', letterSpacing: '0.03em', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'white' }}>
-//                                                                 {rootContainerHeader}
-//                                                             </strong>
-//                                                         </div>
-
-//                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                                             {selectedContainerId !== 'all' && (
-//                                                                 <Tooltip content="Open the interactive curriculum builder modal." placement="top">
-//                                                                     <button
-//                                                                         type="button"
-//                                                                         className="lfm-btn lfm-btn--green"
-//                                                                         style={{ padding: '4px 10px', height: '28px', fontSize: '0.72rem' }}
-//                                                                         onClick={(e) => {
-//                                                                             e.stopPropagation();
-//                                                                             setShowBuilder(true);
-//                                                                         }}
-//                                                                     >
-//                                                                         <Layers size={13} /> Edit Curriculum
-//                                                                     </button>
-//                                                                 </Tooltip>
-//                                                             )}
-
-//                                                             {selectedContainerId !== 'all' && (
-//                                                                 <Tooltip content="Manage delivery timelines and intake batches for this package." placement="top">
-//                                                                     <button
-//                                                                         type="button"
-//                                                                         className="lfm-btn"
-//                                                                         style={{ padding: '4px 10px', height: '28px', fontSize: '0.72rem', background: 'rgba(255,255,255,0.15)', color: 'white', border: '1px solid rgba(255,255,255,0.3)' }}
-//                                                                         onClick={(e) => {
-//                                                                             e.stopPropagation();
-//                                                                             setShowRunsDrawer(true);
-//                                                                         }}
-//                                                                     >
-//                                                                         <Calendar size={13} /> Manage Timelines
-//                                                                     </button>
-//                                                                 </Tooltip>
-//                                                             )}
-
-//                                                             <Tooltip content="Open overall learner performance and completion stats." placement="top">
-//                                                                 <button
-//                                                                     type="button"
-//                                                                     className="lfm-btn lfm-btn--ghost"
-//                                                                     style={{ padding: '4px 10px', height: '28px', fontSize: '0.72rem', background: 'white', color: 'var(--mlab-blue)' }}
-//                                                                     onClick={(e) => {
-//                                                                         e.stopPropagation();
-//                                                                         setShowPackageAnalytics(true);
-//                                                                     }}
-//                                                                 >
-//                                                                     <BarChart3 size={13} /> Detailed Analytics
-//                                                                 </button>
-//                                                             </Tooltip>
-//                                                         </div>
-//                                                     </div>
-//                                                 </th>
-//                                             </tr>
-
-//                                             {activeFramework === 'qcto' ? (
-//                                                 isContainerExpanded && Object.entries(subMap).map(([typeLabel, modulesMap]) => {
-//                                                     const isTypeExpanded = expandedTypes.has(typeLabel) || true;
-//                                                     const colors = getTypeColor(typeLabel);
-
-//                                                     return (
-//                                                         <React.Fragment key={typeLabel}>
-//                                                             <tr
-//                                                                 className="row-animate-in"
-//                                                                 style={{ background: colors.bg, borderTop: `1px solid ${colors.border}`, cursor: 'pointer' }}
-//                                                                 onClick={() => toggleType(typeLabel)}
-//                                                             >
-//                                                                 <td colSpan={6} style={{ padding: '10px 18px 10px 28px' }}>
-//                                                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-//                                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                                                             {typeLabel.includes('Work') ? <Briefcase size={16} color={colors.text} /> : typeLabel.includes('Practical') ? <Award size={16} color={colors.text} /> : <BookOpen size={16} color={colors.text} />}
-//                                                                             <strong style={{ color: colors.text, fontSize: '0.82rem', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-//                                                                                 {typeLabel}
-//                                                                             </strong>
-//                                                                         </div>
-//                                                                         <ChevronDown size={16} color={colors.text} className={`chevron-rotate ${isTypeExpanded ? 'expanded' : ''}`} />
-//                                                                     </div>
-//                                                                 </td>
-//                                                             </tr>
-
-//                                                             {isTypeExpanded && Object.entries(modulesMap as unknown as Record<string, Record<string, ExtendedLearningUnit[]>>)
-//                                                                 .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-//                                                                 .map(([modName, topicsMap]) => {
-//                                                                     const isModExpanded = expandedModules.has(modName);
-//                                                                     const moduleUnits = units.filter(u => (selectedContainerId === 'all' || u.containerId === selectedContainerId) && u.moduleCode === modName);
-//                                                                     const moduleDurationStr = calculateTimeLabel(moduleUnits);
-
-//                                                                     return (
-//                                                                         <React.Fragment key={modName}>
-//                                                                             <tr className="row-animate-in" style={{ background: '#f8fafc', borderTop: '1px solid #e2e8f0', cursor: 'pointer' }} onClick={() => toggleModule(modName)}>
-//                                                                                 <td colSpan={6} style={{ padding: '8px 18px 8px 44px' }}>
-//                                                                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-//                                                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                                                                             <FolderOpen size={15} color="var(--mlab-blue)" />
-//                                                                                             <strong style={{ color: 'var(--mlab-blue)', fontSize: '0.8rem', fontFamily: 'var(--font-heading)' }}>{modName}</strong>
-//                                                                                             <span style={{ fontSize: '0.68rem', background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '2px 8px', fontWeight: 800, fontFamily: 'var(--font-heading)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-//                                                                                                 <Clock size={11} /> {moduleDurationStr} • {moduleUnits.length} lessons
-//                                                                                             </span>
-//                                                                                         </div>
-//                                                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                                                                             <Tooltip content="Delete this module group and all its units." placement="top">
-//                                                                                                 <button
-//                                                                                                     type="button"
-//                                                                                                     className="lfm-btn"
-//                                                                                                     onClick={(e) => {
-//                                                                                                         e.stopPropagation();
-//                                                                                                         handleDeleteModuleGroup(modName);
-//                                                                                                     }}
-//                                                                                                     style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-//                                                                                                 >
-//                                                                                                     <Trash2 size={12} /> Delete Module
-//                                                                                                 </button>
-//                                                                                             </Tooltip>
-//                                                                                             <ChevronDown size={14} color="#64748b" className={`chevron-rotate ${isModExpanded ? 'expanded' : ''}`} />
-//                                                                                         </div>
-//                                                                                     </div>
-//                                                                                 </td>
-//                                                                             </tr>
-
-//                                                                             {isModExpanded && Object.entries(topicsMap)
-//                                                                                 .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-//                                                                                 .map(([topName, topicUnits]) => {
-//                                                                                     const isTopExpanded = expandedTopics.has(topName);
-
-//                                                                                     return (
-//                                                                                         <React.Fragment key={topName}>
-//                                                                                             <tr className="row-animate-in" style={{ background: '#ffffff', borderTop: '1px solid #f1f5f9', cursor: 'pointer' }} onClick={() => toggleTopic(topName)}>
-//                                                                                                 <td colSpan={6} style={{ padding: '6px 18px 6px 60px' }}>
-//                                                                                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-//                                                                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                                                                                                             <Bookmark size={13} color="#0284c7" />
-//                                                                                                             <span style={{ fontWeight: 700, color: '#334155', fontSize: '0.78rem' }}>{topName}</span>
-//                                                                                                         </div>
-//                                                                                                         <ChevronDown size={13} color="#94a3b8" className={`chevron-rotate ${isTopExpanded ? 'expanded' : ''}`} />
-//                                                                                                     </div>
-//                                                                                                 </td>
-//                                                                                             </tr>
-
-//                                                                                             {isTopExpanded && (topicUnits as ExtendedLearningUnit[])
-//                                                                                                 .slice()
-//                                                                                                 .sort((a, b) => (Number(a.orderIndex) || 0) - (Number(b.orderIndex) || 0))
-//                                                                                                 .map((unit) => {
-//                                                                                                     const ic = unit.interactiveCheck;
-//                                                                                                     const isDeleting = deletingUnitIds.has(unit.id);
-//                                                                                                     const hasExam = Boolean(unit.linkedAssessmentId || (unit as any).assessmentId || (unit as any).formalAssessmentId);
-
-//                                                                                                     return (
-//                                                                                                         <tr key={unit.id} className={isDeleting ? 'row-animate-out' : 'row-animate-in'} style={{ background: '#f8fafc', borderLeft: '4px solid #38bdf8' }}>
-//                                                                                                             <td style={{ paddingLeft: '80px' }}>
-//                                                                                                                 <span style={{ fontFamily: 'var(--font-heading)', fontWeight: 800, color: '#64748b', fontSize: '0.78rem' }}>#{unit.orderIndex}</span>
-//                                                                                                             </td>
-//                                                                                                             <td><strong>{unit.title}</strong></td>
-//                                                                                                             <td><span style={{ fontSize: '0.75rem', color: '#475569' }}>{unit.topicId}</span></td>
-//                                                                                                             <td><span style={{ fontSize: '0.7rem', textTransform: 'uppercase', fontWeight: 800, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)' }}>{unit.unitType}</span></td>
-//                                                                                                             <td>
-//                                                                                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-//                                                                                                                     {ic?.checkType === 'socratic_dialogue' && (
-//                                                                                                                         <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b45309', background: '#fffbeb', padding: '2px 8px', border: '1px solid #fde68a', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-//                                                                                                                             <Bot size={11} /> Socratic AI Chat
-//                                                                                                                         </span>
-//                                                                                                                     )}
-//                                                                                                                     {ic?.checkType === 'oral_defense' && (
-//                                                                                                                         <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6d28d9', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-//                                                                                                                             <Sparkles size={11} /> AI Oral Defense
-//                                                                                                                         </span>
-//                                                                                                                     )}
-//                                                                                                                     {ic?.checkType === 'spot_the_bug' && (
-//                                                                                                                         <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#be123c', background: '#fff1f2', padding: '2px 8px', border: '1px solid #fecdd3', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-//                                                                                                                             <Bug size={11} /> Spot-the-Bug
-//                                                                                                                         </span>
-//                                                                                                                     )}
-//                                                                                                                     {hasExam && (
-//                                                                                                                         <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6b21a8', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-//                                                                                                                             <Award size={11} /> Exam Linked
-//                                                                                                                         </span>
-//                                                                                                                     )}
-//                                                                                                                     {(!ic || ic.checkType === 'none') && !hasExam && (
-//                                                                                                                         <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>None</span>
-//                                                                                                                     )}
-//                                                                                                                 </div>
-//                                                                                                             </td>
-//                                                                                                             <td style={{ textAlign: 'right' }}>
-//                                                                                                                 <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
-//                                                                                                                     <Tooltip content="Inspect unit submissions and completion stats." placement="top">
-//                                                                                                                         <button
-//                                                                                                                             type="button"
-//                                                                                                                             onClick={(e) => {
-//                                                                                                                                 e.stopPropagation();
-//                                                                                                                                 setAnalyticsUnit(unit);
-//                                                                                                                             }}
-//                                                                                                                             className="lfm-btn lfm-btn--ghost"
-//                                                                                                                             style={{ padding: '3px 8px', fontSize: '0.68rem' }}
-//                                                                                                                         >
-//                                                                                                                             <BarChart3 size={12} /> Lesson Analytics
-//                                                                                                                         </button>
-//                                                                                                                     </Tooltip>
-//                                                                                                                     <Tooltip content="Delete this single lesson unit." placement="top">
-//                                                                                                                         <button type="button" onClick={() => handleDeleteUnit(unit.id)} className="lfm-btn" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer' }}>
-//                                                                                                                             <Trash2 size={12} />
-//                                                                                                                         </button>
-//                                                                                                                     </Tooltip>
-//                                                                                                                 </div>
-//                                                                                                             </td>
-//                                                                                                         </tr>
-//                                                                                                     );
-//                                                                                                 })
-//                                                                                             }
-//                                                                                         </React.Fragment>
-//                                                                                     );
-//                                                                                 })
-//                                                                             }
-//                                                                         </React.Fragment>
-//                                                                     );
-//                                                                 })
-//                                                             }
-//                                                         </React.Fragment>
-//                                                     );
-//                                                 })
-//                                             ) : (
-//                                                 /* SECAM Framework Mapping */
-//                                                 isContainerExpanded && Object.entries(subMap)
-//                                                     .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-//                                                     .map(([sprintName, daysMap]) => {
-//                                                         const isModExpanded = expandedModules.has(sprintName);
-//                                                         const sprintUnits = units.filter(u => (selectedContainerId === 'all' || u.containerId === selectedContainerId) && u.sprintTitle === sprintName);
-//                                                         const sprintDurationStr = calculateTimeLabel(sprintUnits);
-
-//                                                         return (
-//                                                             <React.Fragment key={sprintName}>
-//                                                                 <tr className="row-animate-in" style={{ background: '#f0f9ff', borderTop: '1px solid #bae6fd', cursor: 'pointer' }} onClick={() => toggleModule(sprintName)}>
-//                                                                     <td colSpan={6} style={{ padding: '10px 18px 10px 28px' }}>
-//                                                                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-//                                                                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                                                                 <Zap size={16} color="#0284c7" />
-//                                                                                 <strong style={{ color: '#0369a1', fontSize: '0.85rem', textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-//                                                                                     {sprintName}
-//                                                                                 </strong>
-
-//                                                                                 <span style={{ fontSize: '0.68rem', background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '2px 8px', fontWeight: 800, fontFamily: 'var(--font-heading)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-//                                                                                     <Clock size={11} /> {sprintDurationStr} • {sprintUnits.length} lessons
-//                                                                                 </span>
-//                                                                             </div>
-
-//                                                                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-//                                                                                 <Tooltip content="Delete this entire sprint and all contained lessons." placement="top">
-//                                                                                     <button
-//                                                                                         type="button"
-//                                                                                         className="lfm-btn"
-//                                                                                         onClick={(e) => {
-//                                                                                             e.stopPropagation();
-//                                                                                             handleDeleteSprintGroup(sprintName);
-//                                                                                         }}
-//                                                                                         style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-//                                                                                     >
-//                                                                                         <Trash2 size={12} /> Delete Sprint
-//                                                                                     </button>
-//                                                                                 </Tooltip>
-//                                                                                 <ChevronDown size={16} color="#0284c7" className={`chevron-rotate ${isModExpanded ? 'expanded' : ''}`} />
-//                                                                             </div>
-//                                                                         </div>
-//                                                                     </td>
-//                                                                 </tr>
-
-//                                                                 {/* Day Iteration */}
-//                                                                 {isModExpanded && Object.entries(daysMap as unknown as Record<string, { _units?: ExtendedLearningUnit[] }>)
-//                                                                     .sort(([aKey], [bKey]) => aKey.localeCompare(bKey, undefined, { numeric: true, sensitivity: 'base' }))
-//                                                                     .map(([dayName, unitObj]) => {
-//                                                                         const isTopExpanded = expandedTopics.has(dayName);
-//                                                                         const dayUnits = unitObj._units || [];
-//                                                                         const dayDurationStr = calculateTimeLabel(dayUnits);
-
-//                                                                         return (
-//                                                                             <React.Fragment key={dayName}>
-//                                                                                 <tr className="row-animate-in" style={{ background: '#ffffff', borderTop: '1px solid #e0f2fe', cursor: 'pointer' }} onClick={() => toggleTopic(dayName)}>
-//                                                                                     <td colSpan={6} style={{ padding: '6px 18px 6px 44px' }}>
-//                                                                                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-//                                                                                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                                                                                                 <Bookmark size={13} color="#0284c7" />
-//                                                                                                 <span style={{ fontWeight: 700, color: '#334155', fontSize: '0.78rem' }}>{dayName}</span>
-//                                                                                                 <span style={{ fontSize: '0.65rem', background: '#f1f5f9', padding: '1px 6px', color: '#64748b' }}>
-//                                                                                                     {dayDurationStr} • {dayUnits.length} Lessons
-//                                                                                                 </span>
-//                                                                                             </div>
-//                                                                                             <ChevronDown size={13} color="#94a3b8" className={`chevron-rotate ${isTopExpanded ? 'expanded' : ''}`} />
-//                                                                                         </div>
-//                                                                                     </td>
-//                                                                                 </tr>
-
-//                                                                                 {/* Lesson Iteration */}
-//                                                                                 {isTopExpanded && dayUnits
-//                                                                                     .slice()
-//                                                                                     .sort((a, b) => (Number(a.orderIndex) || 0) - (Number(b.orderIndex) || 0))
-//                                                                                     .map((unit) => {
-//                                                                                         const ic = unit.interactiveCheck;
-//                                                                                         const isDeleting = deletingUnitIds.has(unit.id);
-//                                                                                         const hasExam = Boolean(unit.linkedAssessmentId || (unit as any).assessmentId || (unit as any).formalAssessmentId);
-
-//                                                                                         return (
-//                                                                                             <tr key={unit.id} className={isDeleting ? 'row-animate-out' : 'row-animate-in'} style={{ background: '#f8fafc', borderLeft: '4px solid #0284c7' }}>
-//                                                                                                 <td style={{ paddingLeft: '64px' }}>
-//                                                                                                     <span style={{ fontFamily: 'var(--font-heading)', fontWeight: 800, color: '#64748b', fontSize: '0.78rem' }}>#{unit.orderIndex}</span>
-//                                                                                                 </td>
-//                                                                                                 <td>
-//                                                                                                     <div style={{ display: 'flex', flexDirection: 'column' }}>
-//                                                                                                         <strong style={{ color: 'var(--mlab-blue)', fontSize: '0.85rem' }}>{unit.title}</strong>
-//                                                                                                         <span style={{ fontSize: '0.7rem', color: 'var(--mlab-grey)', display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
-//                                                                                                             <Clock size={10} /> ~{unit.estimatedMinutes} Mins {unit.isRequired && '• Mandatory'}
-//                                                                                                         </span>
-//                                                                                                     </div>
-//                                                                                                 </td>
-//                                                                                                 <td><span style={{ fontSize: '0.75rem', fontWeight: 600, color: '#475569' }}>{unit.dayOrLessonTitle}</span></td>
-//                                                                                                 <td>
-//                                                                                                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', textTransform: 'uppercase', fontWeight: 800, color: '#0284c7', fontFamily: 'var(--font-heading)' }}>
-//                                                                                                         {unit.unitType === 'video' && <Video size={12} />}
-//                                                                                                         {unit.unitType === 'reading' && <FileText size={12} />}
-//                                                                                                         {unit.unitType === 'interactive_code' && <Code size={12} />}
-//                                                                                                         {unit.unitType}
-//                                                                                                     </span>
-//                                                                                                 </td>
-//                                                                                                 <td>
-//                                                                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-//                                                                                                         {ic?.checkType === 'socratic_dialogue' && (
-//                                                                                                             <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b45309', background: '#fffbeb', padding: '2px 8px', border: '1px solid #fde68a', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-//                                                                                                                 <Bot size={11} /> Socratic AI Chat
-//                                                                                                             </span>
-//                                                                                                         )}
-//                                                                                                         {ic?.checkType === 'oral_defense' && (
-//                                                                                                             <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6d28d9', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-//                                                                                                                 <Sparkles size={11} /> AI Oral Defense
-//                                                                                                             </span>
-//                                                                                                         )}
-//                                                                                                         {ic?.checkType === 'spot_the_bug' && (
-//                                                                                                             <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#be123c', background: '#fff1f2', padding: '2px 8px', border: '1px solid #fecdd3', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)' }}>
-//                                                                                                                 <Bug size={11} /> Spot-the-Bug
-//                                                                                                             </span>
-//                                                                                                         )}
-//                                                                                                         {hasExam && (
-//                                                                                                             <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#6b21a8', background: '#f3e8ff', padding: '2px 8px', border: '1px solid #e9d5ff', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-//                                                                                                                 <Award size={11} /> Exam Linked
-//                                                                                                             </span>
-//                                                                                                         )}
-//                                                                                                         {(!ic || ic.checkType === 'none') && !hasExam && (
-//                                                                                                             <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>None</span>
-//                                                                                                         )}
-//                                                                                                     </div>
-//                                                                                                 </td>
-//                                                                                                 <td style={{ textAlign: 'right' }}>
-//                                                                                                     <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
-//                                                                                                         <Tooltip content="Inspect unit submissions and completion stats." placement="top">
-//                                                                                                             <button
-//                                                                                                                 type="button"
-//                                                                                                                 onClick={(e) => {
-//                                                                                                                     e.stopPropagation();
-//                                                                                                                     setAnalyticsUnit(unit);
-//                                                                                                                 }}
-//                                                                                                                 className="lfm-btn lfm-btn--ghost"
-//                                                                                                                 style={{ padding: '3px 8px', fontSize: '0.68rem' }}
-//                                                                                                             >
-//                                                                                                                 <BarChart3 size={12} /> Lesson Analytics
-//                                                                                                             </button>
-//                                                                                                         </Tooltip>
-//                                                                                                         <Tooltip content="Delete this single lesson unit." placement="top">
-//                                                                                                             <button type="button" onClick={() => handleDeleteUnit(unit.id)} className="lfm-btn" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', padding: '3px 8px', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer' }}>
-//                                                                                                                 <Trash2 size={12} />
-//                                                                                                             </button>
-//                                                                                                         </Tooltip>
-//                                                                                                     </div>
-//                                                                                                 </td>
-//                                                                                             </tr>
-//                                                                                         );
-//                                                                                     })
-//                                                                                 }
-//                                                                             </React.Fragment>
-//                                                                         );
-//                                                                     })
-//                                                                 }
-//                                                             </React.Fragment>
-//                                                         );
-//                                                     })
-//                                             )}
-//                                         </React.Fragment>
-//                                     );
-//                                 })
-//                             )}
-//                         </tbody>
-//                     </table>
-//                 </div>
-//             </div>
-
-//             {/* MODAL 1: NEW ROOT CONTAINER CREATION MODAL */}
-//             {showRootModal && createPortal(
-//                 <div className="lfm-overlay" style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
-//                     <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', width: '100%', display: 'flex', flexDirection: 'column', backgroundColor: '#fff', borderRadius: '0px', overflow: 'hidden' }}>
-//                         <div className="lfm-header" style={{ flexShrink: 0, borderRadius: '0px' }}>
-//                             <h2 className="lfm-header__title">
-//                                 <FolderPlus size={18} /> Provision New Root Content Package
-//                             </h2>
-//                             <button className="lfm-close-btn" onClick={() => setShowRootModal(false)}><X size={20} /></button>
-//                         </div>
-
-//                         <form onSubmit={handleSaveRootContainer} style={{ display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, overflow: 'hidden' }}>
-//                             <div className="lfm-body" style={{ flex: '1 1 auto', overflowY: 'auto', minHeight: 0, padding: '20px' }}>
-//                                 <div className="lfm-section-hdr"><Building2 size={13} /> Framework Target</div>
-
-//                                 <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.25rem' }}>
-//                                     <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 700, color: rootFramework === 'secam' ? '#0284c7' : '#64748b', background: rootFramework === 'secam' ? '#e0f2fe' : '#f8fafc', padding: '10px 16px', borderRadius: '0px', border: `1px solid ${rootFramework === 'secam' ? '#bae6fd' : '#cbd5e1'}`, flex: 1 }}>
-//                                         <input type="radio" name="rootFramework" value="secam" checked={rootFramework === 'secam'} onChange={() => setRootFramework('secam')} />
-//                                         <Zap size={16} color="#0284c7" /> SECAM Bootcamp (CodeTribe)
-//                                     </label>
-
-//                                     <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', fontWeight: 700, color: rootFramework === 'qcto' ? '#15803d' : '#64748b', background: rootFramework === 'qcto' ? '#dcfce7' : '#f8fafc', padding: '10px 16px', borderRadius: '0px', border: `1px solid ${rootFramework === 'qcto' ? '#bbf7d0' : '#cbd5e1'}`, flex: 1 }}>
-//                                         <input type="radio" name="rootFramework" value="qcto" checked={rootFramework === 'qcto'} onChange={() => setRootFramework('qcto')} />
-//                                         <GraduationCap size={16} color="#15803d" /> QCTO Qualification
-//                                     </label>
-//                                 </div>
-
-//                                 <div className="lfm-grid">
-//                                     <div className="lfm-fg lfm-fg--full">
-//                                         <label>Root Content Package Name *</label>
-//                                         <input
-//                                             className="lfm-input"
-//                                             required
-//                                             value={rootTitle}
-//                                             onChange={e => setRootTitle(e.target.value)}
-//                                             placeholder={rootFramework === 'secam' ? 'e.g. CodeTribe Academy' : 'e.g. MICT SETA 12-Month Internship (2026/2027)'}
-//                                             style={{ borderRadius: '0px' }}
-//                                         />
-//                                     </div>
-//                                     <div className="lfm-fg lfm-fg--full">
-//                                         <label>Reference ID *</label>
-//                                         <input
-//                                             className="lfm-input"
-//                                             required
-//                                             value={rootRefId}
-//                                             onChange={e => setRootRefId(e.target.value)}
-//                                             placeholder={rootFramework === 'secam' ? 'e.g. REF-CTA-2026-BC01' : 'e.g. REF-QCTO-SD-2026'}
-//                                             style={{ borderRadius: '0px' }}
-//                                         />
-//                                     </div>
-
-//                                     {rootFramework === 'qcto' && (
-//                                         <div className="lfm-fg lfm-fg--full">
-//                                             <label>Guide Blueprint Template (Optional)</label>
-//                                             <select className="lfm-input" value={rootTemplateId} onChange={e => setRootTemplateId(e.target.value)} style={{ borderRadius: '0px' }}>
-//                                                 <option value="">-- No Structural Template --</option>
-//                                                 {programmes.map((t: ProgrammeTemplate) => (
-//                                                     <option key={t.id} value={t.id}>{t.name} [{t.saqaId || (t as { code?: string }).code || t.id}]</option>
-//                                                 ))}
-//                                             </select>
-//                                         </div>
-//                                     )}
-//                                 </div>
-//                             </div>
-
-//                             <div className="lfm-footer" style={{ flexShrink: 0, borderRadius: '0px' }}>
-//                                 <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setShowRootModal(false)}>Cancel</button>
-//                                 <button type="submit" className="lfm-btn lfm-btn--primary">
-//                                     Create Content Package
-//                                 </button>
-//                             </div>
-//                         </form>
-//                     </div>
-//                 </div>,
-//                 document.body
-//             )}
-
-//             {/* MODAL 2: CONTENT BUILDER MODAL */}
-//             {showBuilder && activeContainer && createPortal(
-//                 <ContentBuilderModal
-//                     activeContainer={activeContainer}
-//                     activeFramework={activeFramework}
-//                     linkedTemplate={linkedTemplate}
-//                     initialUnits={selectedContainerId === 'all' ? units : units.filter(u => u.containerId === selectedContainerId)}
-//                     onClose={() => setShowBuilder(false)}
-//                     isMockMode={false}
-//                     onSaveBatch={async (drafts, toDeleteIds, checkpointMetadata) => {
-//                         try {
-//                             for (const idToDelete of toDeleteIds) {
-//                                 if (!idToDelete.startsWith('draft_')) {
-//                                     await deleteLearningUnit(idToDelete);
-//                                 }
-//                             }
-
-//                             const savedUnits: ExtendedLearningUnit[] = [];
-//                             for (const d of drafts) {
-//                                 const isDraft = d.id.startsWith('draft_');
-//                                 const targetId = isDraft ? undefined : d.id;
-
-//                                 const { _isDraft, _expanded, _isSaving, id, ...cleanUnit } = d;
-
-//                                 const resolvedAssessmentId = cleanUnit.linkedAssessmentId ||
-//                                     (cleanUnit as any).assessmentId ||
-//                                     (cleanUnit as any).formalAssessmentId ||
-//                                     (typeof (cleanUnit as any).linkedAssessment === 'string' ? (cleanUnit as any).linkedAssessment : null) ||
-//                                     null;
-
-//                                 const unitPayload: Omit<LearningUnit, 'id'> = {
-//                                     ...cleanUnit,
-//                                     title: cleanUnit.title || 'Untitled Unit',
-//                                     linkedAssessmentId: resolvedAssessmentId,
-//                                     unlinkedPolicy: cleanUnit.unlinkedPolicy || 'soft_gate',
-//                                 };
-
-//                                 const savedId = await saveLearningUnit(unitPayload, targetId);
-//                                 savedUnits.push({
-//                                     ...d,
-//                                     id: savedId,
-//                                     linkedAssessmentId: resolvedAssessmentId,
-//                                     unlinkedPolicy: cleanUnit.unlinkedPolicy || 'soft_gate',
-//                                     _isDraft: false
-//                                 });
-//                             }
-//                             setUnits(savedUnits);
-
-//                             if (activeContainer?.id && activeContainer.id !== 'all' && checkpointMetadata) {
-//                                 const containerRef = doc(db, 'content_containers', activeContainer.id);
-//                                 await updateDoc(containerRef, {
-//                                     checkpointMetadata,
-//                                     updatedAt: serverTimestamp()
-//                                 }).catch(async () => {
-//                                     await setDoc(containerRef, { checkpointMetadata, updatedAt: new Date().toISOString() }, { merge: true });
-//                                 });
-//                             }
-
-//                             toast.success("Curriculum Structure Saved to Firestore!");
-//                             setShowBuilder(false);
-//                         } catch (err) {
-//                             console.error("Failed to save curriculum batch:", err);
-//                             toast.error("Failed to save curriculum structure.");
-//                         }
-//                     }}
-//                 />,
-//                 document.body
-//             )}
-
-//             {/* MODAL 3: LAUNCH COHORT RUN MODAL */}
-//             {showLaunchCohortModal && launchModalRun && activeContainer && createPortal(
-//                 <LaunchCohortModal
-//                     isOpen={showLaunchCohortModal}
-//                     run={launchModalRun}
-//                     containerTitle={activeContainer.title}
-//                     containerDefaultAccreditation={activeContainer.defaultAccreditation}
-//                     units={selectedContainerId === 'all' ? units : units.filter(u => u.containerId === selectedContainerId)}
-//                     cohorts={cohorts}
-//                     onClose={() => {
-//                         setShowLaunchCohortModal(false);
-//                         setLaunchModalRun(null);
-//                     }}
-//                     onLaunched={() => { }}
-//                 />,
-//                 document.body
-//             )}
-
-//             {/* DRAWER: MANAGE TIMELINES / COHORT RUNS */}
-//             {showRunsDrawer && activeContainer && createPortal(
-//                 <CohortRunsDrawer
-//                     isOpen={showRunsDrawer}
-//                     onClose={() => setShowRunsDrawer(false)}
-//                     containerId={selectedContainerId}
-//                     containerName={activeContainer.title || 'Unknown Package'}
-//                     cohorts={cohorts}
-//                     onLaunchNew={(run: CohortRun) => {
-//                         setLaunchModalRun(run);
-//                         setShowLaunchCohortModal(true);
-//                     }}
-//                     onAnalyticsClick={(runId) => {
-//                         setSelectedAnalyticsCohortId(runId);
-//                         setShowPackageAnalytics(true);
-//                         setShowRunsDrawer(false);
-//                     }}
-//                 />,
-//                 document.body
-//             )}
-//         </div>
-//     );
-// };

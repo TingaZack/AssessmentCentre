@@ -22,6 +22,7 @@ import * as admin from "firebase-admin";
 import {
   onDocumentCreated,
   onDocumentUpdated,
+  onDocumentWritten,
 } from "firebase-functions/firestore";
 
 import {
@@ -16699,7 +16700,6 @@ export const pushToDaytonaSandbox = onCall(
   },
 );
 
-
 const MAX_ZIP_BYTES = 45 * 1024 * 1024; // 45 MB raw ZIP cap
 
 export const fetchGithubRepoZip = onCall(
@@ -16719,7 +16719,10 @@ export const fetchGithubRepoZip = onCall(
       /github\.com\/([^\/\s?#]+)\/([^\/\s?#]+)(?:\/tree\/([^\s?#]+))?/i,
     );
     if (!match) {
-      throw new HttpsError("invalid-argument", "Invalid GitHub repository URL.");
+      throw new HttpsError(
+        "invalid-argument",
+        "Invalid GitHub repository URL.",
+      );
     }
 
     const owner = match[1];
@@ -16753,10 +16756,7 @@ export const fetchGithubRepoZip = onCall(
       );
     }
     if (!res.ok) {
-      throw new HttpsError(
-        "internal",
-        `GitHub returned status ${res.status}.`,
-      );
+      throw new HttpsError("internal", `GitHub returned status ${res.status}.`);
     }
 
     const arrayBuf = await res.arrayBuffer();
@@ -16788,5 +16788,809 @@ export const fetchGithubRepoZip = onCall(
       mode: "storage" as const,
       storagePath: tempPath,
     };
+  },
+);
+
+// ============================================================================
+// CONTENT STUDIO: COLLABORATOR SHARE & PERMISSION REQUEST EMAIL TRIGGERS
+// ============================================================================
+
+/**
+ * 1. Trigger: When a collaborator is added directly to a Content Package
+ *    (fires when an Author/Co-Author/Admin grants direct access).
+ */
+export const onContentPackageCollaboratorAdded = onDocumentUpdated(
+  { document: "content_containers/{containerId}", secrets: [mailgunSecret] },
+  async (event) => {
+    if (!event.data) return;
+
+    const beforeData = event.data.before.data();
+    const afterData = event.data.after.data();
+    if (!beforeData || !afterData) return;
+
+    const beforeCollabs: any[] = Array.isArray(beforeData.collaborators)
+      ? beforeData.collaborators
+      : [];
+    const afterCollabs: any[] = Array.isArray(afterData.collaborators)
+      ? afterData.collaborators
+      : [];
+
+    const beforeIds = new Set(beforeCollabs.map((c) => c.uid));
+    const newlyAdded = afterCollabs.filter(
+      (c) => c?.uid && !beforeIds.has(c.uid),
+    );
+
+    if (newlyAdded.length === 0) return;
+
+    const db = admin.firestore();
+    const containerId = event.params.containerId;
+    const packageTitle = afterData.title || "Curriculum Package";
+    const frameworkLabel =
+      String(afterData.framework || "").toLowerCase() === "qcto"
+        ? "QCTO Qualification"
+        : "SECAM Bootcamp";
+    const packageLink = `${APP_URL}/admin?tab=content&scope=shared&containerId=${containerId}`;
+
+    // Resolve inviter name
+    let inviterName = afterData.authorName || "A colleague";
+    const inviterUid = afterData.lastSharedBy || afterData.lastCommittedByUid;
+    if (inviterUid) {
+      const inviterSnap = await db.collection("users").doc(inviterUid).get();
+      if (inviterSnap.exists) {
+        inviterName = inviterSnap.data()?.fullName || inviterName;
+      }
+    }
+
+    const roleLabels: Record<string, string> = {
+      viewer: "Viewer (Read-Only Inspection & Preview)",
+      editor: "Editor (Curriculum & Lesson Authoring)",
+      co_author: "Co-Author (Full Authoring, Sharing & Publishing)",
+    };
+
+    const emailPromises: Promise<any>[] = [];
+
+    for (const collab of newlyAdded) {
+      let targetEmail = collab.email
+        ? String(collab.email).trim().toLowerCase()
+        : "";
+      let targetName = collab.fullName || "Team Member";
+
+      if (!targetEmail || targetName === "Team Member") {
+        const userSnap = await db.collection("users").doc(collab.uid).get();
+        if (userSnap.exists) {
+          const uData = userSnap.data()!;
+          if (!targetEmail && uData.email) {
+            targetEmail = String(uData.email).trim().toLowerCase();
+          }
+          if (uData.fullName) targetName = uData.fullName;
+        }
+      }
+
+      if (!targetEmail || !isValidEmailFormat(targetEmail)) continue;
+
+      const roleDisplay = roleLabels[collab.role] || "Authorized Collaborator";
+
+      const emailParams: EmailTemplateParams = {
+        title: "Content Package Shared With You",
+        subtitle: packageTitle,
+        recipientName: targetName,
+        bodyHtml: `
+          <p><strong>${inviterName}</strong> has shared a curriculum package with you in the <strong>mLab Content Studio</strong>.</p>
+          <div style="background-color: #f8fafc; padding: 15px; border-radius: 6px; border: 1px solid #dde4e8; border-left: 4px solid #94c73d; margin: 20px 0;">
+              <p style="margin: 0 0 6px 0; color: #073f4e; font-size: 13px;"><strong>Package:</strong> ${packageTitle}</p>
+              <p style="margin: 0 0 6px 0; color: #073f4e; font-size: 13px;"><strong>Framework:</strong> ${frameworkLabel}</p>
+              <p style="margin: 0; color: #073f4e; font-size: 13px;"><strong>Assigned Role:</strong> ${roleDisplay}</p>
+          </div>
+          <p>Click the button below to open the Content Studio and view your shared package:</p>
+        `,
+        ctaText: "Open Shared Package",
+        ctaLink: packageLink,
+        showStepIndicator: false,
+      };
+
+      emailPromises.push(
+        sendMailgunEmail({
+          to: targetEmail,
+          subject: `Content Studio Access Granted: ${packageTitle}`,
+          text: buildMlabEmailPlainText(emailParams),
+          html: buildMlabEmailHtml(emailParams),
+        }).catch((err) =>
+          logger.error(
+            `[onContentPackageCollaboratorAdded] Failed to email ${targetEmail}:`,
+            err,
+          ),
+        ),
+      );
+    }
+
+    await Promise.all(emailPromises);
+  },
+);
+
+/**
+ * 2A. Trigger: When a Facilitator requests Content Studio access for a colleague
+ *     (emails active Admins / Super Admins so they can review in Access Manager).
+ */
+export const onContentPermissionRequestCreated = onDocumentCreated(
+  { document: "permission_requests/{requestId}", secrets: [mailgunSecret] },
+  async (event) => {
+    const reqData = event.data?.data();
+    if (!reqData || reqData.status !== "pending") return;
+
+    const db = admin.firestore();
+    const requesterName = reqData.requestedByName || "A Facilitator";
+    const targetName = reqData.targetUserName || "A staff member";
+    const targetEmail = reqData.targetUserEmail || "N/A";
+    const packageTitle = reqData.containerTitle || "a Content Package";
+    const requestedRole = String(reqData.requestedRole || "viewer")
+      .replace("_", " ")
+      .toUpperCase();
+    const reviewLink = `${APP_URL}/admin?tab=access`;
+
+    try {
+      const adminsSnap = await db
+        .collection("users")
+        .where("role", "==", "admin")
+        .where("status", "==", "active")
+        .get();
+
+      if (adminsSnap.empty) return;
+
+      const emailPromises: Promise<any>[] = [];
+
+      adminsSnap.forEach((docSnap) => {
+        const adminData = docSnap.data();
+        const adminEmail = adminData?.email
+          ? String(adminData.email).trim().toLowerCase()
+          : "";
+        if (!adminEmail || !isValidEmailFormat(adminEmail)) return;
+
+        const emailParams: EmailTemplateParams = {
+          title: "Content Access Request",
+          subtitle: "Approval Required in Access Manager",
+          recipientName: adminData.fullName || "Administrator",
+          bodyHtml: `
+            <p><strong>${requesterName}</strong> has requested Content Studio access for a colleague who does not currently have content authoring privileges.</p>
+            <div style="background-color: #fffbeb; padding: 15px; border-radius: 6px; border: 1px solid #fde68a; border-left: 4px solid #f59e0b; margin: 20px 0;">
+                <p style="margin: 0 0 6px 0; color: #92400e; font-size: 13px;"><strong>Colleague:</strong> ${targetName} (${targetEmail})</p>
+                <p style="margin: 0 0 6px 0; color: #92400e; font-size: 13px;"><strong>Package:</strong> ${packageTitle}</p>
+                <p style="margin: 0; color: #92400e; font-size: 13px;"><strong>Requested Package Role:</strong> ${requestedRole}</p>
+            </div>
+            <p>Please open <strong>Access Manager → Permission Requests</strong> to approve or decline this request:</p>
+          `,
+          ctaText: "Review Permission Request",
+          ctaLink: reviewLink,
+          showStepIndicator: false,
+        };
+
+        emailPromises.push(
+          sendMailgunEmail({
+            to: adminEmail,
+            subject: `Action Required: Content Studio Access Request for ${targetName}`,
+            text: buildMlabEmailPlainText(emailParams),
+            html: buildMlabEmailHtml(emailParams),
+          }).catch((err) =>
+            logger.error(
+              `[onContentPermissionRequestCreated] Failed to email admin ${adminEmail}:`,
+              err,
+            ),
+          ),
+        );
+      });
+
+      await Promise.all(emailPromises);
+    } catch (error) {
+      logger.error(
+        "[onContentPermissionRequestCreated] Error notifying admins:",
+        error,
+      );
+    }
+  },
+);
+
+/**
+ * 2B. Trigger: When an Admin approves or rejects a Content Studio permission request
+ *     - Approved -> Emails BOTH the newly granted collaborator AND the requesting facilitator.
+ *     - Rejected -> Emails the requesting facilitator with the decline reason.
+ */
+export const onContentPermissionRequestResolved = onDocumentUpdated(
+  { document: "permission_requests/{requestId}", secrets: [mailgunSecret] },
+  async (event) => {
+    const beforeData = event.data?.before.data();
+    const afterData = event.data?.after.data();
+    if (!beforeData || !afterData) return;
+
+    if (beforeData.status !== "pending") return;
+
+    const isApproved = afterData.status === "approved";
+    const isRejected = afterData.status === "rejected";
+    if (!isApproved && !isRejected) return;
+
+    const db = admin.firestore();
+    const packageTitle = afterData.containerTitle || "Curriculum Package";
+    const containerId = afterData.containerId || "";
+    const targetName = afterData.targetUserName || "Team Member";
+    const requesterName = afterData.requestedByName || "Facilitator";
+    const reviewerName = afterData.reviewedByName || "an Administrator";
+    const requestedRole = String(afterData.requestedRole || "viewer")
+      .replace("_", " ")
+      .toUpperCase();
+
+    const emailPromises: Promise<any>[] = [];
+
+    // Resolve requester email
+    let requesterEmail = afterData.requestedByEmail
+      ? String(afterData.requestedByEmail).trim().toLowerCase()
+      : "";
+    if (!requesterEmail && afterData.requestedByUid) {
+      const reqUserSnap = await db
+        .collection("users")
+        .doc(afterData.requestedByUid)
+        .get();
+      if (reqUserSnap.exists && reqUserSnap.data()?.email) {
+        requesterEmail = String(reqUserSnap.data()!.email).trim().toLowerCase();
+      }
+    }
+
+    if (isApproved) {
+      // 1. Email the Requesting Facilitator confirming their share is now active
+      if (requesterEmail && isValidEmailFormat(requesterEmail)) {
+        const facParams: EmailTemplateParams = {
+          title: "Access Request Approved",
+          subtitle: packageTitle,
+          recipientName: requesterName,
+          bodyHtml: `
+            <p>Good news! <strong>${reviewerName}</strong> has approved your request to grant <strong>${targetName}</strong> Content Studio access.</p>
+            <div style="background-color: #f0fdf4; padding: 15px; border-radius: 6px; border: 1px solid #bbf7d0; border-left: 4px solid #16a34a; margin: 20px 0;">
+                <p style="margin: 0 0 6px 0; color: #166534; font-size: 13px;"><strong>Collaborator Added:</strong> ${targetName}</p>
+                <p style="margin: 0 0 6px 0; color: #166534; font-size: 13px;"><strong>Package:</strong> ${packageTitle}</p>
+                <p style="margin: 0; color: #166534; font-size: 13px;"><strong>Package Role:</strong> ${requestedRole}</p>
+            </div>
+            <p>They now have access to the package under their <strong>Shared With Me</strong> tab.</p>
+          `,
+          ctaText: "Open Content Studio",
+          ctaLink: `${APP_URL}/admin?tab=content`,
+          showStepIndicator: false,
+        };
+
+        emailPromises.push(
+          sendMailgunEmail({
+            to: requesterEmail,
+            subject: `Approved: ${targetName} added to ${packageTitle}`,
+            text: buildMlabEmailPlainText(facParams),
+            html: buildMlabEmailHtml(facParams),
+          }).catch((err) =>
+            logger.error(
+              `[onContentPermissionRequestResolved] Failed to email requester ${requesterEmail}:`,
+              err,
+            ),
+          ),
+        );
+      }
+
+      // 2. Email the Newly Approved Collaborator (only if they weren't already in collaborators before approval)
+      let targetEmail = afterData.targetUserEmail
+        ? String(afterData.targetUserEmail).trim().toLowerCase()
+        : "";
+      if (!targetEmail && afterData.targetUserUid) {
+        const targetSnap = await db
+          .collection("users")
+          .doc(afterData.targetUserUid)
+          .get();
+        if (targetSnap.exists && targetSnap.data()?.email) {
+          targetEmail = String(targetSnap.data()!.email).trim().toLowerCase();
+        }
+      }
+
+      if (targetEmail && isValidEmailFormat(targetEmail)) {
+        const inviteeParams: EmailTemplateParams = {
+          title: "Content Studio Access Granted",
+          subtitle: packageTitle,
+          recipientName: targetName,
+          bodyHtml: `
+            <p>Your Content Studio access has been approved by <strong>${reviewerName}</strong> following an invitation from <strong>${requesterName}</strong>.</p>
+            <div style="background-color: #f8fafc; padding: 15px; border-radius: 6px; border: 1px solid #dde4e8; border-left: 4px solid #94c73d; margin: 20px 0;">
+                <p style="margin: 0 0 6px 0; color: #073f4e; font-size: 13px;"><strong>Shared Package:</strong> ${packageTitle}</p>
+                <p style="margin: 0; color: #073f4e; font-size: 13px;"><strong>Access Level:</strong> ${requestedRole}</p>
+            </div>
+            <p>You can now open the Content Studio and view this package in your <strong>Shared With Me</strong> workspace:</p>
+          `,
+          ctaText: "Open Shared Package",
+          ctaLink: `${APP_URL}/admin?tab=content&scope=shared${containerId ? `&containerId=${containerId}` : ""}`,
+          showStepIndicator: false,
+        };
+
+        emailPromises.push(
+          sendMailgunEmail({
+            to: targetEmail,
+            subject: `Access Granted: ${packageTitle} — mLab Content Studio`,
+            text: buildMlabEmailPlainText(inviteeParams),
+            html: buildMlabEmailHtml(inviteeParams),
+          }).catch((err) =>
+            logger.error(
+              `[onContentPermissionRequestResolved] Failed to email invitee ${targetEmail}:`,
+              err,
+            ),
+          ),
+        );
+      }
+    } else if (isRejected) {
+      // Email the Requesting Facilitator explaining why the request was declined
+      if (requesterEmail && isValidEmailFormat(requesterEmail)) {
+        const reason =
+          afterData.rejectionReason ||
+          "No specific reason was provided by the administrator.";
+
+        const rejectParams: EmailTemplateParams = {
+          title: "Content Access Request Declined",
+          subtitle: packageTitle,
+          recipientName: requesterName,
+          bodyHtml: `
+            <p><strong>${reviewerName}</strong> has declined your request to grant <strong>${targetName}</strong> Content Studio access for <strong>${packageTitle}</strong>.</p>
+            <div style="background-color: #fef2f2; padding: 15px; border-radius: 6px; border: 1px solid #fecaca; border-left: 4px solid #ef4444; margin: 20px 0;">
+                <p style="margin: 0; color: #991b1b; font-size: 13px;"><strong>Administrator Note:</strong><br/><i>"${reason}"</i></p>
+            </div>
+            <p>If you believe this colleague still requires access, please contact your mLab system administrator directly.</p>
+          `,
+          ctaText: "Return to Content Studio",
+          ctaLink: `${APP_URL}/admin?tab=content`,
+          showStepIndicator: false,
+        };
+
+        emailPromises.push(
+          sendMailgunEmail({
+            to: requesterEmail,
+            subject: `Request Declined: Content Studio Access for ${targetName}`,
+            text: buildMlabEmailPlainText(rejectParams),
+            html: buildMlabEmailHtml(rejectParams),
+          }).catch((err) =>
+            logger.error(
+              `[onContentPermissionRequestResolved] Failed to email requester ${requesterEmail}:`,
+              err,
+            ),
+          ),
+        );
+      }
+    }
+
+    await Promise.all(emailPromises);
+  },
+);
+
+// ============================================================================
+// COHORT COMMUNITY HUB: POPIA-SAFE ROSTER & PUBLIC PROFILE SYNC
+// ============================================================================
+
+// 1. Callable backfill & self-heal for existing cohorts
+export const syncCohortRoster = onCall(
+  { region: "us-central1", cors: true },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError("unauthenticated", "Must be signed in.");
+    }
+
+    const cohortId = String(request.data?.cohortId || "").trim();
+    if (!cohortId) {
+      throw new HttpsError("invalid-argument", "cohortId is required.");
+    }
+
+    const db = admin.firestore();
+    const cohortSnap = await db.collection("cohorts").doc(cohortId).get();
+    if (!cohortSnap.exists) return { synced: 0 };
+
+    const cData = cohortSnap.data() || {};
+    const govIds = new Set<string>(
+      (Array.isArray(cData.learnerIds) ? cData.learnerIds : [])
+        .map((id: any) => String(id).trim())
+        .filter(Boolean),
+    );
+
+    const enrolSnap = await db
+      .collection("enrollments")
+      .where("cohortId", "==", cohortId)
+      .get();
+    enrolSnap.docs.forEach((d) => {
+      const st = String(d.data().status || "").toLowerCase();
+      if (st.includes("drop") || st.includes("withdrawn")) return;
+      const lId = String(d.data().learnerId || "").trim();
+      if (lId) govIds.add(lId);
+    });
+
+    const idsList = Array.from(govIds);
+    let totalSynced = 0;
+
+    for (let i = 0; i < idsList.length; i += 30) {
+      const chunkIds = idsList.slice(i, i + 30);
+      const learnerSnaps = await db
+        .collection("learners")
+        .where(admin.firestore.FieldPath.documentId(), "in", chunkIds)
+        .get();
+
+      const resolvedRows: Array<{
+        authUid: string;
+        saId: string;
+        fullName: string;
+        photoURL?: string;
+      }> = [];
+
+      learnerSnaps.docs.forEach((d) => {
+        const l = d.data();
+        const authUid = String(l.authUid || "").trim();
+        if (!authUid || /^\d{10,}$/.test(authUid)) return;
+        const fullName = String(
+          l.fullName || `${l.firstName || ""} ${l.lastName || ""}`.trim() || "",
+        ).trim();
+        resolvedRows.push({
+          authUid,
+          saId: d.id,
+          fullName,
+          photoURL: l.photoURL || undefined,
+        });
+      });
+
+      if (resolvedRows.length === 0) continue;
+
+      const existingPubSnaps = await db.getAll(
+        ...resolvedRows.map((r) =>
+          db.collection("publicProfiles").doc(r.authUid),
+        ),
+      );
+      const existingMap = new Map(
+        existingPubSnaps.map((s) => [s.id, s.exists ? s.data() : null]),
+      );
+
+      const batch = db.batch();
+      for (const row of resolvedRows) {
+        const existing = existingMap.get(row.authUid) || {};
+        const finalName = existing.displayName || row.fullName || "Learner";
+        const finalRole = existing.role || "learner";
+
+        const payload: Record<string, any> = {
+          displayName: finalName,
+          role: finalRole,
+          learnerId: row.saId,
+          cohortIds: FieldValue.arrayUnion(cohortId),
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+
+        if (!existing.photoURL && row.photoURL) {
+          payload.photoURL = row.photoURL;
+        }
+
+        batch.set(db.collection("publicProfiles").doc(row.authUid), payload, {
+          merge: true,
+        });
+        batch.set(
+          db
+            .collection("cohort_roster")
+            .doc(cohortId)
+            .collection("members")
+            .doc(row.authUid),
+          payload,
+          { merge: true },
+        );
+        totalSynced++;
+      }
+
+      await batch.commit();
+    }
+
+    logger.info(
+      `[syncCohortRoster] Synced ${totalSynced} learners for cohort ${cohortId}`,
+    );
+    return { synced: totalSynced };
+  },
+);
+
+// 2. Automatic trigger when a learner is enrolled or moved between cohorts
+export const onEnrollmentWritten = onDocumentWritten(
+  { document: "enrollments/{enrollmentId}", region: "us-central1" },
+  async (event) => {
+    const afterSnap = event.data?.after;
+    if (!afterSnap?.exists) return;
+
+    const data = afterSnap.data() || {};
+    const cohortId = String(data.cohortId || "").trim();
+    const learnerId = String(data.learnerId || "").trim();
+    const status = String(data.status || "").toLowerCase();
+
+    if (!cohortId || !learnerId) return;
+
+    const db = admin.firestore();
+    const learnerSnap = await db.collection("learners").doc(learnerId).get();
+    if (!learnerSnap.exists) return;
+
+    const l = learnerSnap.data() || {};
+    const authUid = String(l.authUid || data.authUid || "").trim();
+    if (!authUid || /^\d{10,}$/.test(authUid)) return;
+
+    if (status.includes("drop") || status.includes("withdrawn")) {
+      await db
+        .collection("cohort_roster")
+        .doc(cohortId)
+        .collection("members")
+        .doc(authUid)
+        .delete()
+        .catch(() => {});
+      await db
+        .collection("publicProfiles")
+        .doc(authUid)
+        .set({ cohortIds: FieldValue.arrayRemove(cohortId) }, { merge: true })
+        .catch(() => {});
+      return;
+    }
+
+    const existingPub = await db
+      .collection("publicProfiles")
+      .doc(authUid)
+      .get();
+    const existing = existingPub.exists ? existingPub.data() || {} : {};
+    const displayName =
+      existing.displayName ||
+      String(
+        l.fullName ||
+          `${l.firstName || ""} ${l.lastName || ""}`.trim() ||
+          data.fullName ||
+          "Learner",
+      ).trim();
+
+    const payload: Record<string, any> = {
+      displayName,
+      role: existing.role || "learner",
+      learnerId,
+      cohortIds: FieldValue.arrayUnion(cohortId),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (!existing.photoURL && l.photoURL) {
+      payload.photoURL = l.photoURL;
+    }
+
+    await Promise.all([
+      db
+        .collection("publicProfiles")
+        .doc(authUid)
+        .set(payload, { merge: true }),
+      db
+        .collection("cohort_roster")
+        .doc(cohortId)
+        .collection("members")
+        .doc(authUid)
+        .set(payload, { merge: true }),
+    ]);
+  },
+);
+
+// 3. Automatic trigger when a newly registered learner gets their authUid linked
+export const onLearnerAuthLinked = onDocumentUpdated(
+  { document: "learners/{learnerId}", region: "us-central1" },
+  async (event) => {
+    const before = event.data?.before.data() || {};
+    const after = event.data?.after.data() || {};
+    const authUid = String(after.authUid || "").trim();
+
+    if (!authUid || /^\d{10,}$/.test(authUid)) return;
+    if (
+      before.authUid === after.authUid &&
+      before.fullName === after.fullName &&
+      before.photoURL === after.photoURL
+    ) {
+      return;
+    }
+
+    const learnerDocId = event.params.learnerId;
+    const db = admin.firestore();
+    const enrolSnap = await db
+      .collection("enrollments")
+      .where("learnerId", "==", learnerDocId)
+      .get();
+    const activeCohortIds = enrolSnap.docs
+      .filter(
+        (d) =>
+          !["dropped", "withdrawn"].includes(
+            String(d.data().status || "").toLowerCase(),
+          ),
+      )
+      .map((d) => String(d.data().cohortId || "").trim())
+      .filter(Boolean);
+
+    if (after.cohortId) {
+      activeCohortIds.push(String(after.cohortId).trim());
+    }
+    const uniqueCohorts = Array.from(new Set(activeCohortIds));
+    if (uniqueCohorts.length === 0) return;
+
+    const existingPub = await db
+      .collection("publicProfiles")
+      .doc(authUid)
+      .get();
+    const existing = existingPub.exists ? existingPub.data() || {} : {};
+    const displayName =
+      existing.displayName ||
+      String(
+        after.fullName ||
+          `${after.firstName || ""} ${after.lastName || ""}`.trim() ||
+          "Learner",
+      ).trim();
+
+    const batch = db.batch();
+    const basePayload: Record<string, any> = {
+      displayName,
+      role: existing.role || "learner",
+      learnerId: learnerDocId,
+      cohortIds: FieldValue.arrayUnion(...uniqueCohorts),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (!existing.photoURL && after.photoURL) {
+      basePayload.photoURL = after.photoURL;
+    }
+
+    batch.set(db.collection("publicProfiles").doc(authUid), basePayload, {
+      merge: true,
+    });
+    uniqueCohorts.forEach((cId) => {
+      batch.set(
+        db
+          .collection("cohort_roster")
+          .doc(cId)
+          .collection("members")
+          .doc(authUid),
+        basePayload,
+        { merge: true },
+      );
+    });
+
+    await batch.commit();
+  },
+);
+
+// ============================================================================
+// COMMUNITY HUB: REAL-TIME DM & CHANNEL PUSH + IN-APP NOTIFICATIONS
+// ============================================================================
+export const onCommunityMessageCreated = onDocumentCreated(
+  { document: "community_messages/{messageId}", region: "us-central1" },
+  async (event) => {
+    const msg = event.data?.data();
+    if (!msg) return;
+
+    const {
+      cohortId,
+      channelId,
+      text = "",
+      senderId,
+      senderName = "Someone",
+      mentions = [],
+    } = msg;
+
+    if (!cohortId || !channelId || !senderId) return;
+
+    const db = admin.firestore();
+    const isDirect = String(channelId).startsWith("dm_");
+    const mentionSet = new Set<string>(Array.isArray(mentions) ? mentions : []);
+
+    // 1. Determine target recipient Auth UIDs
+    let recipientUids: string[] = [];
+    let channelDisplayName = "channel";
+
+    if (isDirect) {
+      // dm_{uid1}_{uid2}
+      const parts = String(channelId).replace(/^dm_/, "").split("_");
+      recipientUids = parts.filter((uid) => uid && uid !== senderId);
+    } else {
+      const channelSnap = await db
+        .collection("community_channels")
+        .doc(channelId)
+        .get();
+      const channelData = channelSnap.exists ? channelSnap.data() || {} : {};
+      channelDisplayName = channelData.name || "general";
+
+      if (channelData.isPrivate && Array.isArray(channelData.members)) {
+        recipientUids = channelData.members.filter(
+          (uid: string) => uid && uid !== senderId,
+        );
+      } else {
+        // Public cohort channel -> notify active cohort roster members
+        const rosterSnap = await db
+          .collection("cohort_roster")
+          .doc(cohortId)
+          .collection("members")
+          .get();
+        recipientUids = rosterSnap.docs
+          .map((d) => d.id)
+          .filter((uid) => uid && uid !== senderId);
+      }
+    }
+
+    // Exclude users already getting a dedicated @mention notification from the client
+    const targets = Array.from(new Set(recipientUids)).filter(
+      (uid) => !mentionSet.has(uid),
+    );
+    if (targets.length === 0) return;
+
+    // Clean preview snippet (redact long digit strings for POPIA)
+    const cleanSnippet = String(text || "Sent an attachment")
+      .replace(/\d{9,}/g, "•••")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100);
+
+    const notifType = isDirect ? "community_dm" : "community_message";
+    const title = isDirect
+      ? `New message from ${senderName}`
+      : `#${channelDisplayName} · ${senderName}`;
+    const body = cleanSnippet || "Sent a file attachment";
+
+    // 2. Fetch user notification preferences in bulk
+    const userSnaps = await db.getAll(
+      ...targets.map((uid) => db.collection("users").doc(uid)),
+    );
+    const prefsByUid = new Map<string, any>();
+    userSnaps.forEach((s) => {
+      if (s.exists)
+        prefsByUid.set(s.id, s.data()?.notificationPreferences || {});
+    });
+
+    // 3. Write In-App Notification + Dispatch FCM Push
+    const batch = db.batch();
+    const pushPromises: Promise<any>[] = [];
+
+    for (const uid of targets) {
+      const prefs = prefsByUid.get(uid) || {};
+      const masterEnabled = prefs.masterPush !== false;
+      const categoryEnabled = isDirect
+        ? prefs.communityMessages !== false
+        : prefs.communityChannels !== false;
+
+      // Always write DMs to in-app feed; write channel messages if channel alerts are enabled
+      if (isDirect || categoryEnabled) {
+        const notifRef = db.collection("notifications").doc();
+        batch.set(notifRef, {
+          userId: uid,
+          recipientId: uid,
+          type: notifType,
+          title,
+          message: body,
+          channelId,
+          cohortId,
+          senderId,
+          senderName,
+          read: false,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      }
+
+      if (masterEnabled && categoryEnabled) {
+        const targetCondition = `'${uid}_prod' in topics || '${uid}_beta' in topics || '${uid}_dev' in topics`;
+        pushPromises.push(
+          admin
+            .messaging()
+            .send({
+              condition: targetCondition,
+              notification: { title, body },
+              android: {
+                priority: "high",
+                notification: {
+                  sound: "default",
+                  channelId: "default",
+                },
+              },
+              apns: {
+                payload: { aps: { sound: "default", badge: 1 } },
+                headers: { "apns-priority": "10" },
+              },
+              data: {
+                route: "/community",
+                type: notifType,
+                channelId,
+                cohortId,
+                senderId,
+              },
+            })
+            .catch(() => null),
+        );
+      }
+    }
+
+    await batch.commit();
+    await Promise.all(pushPromises);
   },
 );

@@ -20,10 +20,12 @@ import {
     HelpCircle,
     Award,
     Shield,
-    MessagesSquare
+    MessagesSquare,
+    Lock,
+    PlayCircle
 } from 'lucide-react';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
-import { collection, query, where, getDocs } from 'firebase/firestore';
+import { collection, query, where, getDocs, doc, limit, onSnapshot } from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 
 import { AttendanceHistoryList } from '../AttendanceRegister/AttendanceHistoryList';
@@ -40,6 +42,19 @@ import { CertificateStudio } from '../../AdminDashboard/CertificateStudio/Certif
 import { SurveyManager } from '../../AdminDashboard/SurveyManager/SurveyManager';
 import { MentorDashboard } from '../../mentor/MentorDashboard/MentorDashboard';
 import { CommunityHub } from '../../Portfolio/CommunityHub';
+import { ContentAuthoring } from '../../AdminDashboard/ContentAuthoring/ContentAuthoring';
+
+type FacilitatorTab =
+    | 'dashboard'
+    | 'history'
+    | 'profile'
+    | 'assessments'
+    | 'coaching'
+    | 'surveys'
+    | 'studio'
+    | 'workplace-verification'
+    | 'community'
+    | 'content';
 
 export const FacilitatorDashboard: React.FC = () => {
     const {
@@ -62,9 +77,9 @@ export const FacilitatorDashboard: React.FC = () => {
     const location = useLocation();
     const [searchParams, setSearchParams] = useSearchParams();
 
-    const urlTab = searchParams.get('tab') as 'dashboard' | 'history' | 'profile' | 'assessments' | 'coaching' | 'surveys' | 'studio' | 'workplace-verification' | 'community' | null;
+    const urlTab = searchParams.get('tab') as FacilitatorTab | null;
 
-    const activeTab = useMemo(() => {
+    const activeTab = useMemo<FacilitatorTab>(() => {
         const path = location.pathname;
         if (path.includes('/profile')) return 'profile';
         if (path.includes('/attendance') && !path.includes('/', 22)) return 'history';
@@ -73,7 +88,7 @@ export const FacilitatorDashboard: React.FC = () => {
         return 'dashboard';
     }, [location.pathname, urlTab]);
 
-    const handleSetTab = (tab: 'dashboard' | 'history' | 'profile' | 'assessments' | 'coaching' | 'surveys' | 'studio' | 'workplace-verification' | 'community') => {
+    const handleSetTab = (tab: FacilitatorTab) => {
         setSearchParams((prev) => {
             prev.set('tab', tab);
             return prev;
@@ -100,6 +115,65 @@ export const FacilitatorDashboard: React.FC = () => {
 
     const isAssistant = ['assistant_facilitator', 'support_facilitator'].includes(user?.role || '');
 
+    const currentStaffDoc = useMemo(() => {
+        if (!user) return null;
+        return staff.find(s =>
+            s.authUid === user?.uid ||
+            (s.email && user?.email && s.email.toLowerCase() === user.email.toLowerCase()) ||
+            s.id === user?.uid
+        ) || null;
+    }, [staff, user]);
+
+    const [liveUserPrivileges, setLiveUserPrivileges] = useState<Record<string, any> | null>(null);
+    const [hasSharedContentPackages, setHasSharedContentPackages] = useState(false);
+
+    useEffect(() => {
+        if (!user?.uid) {
+            setLiveUserPrivileges(null);
+            return;
+        }
+        const unsub = onSnapshot(
+            doc(db, 'users', user.uid),
+            (snap) => {
+                if (snap.exists()) {
+                    setLiveUserPrivileges(snap.data()?.privileges || {});
+                }
+            },
+            () => { }
+        );
+        return () => unsub();
+    }, [user?.uid]);
+
+    useEffect(() => {
+        if (!user?.uid) {
+            setHasSharedContentPackages(false);
+            return;
+        }
+        const qShared = query(
+            collection(db, 'content_containers'),
+            where('collaboratorIds', 'array-contains', user.uid),
+            limit(1)
+        );
+        const unsub = onSnapshot(
+            qShared,
+            (snap) => setHasSharedContentPackages(!snap.empty),
+            () => setHasSharedContentPackages(false)
+        );
+        return () => unsub();
+    }, [user?.uid]);
+
+    const canAccessContentStudio = useMemo(() => {
+        const staffUser = user as any;
+        return Boolean(
+            staffUser?.isSuperAdmin === true ||
+            staffUser?.role === 'admin' ||
+            liveUserPrivileges?.content === true ||
+            staffUser?.privileges?.content === true ||
+            (currentStaffDoc as any)?.privileges?.content === true ||
+            hasSharedContentPackages
+        );
+    }, [user, currentStaffDoc, liveUserPrivileges, hasSharedContentPackages]);
+
     const myCohorts = useMemo(() => {
         return cohorts.filter(c =>
             (c.facilitatorId === user?.uid || c.supportFacilitatorId === user?.uid) &&
@@ -109,17 +183,16 @@ export const FacilitatorDashboard: React.FC = () => {
 
     useEffect(() => {
         if (cohorts.length === 0) fetchCohorts();
+        if (staff.length === 0) fetchStaff();
 
         if (activeTab === 'dashboard') {
             if (learners.length === 0) fetchLearners();
-            if (staff.length === 0) fetchStaff();
         }
 
         if (activeTab === 'assessments' && programmes.length === 0) fetchProgrammes();
 
         if (activeTab === 'profile') {
             if (employers.length === 0) fetchEmployers();
-            if (staff.length === 0) fetchStaff();
         }
     }, [activeTab, fetchCohorts, fetchLearners, fetchProgrammes, fetchStaff, fetchEmployers, cohorts.length, learners.length, programmes.length, employers.length, staff.length]);
 
@@ -176,16 +249,13 @@ export const FacilitatorDashboard: React.FC = () => {
                         const pendingQ = query(collection(db, 'learner_submissions'), where('cohortId', 'in', chunk), where('status', '==', 'submitted'));
                         const pSnap = await getDocs(pendingQ);
 
-                        // 🚀 REMOVED blind `pendingCount += pSnap.size;` 
-
                         pSnap.forEach(docSnap => {
                             const data = docSnap.data();
 
-                            // 🚀 SUMMATIVE BYPASS: Ignore Summatives (Assessors mark these directly)
+                            // Ignore Summatives (Assessors mark these directly)
                             const isSummative = (data.type || data.assessmentType || '').toLowerCase().includes('summative') || (data.title || '').toLowerCase().includes('summative');
                             if (isSummative) return;
 
-                            // 🚀 Only increment counts for Formatives
                             pendingCount += 1;
 
                             const cid = data.cohortId;
@@ -302,6 +372,7 @@ export const FacilitatorDashboard: React.FC = () => {
                                 {activeTab === 'history' && <ClipboardCheck size={22} />}
                                 {activeTab === 'profile' && <UserCircle size={22} />}
                                 {activeTab === 'assessments' && <FileEdit size={22} />}
+                                {activeTab === 'content' && <PlayCircle size={22} />}
                                 {activeTab === 'surveys' && <HelpCircle size={22} />}
                                 {activeTab === 'coaching' && <MessageSquare size={22} />}
                                 {activeTab === 'community' && <MessagesSquare size={22} />}
@@ -314,6 +385,7 @@ export const FacilitatorDashboard: React.FC = () => {
                                     {activeTab === 'history' && 'Attendance History'}
                                     {activeTab === 'profile' && 'My Profile'}
                                     {activeTab === 'assessments' && (isAssistant ? 'Portfolio Tracking' : 'Assessment Manager')}
+                                    {activeTab === 'content' && 'Content Authoring Studio'}
                                     {activeTab === 'surveys' && 'Surveys & Feedback Center'}
                                     {activeTab === 'coaching' && 'Coaching & Support Schedule'}
                                     {activeTab === 'community' && 'Cohort Community Hub'}
@@ -337,6 +409,30 @@ export const FacilitatorDashboard: React.FC = () => {
                 )}
 
                 <div className="cdp-content" style={{ padding: activeTab === 'workplace-verification' ? 0 : '2rem' }}>
+
+                    {/* CONTENT STUDIO */}
+                    {activeTab === 'content' && (
+                        canAccessContentStudio ? (
+                            <div className="animate-fade-in">
+                                <ContentAuthoring />
+                            </div>
+                        ) : (
+                            <div className="animate-fade-in" style={{ padding: '4rem 2rem', textAlign: 'center', maxWidth: '520px', margin: '0 auto' }}>
+                                <div style={{ width: '56px', height: '56px', margin: '0 auto 1rem', background: '#fef2f2', border: '1px solid #fecaca', display: 'grid', placeItems: 'center', color: '#dc2626' }}>
+                                    <Lock size={26} />
+                                </div>
+                                <h2 style={{ fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'var(--mlab-midnight)', margin: '0 0 8px' }}>
+                                    Content Studio Access Restricted
+                                </h2>
+                                <p style={{ color: 'var(--mlab-grey)', fontSize: '0.88rem', lineHeight: 1.6, margin: '0 0 1.5rem' }}>
+                                    Your account does not currently have Content Studio privileges enabled. Please ask an Administrator to enable Content Studio access or approve a package share request for your profile.
+                                </p>
+                                <button type="button" className="lfm-btn lfm-btn--primary" onClick={() => handleSetTab('dashboard')}>
+                                    Return to Overview
+                                </button>
+                            </div>
+                        )
+                    )}
 
                     {/* WORKPLACE LOGBOOK VERIFICATION DASHBOARD */}
                     {activeTab === 'workplace-verification' && (

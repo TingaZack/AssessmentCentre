@@ -211,18 +211,21 @@ export const LearnerWorkplaceLogModal: React.FC<LearnerWorkplaceLogModalProps> =
 
             setIsCheckingScan(true);
             try {
+                const candidateScanIds = Array.from(new Set([
+                    targetLearnerId,
+                    learner?.id,
+                    learner?.idNumber,
+                    user?.uid,
+                ].filter(Boolean))).slice(0, 10);
+
                 const recsQ = query(
                     collection(db, 'attendance_records'),
                     where('cohortId', '==', selectedCohortId),
-                    where('sessionDate', '==', dateString)
+                    where('sessionDate', '==', dateString),
+                    where('learnerId', 'in', candidateScanIds)
                 );
                 const recsSnap = await getDocs(recsQ);
-                const matchedRec = recsSnap.docs.find(d => {
-                    const data = d.data();
-                    return data.learnerId === targetLearnerId ||
-                        data.learnerId === learner?.id ||
-                        data.idNumber === learner?.idNumber;
-                });
+                const matchedRec = recsSnap.docs[0];
 
                 if (matchedRec) {
                     const data = matchedRec.data();
@@ -323,6 +326,7 @@ export const LearnerWorkplaceLogModal: React.FC<LearnerWorkplaceLogModalProps> =
             if (currentAuthUid) learnerCandidateIds.add(currentAuthUid);
             if (learner?.id) learnerCandidateIds.add(learner.id);
             if (learner?.idNumber) learnerCandidateIds.add(learner.idNumber);
+            if (learner?.learnerId) learnerCandidateIds.add(learner.learnerId);
             if (learner?.uid) learnerCandidateIds.add(learner.uid);
 
             const initialSearchArray = Array.from(learnerCandidateIds);
@@ -370,6 +374,15 @@ export const LearnerWorkplaceLogModal: React.FC<LearnerWorkplaceLogModalProps> =
                     } catch (e: any) {
                         console.warn(`Placement query warning for ${pSearchId}:`, e.message);
                     }
+                }
+
+                if (placementContext?.placementId && !fetchedPlacementsList.some(p => p.id === placementContext.placementId)) {
+                    try {
+                        const directSnap = await getDoc(doc(db, 'placements', placementContext.placementId));
+                        if (directSnap.exists()) {
+                            fetchedPlacementsList.push({ id: directSnap.id, ...directSnap.data() });
+                        }
+                    } catch { /* ignore */ }
                 }
 
                 setAllLearnerPlacements(fetchedPlacementsList);

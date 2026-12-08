@@ -83,6 +83,8 @@ interface ExtendedCoursePackage extends Omit<
     runStartDate?: string | null;
     timelineEndDate?: string | null;
     runEndDate?: string | null;
+    contentVersion?: string;
+    currentVersion?: string;
     pacingScheduleBreakdown?: PacingBreakdownItem[];
     [key: string]: unknown;
 }
@@ -108,6 +110,8 @@ interface ExtendedLearnerUnitProgress extends BaseLearnerUnitWithoutGates {
 }
 
 interface DirectTimelineData {
+    contentVersion?: string;
+    currentVersion?: string;
     timeBoundConfig?: FlexibleTimeBoundConfig;
     generatedSchedule?: RunScheduleEntry[];
     cohortIds?: string[];
@@ -521,6 +525,12 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
     );
 
     const pacingModelVal = isTimeBoundVal ? 'cohort_scheduled' : 'individual_self_paced';
+    const activeVersionLabel =
+        directTimelineData?.contentVersion ||
+        directTimelineData?.currentVersion ||
+        extCourse.contentVersion ||
+        extCourse.currentVersion ||
+        null;
 
     const generatedScheduleMap = useMemo(() => {
         const map = new Map<string, string>();
@@ -671,7 +681,7 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
     }), [gatedCourseUnits]);
 
     const dynamicCompletedCount = useMemo(
-        () => gatedCourseUnits.reduce((sum, u) => sum + unitFraction(u), 0),
+        () => gatedCourseUnits.reduce((sum, u: any) => sum + unitFraction(u), 0),
         [gatedCourseUnits]
     );
 
@@ -856,7 +866,7 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
             });
         }
 
-        sortedUnits.forEach((unit) => {
+        sortedUnits.forEach((unit: any) => {
             let mainKey = '';
             let subKey = '';
 
@@ -918,7 +928,7 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
     /* ───────────── lesson row ───────────── */
 
     const renderLesson = (raw: LearnerUnitProgress) => {
-        const u = raw as ExtendedLearnerUnitProgress;
+        const u: any = raw as ExtendedLearnerUnitProgress;
         const pct = u.isCompleted ? 100 : Math.min(100, Math.max(0, u.progressPercent ?? u.watchPercentage ?? 0));
         const hasStartedUnit = pct > 0 && pct < 100;
         const isClickable = !u.isLocked;
@@ -1042,6 +1052,7 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
                     <div className="cov-hero__kicker">
                         <span>{isCourseComplete ? 'Course completed' : isSecam ? 'SECAM Agile Bootcamp' : 'QCTO Qualification'}</span>
                         {selectedCourse.referenceId && <span className="cov-hero__ref">Ref: {selectedCourse.referenceId}</span>}
+                        {activeVersionLabel && <span className="cov-hero__ref">{activeVersionLabel}</span>}
                     </div>
 
                     <h1 className="cov-hero__title">{selectedCourse.title}</h1>
@@ -1394,6 +1405,12 @@ export const CourseOverviewView: React.FC<CourseOverviewViewProps> = ({
                                     )}
                                 </dd>
                             </div>
+                            {activeVersionLabel && (
+                                <div>
+                                    <dt><Layers size={15} /> Version</dt>
+                                    <dd>{activeVersionLabel}</dd>
+                                </div>
+                            )}
                             <div>
                                 <dt><Calendar size={15} /> Updated</dt>
                                 <dd>{selectedCourse.lastUpdatedLabel || 'Recently'}</dd>

@@ -39,6 +39,8 @@ interface ExtendedCatalogCourse extends Omit<
     timeBoundConfig?: FlexibleTimeConfig | CoursePackage['timeBoundConfig'];
     startDate?: string | null;
     endDate?: string | null;
+    contentVersion?: string;
+    currentVersion?: string;
     timelineStartDate?: string | null;
     runStartDate?: string | null;
     applicationStartDate?: string | null;
@@ -77,6 +79,8 @@ interface LiveCohortRunDoc {
     applicationStartDate?: string | null;
     applicationEndDate?: string | null;
     themeColor?: string;
+    contentVersion?: string;
+    currentVersion?: string;
     illustrationType?: string;
     level?: string;
     tags?: string[];
@@ -263,7 +267,10 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
 
     // Real-time listener for cohort_runs (pacing schedules, strict deadlines, cohort targeting)
     useEffect(() => {
-        const q = collection(db, 'cohort_runs');
+        const q = query(
+            collection(db, 'cohort_runs'),
+            where('status', 'not-in', ['paused', 'draft', 'archived', 'cancelled'])
+        );
         const unsubscribe = onSnapshot(q, (snapshot) => {
             const map = new Map<string, LiveCohortRunDoc>();
             snapshot.docs.forEach(docSnap => {
@@ -339,6 +346,7 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
         return () => unsubscribe();
     }, []);
 
+
     const enrichedCourses = useMemo((): ExtendedCatalogCourse[] => {
         const todayMoment = moment().startOf('day');
 
@@ -347,6 +355,13 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                 const extCourse = course as ExtendedCatalogCourse;
                 const runId = course.cohortRunId || extCourse.timelineId || extCourse.placementId || course.id;
                 const liveRun = liveCohortRunsMap.get(runId) || liveCohortRunsMap.get(`container_${course.id}`);
+
+                const rawRunStatus = String(
+                    liveRun?.runStatus || liveRun?.status || extCourse.status || course.runStatus || ''
+                ).toLowerCase();
+                if (['paused', 'draft', 'archived', 'cancelled'].includes(rawRunStatus)) {
+                    return null;
+                }
 
                 // 1. Cohort targeting check (reflect only to selected cohorts unless 'ALL')
                 // Empty arrays are truthy, so check lengths explicitly to let each fallback actually apply.
@@ -467,13 +482,15 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                     generatedSchedule,
                     enforceStrictDeadline,
                     overdueLessonsCount,
-                    nextDueDate
+                    nextDueDate,
+                    contentVersion: liveRun?.contentVersion || liveRun?.currentVersion || extCourse.contentVersion || extCourse.currentVersion
                 };
             })
             .filter((c): c is ExtendedCatalogCourse => c !== null);
     }, [courses, liveCohortRunsMap, resolvedCohortIds, completedUnitsByCourse]);
 
     const secamCount = useMemo(() => enrichedCourses.filter(c => c.framework === 'secam').length, [enrichedCourses]);
+
     const qctoCount = useMemo(() => enrichedCourses.filter(c => c.framework === 'qcto').length, [enrichedCourses]);
     const openCount = useMemo(() => enrichedCourses.filter(isApplicationWindowOpen).length, [enrichedCourses]);
     const inProgressCount = useMemo(
@@ -885,6 +902,7 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                                     <div>
                                         <div className="ccv-blueprint">
                                             {course.parentCourseTitle || (isSecam ? 'CodeTribe Academy' : 'QCTO standard specification')}
+                                            {course.contentVersion ? ` • ${course.contentVersion}` : ''}
                                         </div>
                                         <h3 className="ccv-title">{course.title}</h3>
                                     </div>

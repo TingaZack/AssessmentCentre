@@ -138,6 +138,8 @@ export interface ExtendedCoursePackage extends Omit<
     };
     pacingScheduleBreakdown?: Array<{ moduleOrSprintTitle?: string; title?: string; targetDate?: string; targetHours?: number }>;
     pacingModel?: 'cohort_scheduled' | 'individual_self_paced';
+    contentVersion?: string;
+    currentVersion?: string;
     [key: string]: unknown;
 }
 
@@ -161,6 +163,8 @@ export interface ExtendedLearnerUnitProgress extends LearnerUnitProgress {
 }
 
 interface LiveCohortRunTimeline {
+    contentVersion?: string;
+    currentVersion?: string;
     timeBoundConfig?: FlexibleTimeBoundConfig;
     generatedSchedule?: RunScheduleEntry[];
     startDate?: string | null;
@@ -444,6 +448,16 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     const checkpointScope = extCourse.checkpointScope || extCourse.checkpointMetadata?.checkpointScope || 'per_lesson';
 
     const [liveRunTimeline, setLiveRunTimeline] = useState<LiveCohortRunTimeline | null>(null);
+
+    const activeContentVersion = useMemo(() => {
+        return (
+            liveRunTimeline?.contentVersion ||
+            liveRunTimeline?.currentVersion ||
+            extCourse.contentVersion ||
+            extCourse.currentVersion ||
+            null
+        );
+    }, [liveRunTimeline, extCourse]);
     const [isLessonCompleted, setIsLessonCompleted] = useState(false);
 
     const [isExamMode, setIsExamMode] = useState(() => {
@@ -1691,6 +1705,7 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
             userId: currentUser.uid,
             unitId: currentActiveUnit.id,
             containerId: targetInstanceId || selectedCourse.id,
+            contentVersion: activeContentVersion || 'v1',
             checkType: checkType,
             passed: passed,
             submittedCodeOrAnswer: answerText,
@@ -1742,6 +1757,7 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
                     userId: currentUser.uid,
                     containerId: key,
                     unitId: currentActiveUnit.id,
+                    contentVersion: activeContentVersion || 'v1',
                     watchPct: safePct,
                     watchedMins: safeMins,
                     lastPlayedSeconds: safeSecs,
@@ -3827,8 +3843,13 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     const renderSidebar = () => (
         <aside className="cov-aside">
             <section className="cov-panel">
-                <div className="cov-panel__head">
+                <div className="cov-panel__head" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <h2 className="cov-panel__title" style={{ fontSize: '0.85rem' }}>{selectedCourse.title}</h2>
+                    {activeContentVersion && (
+                        <span className="cov-chip cov-chip--formative" style={{ flexShrink: 0 }}>
+                            {activeContentVersion}
+                        </span>
+                    )}
                 </div>
                 <div className="cov-panel__body">
                     {(courseStartDate || courseEndDate) && (

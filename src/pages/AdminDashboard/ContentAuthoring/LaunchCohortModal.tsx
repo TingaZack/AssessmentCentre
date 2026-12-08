@@ -46,6 +46,8 @@ export interface ExtendedCohortRun extends CohortRun {
     nqfLevel?: string | number;
     credits?: number;
     framework?: 'qcto' | 'secam';
+    contentVersion?: string;
+    contentVersionNumber?: number;
 }
 
 export interface CohortOption {
@@ -718,6 +720,9 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
             const finalIssuerMode: 'mlab_internal' | 'external_authority' =
                 settingsData.certificateIssuerMode === 'external_authority' ? 'external_authority' : 'mlab_internal';
 
+            const resolvedVersion = run.contentVersion || (containerData as any)?.currentVersion || 'v1';
+            const resolvedVersionNum = run.contentVersionNumber || (containerData as any)?.versionNumber || 1;
+
             await finalizeCohortRunLaunch(run.id, {
                 name: settingsData.runName.trim(),
                 description: settingsData.description.trim(),
@@ -736,8 +741,10 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                 certificateIssuerMode: finalIssuerMode,
                 certificateTemplateId: settingsData.certificateTemplateId,
                 externalIssuerName: settingsData.externalIssuerName,
-                awaitingExternalNotice: settingsData.awaitingExternalNotice
-            });
+                awaitingExternalNotice: settingsData.awaitingExternalNotice,
+                contentVersion: resolvedVersion,
+                contentVersionNumber: resolvedVersionNum
+            } as any);
 
             toast.success(`"${settingsData.runName}" is now live and assigned!`);
             onLaunched?.();
@@ -777,7 +784,7 @@ export const LaunchCohortModal: React.FC<LaunchCohortModalProps> = ({
                             <Rocket size={18} color="var(--mlab-green)" /> Finalize & Launch Cohort Run
                         </h2>
                         <div style={{ fontSize: '0.75rem', color: 'rgba(255,255,255,0.75)', marginTop: '4px', textTransform: 'none', letterSpacing: 'normal', fontFamily: 'var(--font-body)' }}>
-                            Blueprint: {containerTitle} • <strong style={{ color: '#fff' }}>{units.length}</strong> master lesson{units.length === 1 ? '' : 's'}
+                            Blueprint: {containerTitle} • <strong style={{ color: '#38bdf8' }}>{run.contentVersion || (containerData as any)?.currentVersion || 'v1'}</strong> • <strong style={{ color: '#fff' }}>{units.length}</strong> master lesson{units.length === 1 ? '' : 's'}
                         </div>
                     </div>
                     <Tooltip content="Close launch dialog" placement="left">

@@ -88,328 +88,344 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
       get();
     const now = new Date();
 
-    const computedCourses: CoursePackage[] = cohortRuns.map((runData) => {
-      const runId = runData.id;
-      const containerId = runData.containerId || runData.courseId || runId;
-      const containerData =
-        containersMap[containerId] || containersMap[runId] || {};
+    const computedCourses: CoursePackage[] = cohortRuns
+      .filter((runData) => {
+        const rawStatus = String(
+          runData.status || runData.runStatus || "",
+        ).toLowerCase();
+        return !["paused", "draft", "archived", "cancelled"].includes(
+          rawStatus,
+        );
+      })
+      .map((runData) => {
+        const runId = runData.id;
+        const containerId = runData.containerId || runData.courseId || runId;
+        const containerData =
+          containersMap[containerId] || containersMap[runId] || {};
 
-      // Determine strictly which IDs this course is allowed to read.
-      const primaryRunForContainer = cohortRuns.find(
-        (r) => (r.containerId || r.courseId) === containerId,
-      )?.id;
-      const isPrimaryRun = primaryRunForContainer === runId;
+        // Determine strictly which IDs this course is allowed to read.
+        const primaryRunForContainer = cohortRuns.find(
+          (r) => (r.containerId || r.courseId) === containerId,
+        )?.id;
+        const isPrimaryRun = primaryRunForContainer === runId;
 
-      // Generate unique target keys preventing cross-cohort data leaks
-      const allowedProgressKeys = Array.from(
-        new Set(isPrimaryRun ? [runId, containerId] : [runId]),
-      );
+        // Generate unique target keys preventing cross-cohort data leaks
+        const allowedProgressKeys = Array.from(
+          new Set(isPrimaryRun ? [runId, containerId] : [runId]),
+        );
 
-      let progress: {
-        completedUnitIds: string[];
-        unitProgress: Record<string, number>;
-        lastActiveUnitId?: string;
-        lastActiveAt?: string;
-      } = {
-        completedUnitIds: [],
-        unitProgress: {},
-      };
+        let progress: {
+          completedUnitIds: string[];
+          unitProgress: Record<string, number>;
+          lastActiveUnitId?: string;
+          lastActiveAt?: string;
+        } = {
+          completedUnitIds: [],
+          unitProgress: {},
+        };
 
-      for (const key of allowedProgressKeys) {
-        if (
-          progressMap[key] &&
-          (progressMap[key].completedUnitIds.length > 0 ||
-            Object.keys(progressMap[key].unitProgress).length > 0)
+        for (const key of allowedProgressKeys) {
+          if (
+            progressMap[key] &&
+            (progressMap[key].completedUnitIds.length > 0 ||
+              Object.keys(progressMap[key].unitProgress).length > 0)
+          ) {
+            progress = progressMap[key];
+            break;
+          }
+        }
+
+        const courseUnitsList = allUnits.filter(
+          (u) => u.containerId === containerId || u.containerId === runId,
+        );
+
+        // WEIGHTED FRACTIONAL PROGRESS CALCULATOR
+        const effectiveCompletedUnits = courseUnitsList.reduce((sum, u) => {
+          const watchPct = progress.unitProgress?.[u.id] ?? 0;
+          if (progress.completedUnitIds.includes(u.id) || watchPct >= 100) {
+            return sum + 1;
+          }
+          return sum + watchPct / 100;
+        }, 0);
+
+        const hasRealProgress = effectiveCompletedUnits > 0;
+
+        const timelineBlueprintName =
+          runData.name ||
+          runData.runName ||
+          runData.cohortName ||
+          runData.blueprintName ||
+          runData.timelineName ||
+          containerData.title ||
+          "Untitled Cohort Run";
+
+        // EXTRACT NESTED TIMBOUNDCONFIG DATES AND PACING
+        const timeConfig =
+          runData.timeBoundConfig ||
+          containerData.checkpointMetadata?.defaultTimeBoundConfig ||
+          {};
+
+        const startDate =
+          timeConfig.startDate ||
+          runData.startDate ||
+          runData.runStartDate ||
+          runData.timelineStartDate ||
+          runData.applicationStartDate ||
+          null;
+
+        const endDate =
+          timeConfig.endDate ||
+          runData.endDate ||
+          runData.runEndDate ||
+          runData.timelineEndDate ||
+          runData.applicationEndDate ||
+          null;
+
+        const applicationStartDate =
+          runData.applicationStartDate ||
+          timeConfig.applicationStartDate ||
+          null;
+
+        const applicationEndDate =
+          runData.applicationEndDate || timeConfig.applicationEndDate || null;
+
+        const isTimeBound =
+          timeConfig.isTimeBound !== undefined
+            ? timeConfig.isTimeBound
+            : startDate || endDate
+              ? true
+              : false;
+
+        const pacingModel = isTimeBound
+          ? "cohort_scheduled"
+          : "individual_self_paced";
+
+        const startObj = startDate ? new Date(startDate) : null;
+        const endObj = endDate ? new Date(endDate) : null;
+        const appStartObj = applicationStartDate
+          ? new Date(applicationStartDate)
+          : null;
+        const appEndObj = applicationEndDate
+          ? new Date(applicationEndDate)
+          : null;
+
+        let runStatus: CohortRunStatus = "active";
+        let statusLabel = "ACTIVE BATCH";
+        let openingDateLabel = "";
+
+        if (startObj && !isNaN(startObj.getTime())) {
+          openingDateLabel = startObj.toLocaleDateString("en-ZA", {
+            day: "2-digit",
+            month: "short",
+            year: "numeric",
+          });
+        }
+
+        if (runData.status === "draft" || containerData.status === "draft") {
+          runStatus = "draft";
+          statusLabel = "DRAFT BLUEPRINT";
+        } else if (endObj && !isNaN(endObj.getTime()) && now > endObj) {
+          runStatus = "ended";
+          statusLabel = `ENDED ${endObj.toLocaleDateString("en-ZA", { day: "2-digit", month: "short", year: "numeric" })}`;
+        } else if (startObj && !isNaN(startObj.getTime()) && now >= startObj) {
+          runStatus = "active";
+          statusLabel = "ACTIVE BATCH";
+        } else if (
+          appStartObj &&
+          appEndObj &&
+          !isNaN(appStartObj.getTime()) &&
+          !isNaN(appEndObj.getTime()) &&
+          now >= appStartObj &&
+          now <= appEndObj
         ) {
-          progress = progressMap[key];
-          break;
+          runStatus = "open_for_applications";
+          statusLabel = `APPLY NOW (Closes ${appEndObj.toLocaleDateString("en-ZA", { day: "2-digit", month: "short" })})`;
+        } else if (
+          appEndObj &&
+          !isNaN(appEndObj.getTime()) &&
+          startObj &&
+          now > appEndObj &&
+          now < startObj
+        ) {
+          runStatus = "applications_closed";
+          statusLabel = `APPLICATIONS CLOSED (Starts ${startObj.toLocaleDateString("en-ZA", { day: "2-digit", month: "short" })})`;
+        } else if (startObj && !isNaN(startObj.getTime()) && now < startObj) {
+          runStatus = "upcoming";
+          statusLabel = `STARTS ${openingDateLabel || "SOON"}`;
         }
-      }
 
-      const courseUnitsList = allUnits.filter(
-        (u) => u.containerId === containerId || u.containerId === runId,
-      );
+        const courseworkHours =
+          runData.courseworkHours ??
+          containerData.courseworkHours ??
+          containerData.checkpointMetadata?.courseworkHours ??
+          0;
 
-      // WEIGHTED FRACTIONAL PROGRESS CALCULATOR
-      const effectiveCompletedUnits = courseUnitsList.reduce((sum, u) => {
-        const watchPct = progress.unitProgress?.[u.id] ?? 0;
-        if (progress.completedUnitIds.includes(u.id) || watchPct >= 100) {
-          return sum + 1;
+        const computedContentMinutes = courseUnitsList.reduce(
+          (acc, u) => acc + (u.estimatedMinutes || 0),
+          0,
+        );
+
+        const contentHours =
+          computedContentMinutes > 0
+            ? Math.round((computedContentMinutes / 60) * 10) / 10
+            : (runData.contentHours ??
+              containerData.contentHours ??
+              containerData.checkpointMetadata?.contentHours ??
+              0);
+
+        const estimatedTotalHours =
+          Math.round((contentHours + courseworkHours) * 10) / 10;
+
+        let isEvergreen = !isTimeBound;
+        let cohortDurationLabel = "1 Week";
+
+        // ACCURATE POSITIVE WEEK CALCULATION
+        if (
+          startObj &&
+          endObj &&
+          !isNaN(startObj.getTime()) &&
+          !isNaN(endObj.getTime()) &&
+          endObj > startObj
+        ) {
+          const diffTime = Math.abs(endObj.getTime() - startObj.getTime());
+          const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+          const diffWeeks = Math.max(1, Math.round(diffDays / 7));
+          cohortDurationLabel = `${diffWeeks} Week${diffWeeks > 1 ? "s" : ""}`;
+        } else if (estimatedTotalHours > 0) {
+          const estimatedWeeks = Math.max(
+            1,
+            Math.ceil(estimatedTotalHours / 10),
+          );
+          cohortDurationLabel = `~${estimatedWeeks} Weeks`;
         }
-        return sum + watchPct / 100;
-      }, 0);
 
-      const hasRealProgress = effectiveCompletedUnits > 0;
+        const isBookmarked =
+          savedCourseIds.has(runId) || savedCourseIds.has(containerId);
 
-      const timelineBlueprintName =
-        runData.name ||
-        runData.runName ||
-        runData.cohortName ||
-        runData.blueprintName ||
-        runData.timelineName ||
-        containerData.title ||
-        "Untitled Cohort Run";
+        return {
+          id: containerId,
+          title: timelineBlueprintName,
+          parentCourseTitle: containerData.title || "",
+          description:
+            runData.description ||
+            containerData.description ||
+            containerData.checkpointMetadata?.courseDescription ||
+            "",
+          framework:
+            containerData.framework ||
+            (containerData.checkpointMetadata?.secamStructure
+              ? "secam"
+              : "qcto"),
+          referenceId:
+            runData.code ||
+            containerData.code ||
+            containerData.referenceId ||
+            `CR-${runId.substring(0, 4).toUpperCase()}`,
+          level:
+            runData.level ||
+            containerData.level ||
+            containerData.checkpointMetadata?.courseLevel ||
+            "beginner",
+          tags:
+            runData.tags ||
+            containerData.tags ||
+            containerData.checkpointMetadata?.courseTags ||
+            [],
 
-      // EXTRACT NESTED TIMBOUNDCONFIG DATES AND PACING
-      const timeConfig =
-        runData.timeBoundConfig ||
-        containerData.checkpointMetadata?.defaultTimeBoundConfig ||
-        {};
+          contentHours,
+          courseworkHours,
+          estimatedTotalHours,
 
-      const startDate =
-        timeConfig.startDate ||
-        runData.startDate ||
-        runData.runStartDate ||
-        runData.timelineStartDate ||
-        runData.applicationStartDate ||
-        null;
+          cohortRunId: runId,
+          cohortRunName: runData.name || runData.cohortName || null,
+          runStatus,
+          startDate,
+          endDate,
+          pacingModel,
+          timeBoundConfig: timeConfig,
+          pacingScheduleBreakdown:
+            runData.pacingScheduleBreakdown ||
+            containerData.checkpointMetadata?.pacingScheduleBreakdown ||
+            [],
+          applicationStartDate,
+          applicationEndDate,
+          openingDateLabel: openingDateLabel || "01 Oct 2026",
+          statusLabel,
+          isEvergreen,
+          cohortDurationLabel,
 
-      const endDate =
-        timeConfig.endDate ||
-        runData.endDate ||
-        runData.runEndDate ||
-        runData.timelineEndDate ||
-        runData.applicationEndDate ||
-        null;
+          totalUnitsCount: containerData.unitCount || courseUnitsList.length,
+          completedUnitsCount: effectiveCompletedUnits,
+          lastActiveUnitId: hasRealProgress
+            ? progress.lastActiveUnitId
+            : undefined,
+          hasStarted: hasRealProgress,
 
-      const applicationStartDate =
-        runData.applicationStartDate || timeConfig.applicationStartDate || null;
+          allowedProgressKeys,
 
-      const applicationEndDate =
-        runData.applicationEndDate || timeConfig.applicationEndDate || null;
+          isBookmarked,
+          isComingSoon:
+            runStatus === "upcoming" ||
+            runStatus === "draft" ||
+            runStatus === "open_for_applications" ||
+            runStatus === "applications_closed",
 
-      const isTimeBound =
-        timeConfig.isTimeBound !== undefined
-          ? timeConfig.isTimeBound
-          : startDate || endDate
-            ? true
-            : false;
+          illustrationType:
+            runData.illustrationType ||
+            containerData.illustrationType ||
+            containerData.checkpointMetadata?.illustrationType ||
+            "code",
+          themeColor:
+            runData.themeColor ||
+            containerData.themeColor ||
+            containerData.checkpointMetadata?.themeColor ||
+            (containerData.framework === "qcto" ? "#059669" : "#0284c7"),
 
-      const pacingModel = isTimeBound
-        ? "cohort_scheduled"
-        : "individual_self_paced";
-
-      const startObj = startDate ? new Date(startDate) : null;
-      const endObj = endDate ? new Date(endDate) : null;
-      const appStartObj = applicationStartDate
-        ? new Date(applicationStartDate)
-        : null;
-      const appEndObj = applicationEndDate
-        ? new Date(applicationEndDate)
-        : null;
-
-      let runStatus: CohortRunStatus = "active";
-      let statusLabel = "ACTIVE BATCH";
-      let openingDateLabel = "";
-
-      if (startObj && !isNaN(startObj.getTime())) {
-        openingDateLabel = startObj.toLocaleDateString("en-ZA", {
-          day: "2-digit",
-          month: "short",
-          year: "numeric",
-        });
-      }
-
-      if (runData.status === "draft" || containerData.status === "draft") {
-        runStatus = "draft";
-        statusLabel = "DRAFT BLUEPRINT";
-      } else if (endObj && !isNaN(endObj.getTime()) && now > endObj) {
-        runStatus = "ended";
-        statusLabel = `ENDED ${endObj.toLocaleDateString("en-ZA", { day: "2-digit", month: "short", year: "numeric" })}`;
-      } else if (startObj && !isNaN(startObj.getTime()) && now >= startObj) {
-        runStatus = "active";
-        statusLabel = "ACTIVE BATCH";
-      } else if (
-        appStartObj &&
-        appEndObj &&
-        !isNaN(appStartObj.getTime()) &&
-        !isNaN(appEndObj.getTime()) &&
-        now >= appStartObj &&
-        now <= appEndObj
-      ) {
-        runStatus = "open_for_applications";
-        statusLabel = `APPLY NOW (Closes ${appEndObj.toLocaleDateString("en-ZA", { day: "2-digit", month: "short" })})`;
-      } else if (
-        appEndObj &&
-        !isNaN(appEndObj.getTime()) &&
-        startObj &&
-        now > appEndObj &&
-        now < startObj
-      ) {
-        runStatus = "applications_closed";
-        statusLabel = `APPLICATIONS CLOSED (Starts ${startObj.toLocaleDateString("en-ZA", { day: "2-digit", month: "short" })})`;
-      } else if (startObj && !isNaN(startObj.getTime()) && now < startObj) {
-        runStatus = "upcoming";
-        statusLabel = `STARTS ${openingDateLabel || "SOON"}`;
-      }
-
-      const courseworkHours =
-        runData.courseworkHours ??
-        containerData.courseworkHours ??
-        containerData.checkpointMetadata?.courseworkHours ??
-        0;
-
-      const computedContentMinutes = courseUnitsList.reduce(
-        (acc, u) => acc + (u.estimatedMinutes || 0),
-        0,
-      );
-
-      const contentHours =
-        computedContentMinutes > 0
-          ? Math.round((computedContentMinutes / 60) * 10) / 10
-          : (runData.contentHours ??
-            containerData.contentHours ??
-            containerData.checkpointMetadata?.contentHours ??
-            0);
-
-      const estimatedTotalHours =
-        Math.round((contentHours + courseworkHours) * 10) / 10;
-
-      let isEvergreen = !isTimeBound;
-      let cohortDurationLabel = "1 Week";
-
-      // ACCURATE POSITIVE WEEK CALCULATION
-      if (
-        startObj &&
-        endObj &&
-        !isNaN(startObj.getTime()) &&
-        !isNaN(endObj.getTime()) &&
-        endObj > startObj
-      ) {
-        const diffTime = Math.abs(endObj.getTime() - startObj.getTime());
-        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-        const diffWeeks = Math.max(1, Math.round(diffDays / 7));
-        cohortDurationLabel = `${diffWeeks} Week${diffWeeks > 1 ? "s" : ""}`;
-      } else if (estimatedTotalHours > 0) {
-        const estimatedWeeks = Math.max(1, Math.ceil(estimatedTotalHours / 10));
-        cohortDurationLabel = `~${estimatedWeeks} Weeks`;
-      }
-
-      const isBookmarked =
-        savedCourseIds.has(runId) || savedCourseIds.has(containerId);
-
-      return {
-        id: containerId,
-        title: timelineBlueprintName,
-        parentCourseTitle: containerData.title || "",
-        description:
-          runData.description ||
-          containerData.description ||
-          containerData.checkpointMetadata?.courseDescription ||
-          "",
-        framework:
-          containerData.framework ||
-          (containerData.checkpointMetadata?.secamStructure ? "secam" : "qcto"),
-        referenceId:
-          runData.code ||
-          containerData.code ||
-          containerData.referenceId ||
-          `CR-${runId.substring(0, 4).toUpperCase()}`,
-        level:
-          runData.level ||
-          containerData.level ||
-          containerData.checkpointMetadata?.courseLevel ||
-          "beginner",
-        tags:
-          runData.tags ||
-          containerData.tags ||
-          containerData.checkpointMetadata?.courseTags ||
-          [],
-
-        contentHours,
-        courseworkHours,
-        estimatedTotalHours,
-
-        cohortRunId: runId,
-        cohortRunName: runData.name || runData.cohortName || null,
-        runStatus,
-        startDate,
-        endDate,
-        pacingModel,
-        timeBoundConfig: timeConfig,
-        pacingScheduleBreakdown:
-          runData.pacingScheduleBreakdown ||
-          containerData.checkpointMetadata?.pacingScheduleBreakdown ||
-          [],
-        applicationStartDate,
-        applicationEndDate,
-        openingDateLabel: openingDateLabel || "01 Oct 2026",
-        statusLabel,
-        isEvergreen,
-        cohortDurationLabel,
-
-        totalUnitsCount: containerData.unitCount || courseUnitsList.length,
-        completedUnitsCount: effectiveCompletedUnits,
-        lastActiveUnitId: hasRealProgress
-          ? progress.lastActiveUnitId
-          : undefined,
-        hasStarted: hasRealProgress,
-
-        allowedProgressKeys,
-
-        isBookmarked,
-        isComingSoon:
-          runStatus === "upcoming" ||
-          runStatus === "draft" ||
-          runStatus === "open_for_applications" ||
-          runStatus === "applications_closed",
-
-        illustrationType:
-          runData.illustrationType ||
-          containerData.illustrationType ||
-          containerData.checkpointMetadata?.illustrationType ||
-          "code",
-        themeColor:
-          runData.themeColor ||
-          containerData.themeColor ||
-          containerData.checkpointMetadata?.themeColor ||
-          (containerData.framework === "qcto" ? "#059669" : "#0284c7"),
-
-        rating: containerData.rating || 4.9,
-        enrolledCount:
-          runData.enrolledCount || containerData.enrolledCount || 0,
-        previewVideoUrl:
-          containerData.promoVideoUrl || containerData.previewVideoUrl,
-        hasCertificate:
-          runData.isCertificateAwarded ??
-          containerData.isCertificateAwarded ??
-          true,
-        instructors: runData.instructors ||
-          containerData.instructors ||
-          containerData.checkpointMetadata?.instructors || [
-            {
-              name: "mLab Facilitator",
-              role: "Lead Facilitator",
-              avatarUrl: "",
-            },
-          ],
-        attachments:
-          runData.attachments ||
-          containerData.attachments ||
-          containerData.checkpointMetadata?.attachments ||
-          [],
-        whatYouWillLearn:
-          runData.learningOutcomes ||
-          containerData.learningOutcomes ||
-          containerData.checkpointMetadata?.learningOutcomes ||
-          [],
-        prerequisites:
-          runData.prerequisites ||
-          containerData.prerequisites ||
-          containerData.checkpointMetadata?.prerequisites ||
-          [],
-        requirements:
-          runData.prerequisites ||
-          containerData.prerequisites ||
-          containerData.checkpointMetadata?.prerequisites ||
-          [],
-        targetAudience:
-          runData.targetAudience ||
-          containerData.targetAudience ||
-          containerData.checkpointMetadata?.targetAudience ||
-          [],
-      } as unknown as CoursePackage;
-    });
+          rating: containerData.rating || 4.9,
+          enrolledCount:
+            runData.enrolledCount || containerData.enrolledCount || 0,
+          previewVideoUrl:
+            containerData.promoVideoUrl || containerData.previewVideoUrl,
+          hasCertificate:
+            runData.isCertificateAwarded ??
+            containerData.isCertificateAwarded ??
+            true,
+          instructors: runData.instructors ||
+            containerData.instructors ||
+            containerData.checkpointMetadata?.instructors || [
+              {
+                name: "mLab Facilitator",
+                role: "Lead Facilitator",
+                avatarUrl: "",
+              },
+            ],
+          attachments:
+            runData.attachments ||
+            containerData.attachments ||
+            containerData.checkpointMetadata?.attachments ||
+            [],
+          whatYouWillLearn:
+            runData.learningOutcomes ||
+            containerData.learningOutcomes ||
+            containerData.checkpointMetadata?.learningOutcomes ||
+            [],
+          prerequisites:
+            runData.prerequisites ||
+            containerData.prerequisites ||
+            containerData.checkpointMetadata?.prerequisites ||
+            [],
+          requirements:
+            runData.prerequisites ||
+            containerData.prerequisites ||
+            containerData.checkpointMetadata?.prerequisites ||
+            [],
+          targetAudience:
+            runData.targetAudience ||
+            containerData.targetAudience ||
+            containerData.checkpointMetadata?.targetAudience ||
+            [],
+        } as unknown as CoursePackage;
+      });
 
     set({ courses: computedCourses, loading: false });
   },
@@ -436,14 +452,22 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
       },
     );
 
-    // 2. Subscribe to Cohort Runs
+    // 2. Subscribe to Cohort Runs (exclude paused/draft/archived runs from learner view)
     const unsubRuns = onSnapshot(
-      collection(db, "cohort_runs"),
+      query(
+        collection(db, "cohort_runs"),
+        where("status", "not-in", ["paused", "draft", "archived", "cancelled"]),
+      ),
       (snapshot) => {
-        const runs = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...docSnap.data(),
-        }));
+        const runs = snapshot.docs
+          .map((docSnap) => ({
+            id: docSnap.id,
+            ...docSnap.data(),
+          }))
+          .filter((r: any) => {
+            const st = String(r.status || r.runStatus || "").toLowerCase();
+            return !["paused", "draft", "archived", "cancelled"].includes(st);
+          });
         set({ cohortRuns: runs });
         get().recomputeCourses();
       },

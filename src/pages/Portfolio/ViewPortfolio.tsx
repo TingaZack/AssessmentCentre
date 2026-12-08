@@ -652,24 +652,81 @@ export const ViewPortfolio: React.FC = () => {
         }, { replace: true });
     };
 
-    // ─── 2. EFFECTS (DATA FETCHING) ───
+    const [directLearnerRecord, setDirectLearnerRecord] = useState<any>(null);
+    const [loadingDirectLearner, setLoadingDirectLearner] = useState<boolean>(false);
+
+    // ─── 2. EFFECTS (DATA FETCHING — POPIA-SAFE FOR LEARNERS) ───
     useEffect(() => {
-        if (!learners || !learners.length) fetchLearners();
+        const isLearnerRole = user?.role === 'learner';
+
         if (!programmes || !programmes.length) fetchProgrammes();
         if (!cohorts || !cohorts.length) fetchCohorts();
         if (!staff || !staff.length) fetchStaff();
         if (!employers || !employers.length) {
             if (typeof fetchEmployers === 'function') fetchEmployers();
         }
-        if (!placements || !placements.length) {
-            if (typeof fetchPlacements === 'function') fetchPlacements();
+
+        if (!isLearnerRole) {
+            if (!learners || !learners.length) fetchLearners();
+            if (!placements || !placements.length) {
+                if (typeof fetchPlacements === 'function') fetchPlacements();
+            }
+            return;
         }
-    }, []);
+
+        // Learner role: fetch ONLY the caller's own learner record (allowed by POPIA rules)
+        if (!user?.uid) return;
+        let cancelled = false;
+        setLoadingDirectLearner(true);
+
+        const fetchOwnLearnerDoc = async () => {
+            try {
+                const qAuth = query(collection(db, 'learners'), where('authUid', '==', user.uid), limit(1));
+                const snapAuth = await getDocs(qAuth);
+                if (!snapAuth.empty) {
+                    if (!cancelled) setDirectLearnerRecord({ id: snapAuth.docs[0].id, ...snapAuth.docs[0].data() });
+                    return;
+                }
+
+                if (routeId) {
+                    const directSnap = await getDoc(doc(db, 'learners', routeId));
+                    if (directSnap.exists()) {
+                        if (!cancelled) setDirectLearnerRecord({ id: directSnap.id, ...directSnap.data() });
+                        return;
+                    }
+                }
+
+                if (user.email) {
+                    const qEmail = query(collection(db, 'learners'), where('email', '==', user.email), limit(1));
+                    const snapEmail = await getDocs(qEmail);
+                    if (!snapEmail.empty && !cancelled) {
+                        setDirectLearnerRecord({ id: snapEmail.docs[0].id, ...snapEmail.docs[0].data() });
+                    }
+                }
+            } catch (err) {
+                console.warn('Direct learner lookup notice:', err);
+            } finally {
+                if (!cancelled) setLoadingDirectLearner(false);
+            }
+        };
+
+        fetchOwnLearnerDoc();
+        return () => { cancelled = true; };
+    }, [user?.uid, user?.role, user?.email, routeId]);
 
     // ─── 3. USE MEMO MAPPINGS (DEPENDENCIES FIRST) ───
     const enrollment = useMemo(() => {
         if (!routeId) return undefined;
-        const records = learners.filter((l: any) => l.enrollmentId === routeId || l.id === routeId || l.learnerId === routeId || l.idNumber === routeId);
+
+        if (user?.role === 'learner' && directLearnerRecord) {
+            return targetCohortId
+                ? { ...directLearnerRecord, cohortId: targetCohortId, cohortName: undefined }
+                : directLearnerRecord;
+        }
+
+        const records = (learners || []).filter((l: any) =>
+            l.enrollmentId === routeId || l.id === routeId || l.learnerId === routeId || l.idNumber === routeId
+        );
 
         if (!records.length) return undefined;
 
@@ -680,7 +737,7 @@ export const ViewPortfolio: React.FC = () => {
             cohortId: targetCohortId,
             cohortName: undefined
         } : base;
-    }, [learners, routeId, targetCohortId]);
+    }, [learners, routeId, targetCohortId, user?.role, directLearnerRecord]);
 
     const activeCohort = useMemo(() => {
         return cohorts.find((c: any) => c.id === (targetCohortId || enrollment?.cohortId));
@@ -1906,7 +1963,7 @@ export const ViewPortfolio: React.FC = () => {
     };
 
     // ─── 5. UI RETURN RENDER BLOCK ───
-    if (learnersLoading && !enrollment) {
+    if ((learnersLoading || loadingDirectLearner) && !enrollment) {
         return (
             <div className="admin-layout" style={{ alignItems: 'center', justifyContent: 'center' }}>
                 <Loader message='Loading Portfolio...' />

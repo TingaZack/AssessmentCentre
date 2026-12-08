@@ -500,6 +500,15 @@ const LearnerDashboard: React.FC = () => {
                         const finalProfileId = profileSnap.id;
                         const profile: any = { id: finalProfileId, ...profileData };
 
+                        // Ensure users/{uid} carries learnerId & idNumber so Firestore rules'
+                        // ownsData() helper matches legacy documents keyed by SA ID number.
+                        if (store.user?.uid && (finalProfileId || profileData.idNumber)) {
+                            updateDoc(doc(db, 'users', store.user.uid), {
+                                learnerId: finalProfileId,
+                                ...(profileData.idNumber ? { idNumber: String(profileData.idNumber) } : {}),
+                            }).catch(() => { });
+                        }
+
                         setAcademicProfile((prev: any) => {
                             if (prev && prev.professionalismStreak > 0 && profile.professionalismStreak === 0) {
                                 setShowStreakLostModal(true);
@@ -866,7 +875,14 @@ const LearnerDashboard: React.FC = () => {
 
     useEffect(() => {
         if (!academicProfile?.id) return;
-        const possibleIds = [academicProfile.id, ...learnerEnrollments.map(e => e.id)].slice(0, 10);
+        const possibleIds = Array.from(new Set([
+            academicProfile.id,
+            academicProfile.idNumber,
+            academicProfile.learnerId,
+            academicProfile.authUid,
+            store.user?.uid,
+            ...learnerEnrollments.map(e => e.id)
+        ].filter(Boolean))).slice(0, 10);
         if (possibleIds.length === 0) return;
 
         const placementQ = query(collection(db, 'placements'), where('learnerId', 'in', possibleIds));

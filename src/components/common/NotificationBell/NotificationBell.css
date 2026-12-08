@@ -1,185 +1,206 @@
 /* src/components/common/NotificationBell/NotificationBell.css */
 
-.mlab-notif-container {
+.nb-wrapper {
   position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.mlab-notif-btn {
-  background: none;
-  border: none;
-  cursor: pointer;
-  position: relative;
-  padding: 8px;
-  color: var(--mlab-blue);
-  transition: color 0.2s;
-  outline: none;
-}
-
-.mlab-notif-btn:hover {
-  color: var(--mlab-green-dark);
-}
-
-.mlab-notif-badge {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  background: var(--mlab-red);
-  color: var(--mlab-white);
-  font-family: var(--font-body);
-  font-size: 0.65rem;
-  font-weight: bold;
-  width: 18px;
-  height: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-}
-
-.mlab-notif-dropdown {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  margin-top: 10px;
-  width: 350px;
-  background: var(--mlab-white);
-  border: 2px solid var(--mlab-blue);
-  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.2);
-  z-index: 1000;
-  display: flex;
-  flex-direction: column;
-}
-
-/* Matches the mlab-modal-header perfectly */
-.mlab-notif-header {
-  background: var(--mlab-blue);
-  padding: 0.85rem 1.25rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 3px solid var(--mlab-green);
-  background-image: repeating-linear-gradient(
-    -45deg,
-    transparent,
-    transparent 40px,
-    rgba(255, 255, 255, 0.015) 40px,
-    rgba(255, 255, 255, 0.015) 41px
-  );
-}
-
-.mlab-notif-title {
-  font-family: var(--font-heading);
-  font-size: 0.85rem;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--mlab-white);
-  margin: 0;
-}
-
-.mlab-notif-mark-read {
-  background: none;
-  border: none;
-  color: var(--mlab-green);
-  font-family: var(--font-body);
-  font-size: 0.75rem;
-  font-weight: 600;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  transition: color 0.15s;
-}
-
-.mlab-notif-mark-read:hover {
-  color: var(--mlab-white);
-}
-
-.mlab-notif-list {
-  max-height: 380px;
-  overflow-y: auto;
-  background: var(--mlab-bg);
-}
-
-.mlab-notif-empty {
-  padding: 2.5rem 1rem;
-  text-align: center;
-  color: var(--mlab-grey);
-  font-family: var(--font-body);
-  font-size: 0.9rem;
-}
-
-.mlab-notif-item {
-  display: flex;
-  gap: 12px;
-  padding: 1rem 1.25rem;
-  border-bottom: 1px solid var(--mlab-border);
-  background: var(--mlab-white);
-  cursor: pointer;
-  transition: background 0.15s;
-}
-
-.mlab-notif-item:hover {
-  background: var(--mlab-light-blue);
-}
-
-/* Unread state gets a prominent green left border to match mLab styling */
-.mlab-notif-item.unread {
-  background: var(--mlab-green-bg);
-  border-left: 4px solid var(--mlab-green);
-}
-
-.mlab-notif-icon {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.mlab-notif-content {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.mlab-notif-item-title {
-  font-family: var(--font-heading);
-  font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--mlab-blue);
-  margin: 0;
-}
-
-.mlab-notif-item-message {
-  font-family: var(--font-body);
-  font-size: 0.85rem;
-  color: var(--mlab-grey);
-  line-height: 1.4;
-}
-
-.mlab-notif-item-message strong {
-  color: var(--mlab-blue);
-}
-
-.mlab-notif-container {
-  position: relative !important; /* Anchors the popover to the bell */
   display: inline-flex;
   align-items: center;
 }
 
-.mlab-notif-dropdown {
-  position: absolute !important; /* Rips it out of the document flow so it doesn't push content */
-  top: 100%; /* Puts it directly below the bell */
-  left: 0; /* Aligns it to the left edge */
-  margin-top: 15px;
-  width: 350px;
-  background: var(--mlab-white);
-  border: 2px solid var(--mlab-blue);
-  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.3);
-  z-index: 99999 !important; /* Forces it to hover above all other dashboard elements */
+.nb-bell-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  line-height: 1;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.nb-bell-btn svg {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  min-height: 18px;
+  flex-shrink: 0;
+  display: block;
+  color: #ffffff;
+  stroke: currentColor;
+}
+
+.nb-bell-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: var(--mlab-green, #94c73d);
+}
+
+.nb-bell-btn--unread {
+  border-color: var(--mlab-green, #94c73d);
+}
+
+.nb-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 800;
+  line-height: 18px;
+  text-align: center;
+  border-radius: 999px;
+  border: 2px solid var(--mlab-midnight, #073f4e);
+}
+
+.nb-dropdown {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 360px;
+  max-width: calc(100vw - 24px);
+  background: #ffffff;
+  color: #0f172a;
+  border: 2px solid var(--mlab-blue, #073f4e);
+  border-top: 4px solid var(--mlab-green, #94c73d);
+  box-shadow: 0 18px 38px rgba(7, 63, 78, 0.28);
+  z-index: 99999;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.nb-dropdown-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  background: #f0f4f6;
+  border-bottom: 1px solid #dde4e8;
+}
+
+.nb-header-count {
+  font-size: 0.68rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid #bbf7d0;
+}
+
+.nb-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  color: var(--mlab-blue, #073f4e);
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.nb-link-btn:hover {
+  text-decoration: underline;
+}
+
+.nb-dropdown-body {
+  max-height: 380px;
+  overflow-y: auto;
+  background: #ffffff;
+}
+
+.nb-empty {
+  padding: 32px 16px;
+  text-align: center;
+  color: #64748b;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+
+.nb-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #ffffff;
+  cursor: pointer;
+  transition: background 0.12s ease;
+  text-align: left;
+}
+
+.nb-item:last-child {
+  border-bottom: none;
+}
+
+.nb-item:hover {
+  background: #f8fafc;
+}
+
+.nb-item--unread {
+  background: #f0f9ff;
+  border-left: 3px solid #0284c7;
+}
+
+.nb-item--unread:hover {
+  background: #e0f2fe;
+}
+
+.nb-item-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.nb-item-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.nb-item-title {
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: #073f4e;
+  margin-bottom: 3px;
+}
+
+.nb-item-msg {
+  font-size: 0.76rem;
+  color: #334155;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.nb-item-time {
+  font-size: 0.68rem;
+  color: #64748b;
+  margin-top: 5px;
+  font-weight: 600;
+}
+
+.nb-read-btn {
+  background: transparent;
+  border: none;
+  padding: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.nb-unread-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #0284c7;
 }

@@ -1,7 +1,7 @@
 // src/layouts/FacilitatorLayout/FacilitatorLayout.tsx
 
 import React, { useState, useEffect } from 'react';
-import { Outlet, useNavigate, useLocation } from 'react-router-dom';
+import { Outlet, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Menu, X } from 'lucide-react';
 import { signOut } from 'firebase/auth';
 import './FacilitatorLayout.css';
@@ -13,16 +13,22 @@ export const FacilitatorLayout: React.FC = () => {
     const { user, setUser } = useStore();
     const navigate = useNavigate();
     const location = useLocation();
+    const [searchParams] = useSearchParams();
 
     const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
+    // Close mobile sidebar on either route path change OR ?tab= query change
     useEffect(() => {
         setIsMobileMenuOpen(false);
-    }, [location.pathname]);
+    }, [location.pathname, location.search]);
 
-    const currentNav = location.pathname.includes('attendance') ? 'attendance' :
-        location.pathname.includes('assessments') ? 'assessments' :
-            location.pathname.includes('profile') ? 'profile' : 'dashboard';
+    const currentNav = location.pathname.includes('attendance')
+        ? 'attendance'
+        : location.pathname.includes('assessments')
+            ? 'assessments'
+            : location.pathname.includes('profile')
+                ? 'profile'
+                : searchParams.get('tab') || 'dashboard';
 
     const handleLogout = async () => {
         try {
@@ -36,7 +42,6 @@ export const FacilitatorLayout: React.FC = () => {
 
     return (
         <div className="fac-layout-container">
-
             {/* MOBILE HEADER (Only visible on small screens) */}
             <div className="fac-mobile-header">
                 <button
@@ -58,7 +63,6 @@ export const FacilitatorLayout: React.FC = () => {
 
             {/* SIDEBAR WRAPPER */}
             <div className={`fac-sidebar-wrapper ${isMobileMenuOpen ? 'open' : ''}`}>
-                {/* Optional close button inside sidebar for mobile */}
                 <button
                     className="fac-close-btn"
                     onClick={() => setIsMobileMenuOpen(false)}
@@ -79,7 +83,6 @@ export const FacilitatorLayout: React.FC = () => {
                     <Outlet />
                 </div>
             </main>
-
         </div>
     );
 };

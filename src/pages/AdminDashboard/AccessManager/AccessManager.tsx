@@ -5,10 +5,13 @@ import { createPortal } from 'react-dom';
 import {
     UserPlus, Search, Shield, ShieldCheck, User,
     Loader2, X, Layers, PenTool, GraduationCap, AlertTriangle, Briefcase, Eye, Award, CheckSquare,
-    ChevronDown, ChevronUp, Check, Mail, Clock, RotateCcw, Link2, Send, Copy
+    ChevronDown, ChevronUp, Check, Mail, Clock, RotateCcw, Link2, Send, Copy, Inbox, CheckCircle2, XCircle, Users
 } from 'lucide-react';
 import { getFunctions, httpsCallable } from 'firebase/functions';
-import { collection, query, where, getDocs, doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import {
+    collection, query, where, getDocs, doc, updateDoc, serverTimestamp,
+    onSnapshot, writeBatch, arrayUnion, deleteField
+} from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 import { useToast } from '../../../components/common/Toast/Toast';
 import { useStore } from '../../../store/useStore';
@@ -31,13 +34,77 @@ const PRIVILEGE_OPTIONS = [
     { key: 'settings', title: 'System Settings', desc: 'Modify global platform configurations and API integrations.' }
 ] as const;
 
-type AccountRoleType = 'admin' | 'assistant_admin' | 'seta_verifier' | 'qcto_auditor';
+type AccountRoleType =
+    | 'admin'
+    | 'assistant_admin'
+    | 'seta_verifier'
+    | 'qcto_auditor'
+    | 'facilitator'
+    | 'assistant_facilitator'
+    | 'support_facilitator'
+    | 'assessor'
+    | 'moderator'
+    | 'mentor';
+
+const EDUCATOR_ROLES = new Set([
+    'facilitator',
+    'assistant_facilitator',
+    'support_facilitator',
+    'assessor',
+    'moderator',
+    'mentor'
+]);
+
+const EDUCATOR_ROLE_LABELS: Record<string, string> = {
+    facilitator: 'Facilitator',
+    assistant_facilitator: 'Assistant Facilitator',
+    support_facilitator: 'Support Facilitator',
+    assessor: 'Assessor',
+    moderator: 'Moderator',
+    mentor: 'Mentor'
+};
+
+export interface PermissionRequestItem {
+    id: string;
+    type: 'module_access_and_share' | 'module_access';
+    requestedModule: string;
+    targetUserId?: string;
+    targetUserUid?: string;
+    targetUserName: string;
+    targetUserEmail?: string;
+    targetUserRole?: string;
+    resourceType?: 'content_container';
+    resourceId?: string;
+    containerId?: string;
+    resourceTitle?: string;
+    containerTitle?: string;
+    requestedAccessRole?: 'co_author' | 'editor' | 'viewer';
+    requestedRole?: 'co_author' | 'editor' | 'viewer';
+    requestedBy?: string;
+    requestedByUid?: string;
+    requestedByName: string;
+    requestedByEmail?: string;
+    status: 'pending' | 'approved' | 'declined' | 'rejected';
+    reviewedBy?: string;
+    reviewedByName?: string;
+    rejectionReason?: string;
+    createdAt?: any;
+    reviewedAt?: any;
+}
 
 let adminCache: any[] | null = null;
 
 export const AccessManager: React.FC = () => {
     const toast = useToast();
-    const { cohorts: storeCohorts, fetchCohorts } = useStore() as any;
+    const { cohorts: storeCohorts, fetchCohorts, user: currentUser, fetchStaff } = useStore() as any;
+
+    const [activeSubTab, setActiveSubTab] = useState<'accounts' | 'requests'>('accounts');
+    const [showEducators, setShowEducators] = useState(false);
+
+    const [permissionRequests, setPermissionRequests] = useState<PermissionRequestItem[]>([]);
+    const [loadingRequests, setLoadingRequests] = useState(true);
+    const [requestFilter, setRequestFilter] = useState<'pending' | 'processed'>('pending');
+    const [processingRequestId, setProcessingRequestId] = useState<string | null>(null);
 
     const [admins, setAdmins] = useState<any[]>(adminCache || []);
     const [grantsMap, setGrantsMap] = useState<Record<string, any[]>>({});
@@ -86,6 +153,26 @@ export const AccessManager: React.FC = () => {
         }
     }, []);
 
+    // Live listener for Permission Requests
+    useEffect(() => {
+        setLoadingRequests(true);
+        const unsub = onSnapshot(collection(db, 'permission_requests'), (snap) => {
+            const items = snap.docs.map(d => ({ id: d.id, ...d.data() } as PermissionRequestItem));
+            items.sort((a, b) => {
+                const tA = a.createdAt?.toMillis ? a.createdAt.toMillis() : new Date(a.createdAt || 0).getTime();
+                const tB = b.createdAt?.toMillis ? b.createdAt.toMillis() : new Date(b.createdAt || 0).getTime();
+                return tB - tA;
+            });
+            setPermissionRequests(items);
+            setLoadingRequests(false);
+        }, (err) => {
+            console.error('Failed to listen to permission_requests:', err);
+            setLoadingRequests(false);
+        });
+
+        return () => unsub();
+    }, []);
+
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
             if (cohortDropdownRef.current && !cohortDropdownRef.current.contains(event.target as Node)) {
@@ -103,7 +190,11 @@ export const AccessManager: React.FC = () => {
         try {
             const q = query(
                 collection(db, 'users'),
-                where('role', 'in', ['admin', 'assistant_admin', 'seta_verifier', 'qcto_auditor'])
+                where('role', 'in', [
+                    'admin', 'assistant_admin', 'seta_verifier', 'qcto_auditor',
+                    'facilitator', 'assistant_facilitator', 'support_facilitator',
+                    'assessor', 'moderator', 'mentor'
+                ])
             );
             const snapshot = await getDocs(q);
             const adminList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
@@ -135,14 +226,191 @@ export const AccessManager: React.FC = () => {
         fetchAdmins();
     }, []);
 
+    const educatorCount = useMemo(
+        () => admins.filter(a => EDUCATOR_ROLES.has(String(a.role || '').toLowerCase()) && !a.isSuperAdmin).length,
+        [admins]
+    );
+
+    const pendingRequestsCount = useMemo(
+        () => permissionRequests.filter(r => r.status === 'pending').length,
+        [permissionRequests]
+    );
+
+    const displayedRequests = useMemo(() => {
+        return permissionRequests.filter(r => {
+            const matchesStatus = requestFilter === 'pending'
+                ? r.status === 'pending'
+                : r.status !== 'pending';
+            if (!matchesStatus) return false;
+            if (!searchTerm.trim()) return true;
+            const q = searchTerm.toLowerCase();
+            return (
+                r.targetUserName?.toLowerCase().includes(q) ||
+                r.targetUserEmail?.toLowerCase().includes(q) ||
+                r.requestedByName?.toLowerCase().includes(q) ||
+                (r.resourceTitle || r.containerTitle)?.toLowerCase().includes(q)
+            );
+        });
+    }, [permissionRequests, requestFilter, searchTerm]);
+
+    const handleApproveRequest = async (req: PermissionRequestItem) => {
+        const targetUid = req.targetUserId || req.targetUserUid;
+        if (!targetUid) {
+            toast.error('Invalid request: missing target user ID.');
+            return;
+        }
+        const targetContainerId = req.resourceId || req.containerId;
+        const targetContainerTitle = req.resourceTitle || req.containerTitle;
+        const requesterUid = req.requestedBy || req.requestedByUid;
+
+        setProcessingRequestId(req.id);
+        try {
+            const batch = writeBatch(db);
+            const reviewerUid = currentUser?.uid || 'admin';
+            const reviewerName = currentUser?.fullName || currentUser?.email || 'Administrator';
+
+            const userRef = doc(db, 'users', targetUid);
+            const roleLower = String(req.targetUserRole || '').toLowerCase();
+            const needsSecondaryFacilitator =
+                req.requestedModule === 'content' &&
+                !['admin', 'super_admin', 'assistant_admin', 'facilitator', 'assistant_facilitator', 'support_facilitator'].includes(roleLower);
+
+            batch.update(userRef, {
+                [`privileges.${req.requestedModule}`]: true,
+                ...(needsSecondaryFacilitator ? { secondaryRoles: arrayUnion('facilitator') } : {}),
+                updatedAt: serverTimestamp()
+            });
+
+            if (req.resourceType === 'content_container' && targetContainerId) {
+                const containerRef = doc(db, 'content_containers', targetContainerId);
+                batch.update(containerRef, {
+                    collaboratorIds: arrayUnion(targetUid),
+                    [`collaborators.${targetUid}.status`]: 'active',
+                    [`collaborators.${targetUid}.approvedAt`]: new Date().toISOString(),
+                    lastSharedSource: 'permission_approval',
+                    visibility: 'shared',
+                    updatedAt: serverTimestamp()
+                });
+            }
+
+            batch.update(doc(db, 'permission_requests', req.id), {
+                status: 'approved',
+                reviewedBy: reviewerUid,
+                reviewedByName: reviewerName,
+                reviewedAt: serverTimestamp()
+            });
+
+            const notifRecipientRef = doc(collection(db, 'notifications'));
+            batch.set(notifRecipientRef, {
+                recipientId: targetUid,
+                userId: targetUid,
+                senderId: reviewerUid,
+                type: 'approval',
+                title: 'Content Studio Access Approved',
+                message: targetContainerTitle
+                    ? `You now have Content Studio access and can view "${targetContainerTitle}" shared by ${req.requestedByName}.`
+                    : `Your Content Studio module access has been approved by ${reviewerName}.`,
+                link: targetContainerId
+                    ? `/facilitator?tab=content&scope=shared&containerId=${targetContainerId}`
+                    : '/facilitator?tab=content',
+                read: false,
+                createdAt: serverTimestamp()
+            });
+
+            if (requesterUid && requesterUid !== targetUid) {
+                const notifSharerRef = doc(collection(db, 'notifications'));
+                batch.set(notifSharerRef, {
+                    recipientId: requesterUid,
+                    userId: requesterUid,
+                    senderId: reviewerUid,
+                    type: 'approval',
+                    title: 'Share Request Approved',
+                    message: `${req.targetUserName} was granted Content Studio access and can now view "${targetContainerTitle || 'your package'}".`,
+                    link: '/facilitator?tab=content',
+                    read: false,
+                    createdAt: serverTimestamp()
+                });
+            }
+
+            await batch.commit();
+            adminCache = null;
+            await fetchAdmins(true);
+            if (fetchStaff) await fetchStaff(true);
+            toast.success(`Approved Content Studio access & activated share for ${req.targetUserName}.`);
+        } catch (err) {
+            console.error('Failed to approve permission request:', err);
+            toast.error('Failed to approve permission request.');
+        } finally {
+            setProcessingRequestId(null);
+        }
+    };
+
+    const handleDeclineRequest = async (req: PermissionRequestItem) => {
+        const targetUid = req.targetUserId || req.targetUserUid;
+        const targetContainerId = req.resourceId || req.containerId;
+        const targetContainerTitle = req.resourceTitle || req.containerTitle;
+        const requesterUid = req.requestedBy || req.requestedByUid;
+
+        setProcessingRequestId(req.id);
+        try {
+            const batch = writeBatch(db);
+            const reviewerUid = currentUser?.uid || 'admin';
+            const reviewerName = currentUser?.fullName || currentUser?.email || 'Administrator';
+
+            batch.update(doc(db, 'permission_requests', req.id), {
+                status: 'rejected',
+                reviewedBy: reviewerUid,
+                reviewedByName: reviewerName,
+                reviewedAt: serverTimestamp()
+            });
+
+            if (req.resourceType === 'content_container' && targetContainerId && targetUid) {
+                batch.update(doc(db, 'content_containers', targetContainerId), {
+                    [`collaborators.${targetUid}`]: deleteField(),
+                    updatedAt: serverTimestamp()
+                });
+            }
+
+            if (requesterUid) {
+                const notifRef = doc(collection(db, 'notifications'));
+                batch.set(notifRef, {
+                    recipientId: requesterUid,
+                    userId: requesterUid,
+                    senderId: reviewerUid,
+                    type: 'rejection',
+                    title: 'Content Share Request Declined',
+                    message: `Admin declined granting Content Studio access to ${req.targetUserName} for "${targetContainerTitle || 'your package'}".`,
+                    link: '/facilitator?tab=content',
+                    read: false,
+                    createdAt: serverTimestamp()
+                });
+            }
+
+            await batch.commit();
+            toast.info(`Declined request for ${req.targetUserName}.`);
+        } catch (err) {
+            console.error('Failed to decline permission request:', err);
+            toast.error('Failed to decline permission request.');
+        } finally {
+            setProcessingRequestId(null);
+        }
+    };
+
     const filteredAdmins = useMemo(() => {
-        if (!searchTerm) return admins;
-        const q = searchTerm.toLowerCase();
-        return admins.filter(a =>
-            a.fullName?.toLowerCase().includes(q) ||
-            a.email?.toLowerCase().includes(q)
-        );
-    }, [admins, searchTerm]);
+        return admins.filter(a => {
+            const roleLower = String(a.role || '').toLowerCase();
+            const isEducator = EDUCATOR_ROLES.has(roleLower) && !a.isSuperAdmin;
+            if (!showEducators && isEducator) return false;
+
+            if (!searchTerm) return true;
+            const q = searchTerm.toLowerCase();
+            return (
+                a.fullName?.toLowerCase().includes(q) ||
+                a.email?.toLowerCase().includes(q) ||
+                roleLower.includes(q)
+            );
+        });
+    }, [admins, showEducators, searchTerm]);
 
     const searchedCohorts = useMemo(() => {
         if (!storeCohorts) return [];
@@ -191,7 +459,6 @@ export const AccessManager: React.FC = () => {
         };
     };
 
-    // COPY MAGIC LINK TO CLIPBOARD
     const handleCopyLink = async (adminUser: any) => {
         const auditorEmail = (adminUser.email || '').toLowerCase().trim();
         const grantInfo = getAuditorGrantStatus(auditorEmail);
@@ -287,7 +554,6 @@ export const AccessManager: React.FC = () => {
         setShowModal(true);
     };
 
-    // Resend Access Email
     const handleResendEmail = async (adminUser: any) => {
         setIsResending(adminUser.id);
         try {
@@ -320,7 +586,6 @@ export const AccessManager: React.FC = () => {
         }
     };
 
-    // DUAL-MODE EXTENSION HANDLER (SAME LINK vs NEW LINK)
     const handleConfirmExtendSession = async () => {
         if (!extendingAuditor) return;
         setIsExtending(true);
@@ -331,12 +596,10 @@ export const AccessManager: React.FC = () => {
             const grantInfo = getAuditorGrantStatus(auditorEmail);
 
             if (extendMode === 'same_link' && grantInfo.latestGrant?.id) {
-                // OPTION A: INSTANT EXTENSION ON SAME LINK
                 const currentExpiryMs = new Date(grantInfo.latestGrant.expiresAt).getTime();
                 const baseTime = currentExpiryMs > Date.now() ? currentExpiryMs : Date.now();
                 const newExpiryIso = new Date(baseTime + extendDurationMinutes * 60 * 1000).toISOString();
 
-                // Update ALL grant documents for this email so active token links get the updated scope & expiration
                 await Promise.all(grantsList.map(g =>
                     updateDoc(doc(db, 'auditor_access_grants', g.id), {
                         expiresAt: newExpiryIso,
@@ -349,7 +612,6 @@ export const AccessManager: React.FC = () => {
 
                 toast.success(`Access window extended for ${extendingAuditor.fullName}! They can keep using the same link.`);
             } else {
-                // OPTION B: DISPATCH FRESH MAGIC LINK TO INBOX
                 const functions = getFunctions();
                 const createStaffAccount = httpsCallable(functions, 'createStaffAccount');
 
@@ -374,17 +636,17 @@ export const AccessManager: React.FC = () => {
         }
     };
 
-    // SAVE ADMIN & SYNC ALL AUDITOR GRANTS IN FIRESTORE
     const handleSaveAdmin = async (e: React.FormEvent) => {
         e.preventDefault();
         setLoading(true);
 
         const officialDomain = "@mlab.co.za";
         const isAuditorRole = adminType === 'seta_verifier' || adminType === 'qcto_auditor';
+        const isEducatorAccount = EDUCATOR_ROLES.has(adminType);
         const cleanEmail = email.toLowerCase().trim();
         const isTestEmail = cleanEmail === "moq66065@laoia.com" || cleanEmail === "adlab@gmail.com";
 
-        if (!isAuditorRole && !cleanEmail.endsWith(officialDomain) && !isTestEmail) {
+        if (!isAuditorRole && !isEducatorAccount && !cleanEmail.endsWith(officialDomain) && !isTestEmail) {
             toast.error(`Security Policy: Internal administrator accounts must use an official ${officialDomain} email address.`);
             setLoading(false);
             return;
@@ -416,14 +678,13 @@ export const AccessManager: React.FC = () => {
                     isSuperAdmin: payloadIsSuper,
                     privileges: payloadPrivs ? {
                         ...payloadPrivs,
-                        compliance: payloadPrivs.settings // Automatically grant QMS/Compliance if they have Settings
+                        compliance: payloadPrivs.settings
                     } : null,
                     ...capabilitiesPayload
                 };
 
                 await updateDoc(doc(db, 'users', editingAdminId), updatedData);
 
-                // Sync updated cohort scope directly across ALL grant documents for this auditor email
                 if (isAuditorRole) {
                     const grantsList = grantsMap[cleanEmail] || [];
                     await Promise.all(grantsList.map(g =>
@@ -433,7 +694,7 @@ export const AccessManager: React.FC = () => {
                     ));
                 }
 
-                toast.success(`Access rights & cohort scope updated for ${fullName}.`);
+                toast.success(`Access rights & scope updated for ${fullName}.`);
             } else {
                 const functions = getFunctions();
                 const createStaffAccount = httpsCallable(functions, 'createStaffAccount');
@@ -445,7 +706,7 @@ export const AccessManager: React.FC = () => {
                     isSuperAdmin: payloadIsSuper,
                     privileges: payloadPrivs ? {
                         ...payloadPrivs,
-                        compliance: payloadPrivs.settings // Automatically grant QMS/Compliance if they have Settings
+                        compliance: payloadPrivs.settings
                     } : null,
                     ...capabilitiesPayload
                 });
@@ -454,6 +715,7 @@ export const AccessManager: React.FC = () => {
 
             adminCache = null;
             await fetchAdmins(true);
+            if (fetchStaff) await fetchStaff(true);
             setShowModal(false);
 
         } catch (err: any) {
@@ -472,14 +734,19 @@ export const AccessManager: React.FC = () => {
                 ? `Scoped Auditor Access (${count} Assigned Cohort${count === 1 ? '' : 's'})`
                 : "Auditor Access (All Cohorts View)";
         }
-        if (!admin.privileges) return "None";
+        if (!admin.privileges) {
+            return EDUCATOR_ROLES.has(String(admin.role || '').toLowerCase()) ? "Default Role Access" : "None";
+        }
 
         const active = Object.entries(admin.privileges)
             .filter(([_, value]) => value === true)
             .map(([key]) => key.charAt(0).toUpperCase() + key.slice(1));
 
-        return active.length > 0 ? active.join(', ') : "None";
+        if (active.length > 0) return active.join(', ');
+        return EDUCATOR_ROLES.has(String(admin.role || '').toLowerCase()) ? "Default Role Access" : "None";
     };
+
+    const isEditingOrCreatingEducator = EDUCATOR_ROLES.has(adminType);
 
     return (
         <div className="mlab-staff animate-fade-in">
@@ -488,212 +755,487 @@ export const AccessManager: React.FC = () => {
                     <ShieldCheck size={24} color="var(--mlab-green)" />
                     Platform Access Control
                 </h2>
-                <button className="mlab-btn mlab-btn--green" onClick={handleOpenCreate}>
-                    <UserPlus size={16} /> Provision User
+                {activeSubTab === 'accounts' && (
+                    <button className="mlab-btn mlab-btn--green" onClick={handleOpenCreate}>
+                        <UserPlus size={16} /> Provision User
+                    </button>
+                )}
+            </div>
+
+            {/* SUB-NAVIGATION TABS: ACCOUNTS & PRIVILEGES vs PERMISSION REQUESTS */}
+            <div style={{ display: 'flex', gap: '1.5rem', borderBottom: '1px solid var(--mlab-border)', marginBottom: '1.25rem' }}>
+                <button
+                    type="button"
+                    onClick={() => setActiveSubTab('accounts')}
+                    style={{
+                        padding: '10px 4px',
+                        border: 'none',
+                        background: 'none',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontFamily: 'var(--font-heading)',
+                        fontSize: '0.82rem',
+                        fontWeight: 800,
+                        textTransform: 'uppercase',
+                        color: activeSubTab === 'accounts' ? 'var(--mlab-blue)' : 'var(--mlab-grey)',
+                        borderBottom: activeSubTab === 'accounts' ? '3px solid var(--mlab-blue)' : '3px solid transparent'
+                    }}
+                >
+                    <Shield size={15} /> Accounts & Privileges ({filteredAdmins.length})
+                </button>
+
+                <button
+                    type="button"
+                    onClick={() => setActiveSubTab('requests')}
+                    style={{
+                        padding: '10px 4px',
+                        border: 'none',
+                        background: 'none',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontFamily: 'var(--font-heading)',
+                        fontSize: '0.82rem',
+                        fontWeight: 800,
+                        textTransform: 'uppercase',
+                        color: activeSubTab === 'requests' ? 'var(--mlab-blue)' : 'var(--mlab-grey)',
+                        borderBottom: activeSubTab === 'requests' ? '3px solid var(--mlab-blue)' : '3px solid transparent'
+                    }}
+                >
+                    <Inbox size={15} /> Permission Requests
+                    {pendingRequestsCount > 0 && (
+                        <span style={{
+                            background: '#ef4444',
+                            color: 'white',
+                            fontSize: '0.68rem',
+                            fontWeight: 800,
+                            padding: '2px 7px',
+                            borderRadius: '10px',
+                            lineHeight: 1.1
+                        }}>
+                            {pendingRequestsCount}
+                        </span>
+                    )}
                 </button>
             </div>
 
-            <div className="mlab-staff__toolbar">
-                <div className="mlab-search">
+            <div className="mlab-staff__toolbar" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <div className="mlab-search" style={{ flex: 1, minWidth: '280px' }}>
                     <Search size={17} color="var(--mlab-grey)" />
                     <input
                         type="text"
-                        placeholder="Search administrators or auditors by name or email..."
+                        placeholder={activeSubTab === 'accounts'
+                            ? (showEducators
+                                ? "Search admins, auditors, facilitators, assessors, or moderators..."
+                                : "Search administrators or auditors by name or email...")
+                            : "Search permission requests by staff name, requester, or package..."}
                         value={searchTerm}
                         onChange={e => setSearchTerm(e.target.value)}
                     />
                 </div>
+
+                {activeSubTab === 'accounts' && (
+                    <label
+                        style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            padding: '8px 14px',
+                            background: showEducators ? '#f0f9ff' : '#ffffff',
+                            border: `1px solid ${showEducators ? '#0284c7' : 'var(--mlab-border)'}`,
+                            color: showEducators ? '#0369a1' : 'var(--mlab-midnight)',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            userSelect: 'none'
+                        }}
+                    >
+                        <input
+                            type="checkbox"
+                            checked={showEducators}
+                            onChange={(e) => setShowEducators(e.target.checked)}
+                            style={{ accentColor: '#0284c7', width: '15px', height: '15px', cursor: 'pointer' }}
+                        />
+                        <Users size={15} color={showEducators ? '#0284c7' : '#64748b'} />
+                        <span>Show Facilitators, Assessors & Moderators ({educatorCount})</span>
+                    </label>
+                )}
+
+                {activeSubTab === 'requests' && (
+                    <div style={{ display: 'inline-flex', border: '1px solid var(--mlab-border)', background: 'white', padding: '2px' }}>
+                        <button
+                            type="button"
+                            onClick={() => setRequestFilter('pending')}
+                            style={{
+                                padding: '6px 12px', border: 'none', cursor: 'pointer', fontSize: '0.72rem',
+                                fontWeight: 800, fontFamily: 'var(--font-heading)', textTransform: 'uppercase',
+                                background: requestFilter === 'pending' ? 'var(--mlab-blue)' : 'transparent',
+                                color: requestFilter === 'pending' ? 'white' : 'var(--mlab-grey)'
+                            }}
+                        >
+                            Pending ({pendingRequestsCount})
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setRequestFilter('processed')}
+                            style={{
+                                padding: '6px 12px', border: 'none', cursor: 'pointer', fontSize: '0.72rem',
+                                fontWeight: 800, fontFamily: 'var(--font-heading)', textTransform: 'uppercase',
+                                background: requestFilter === 'processed' ? 'var(--mlab-blue)' : 'transparent',
+                                color: requestFilter === 'processed' ? 'white' : 'var(--mlab-grey)'
+                            }}
+                        >
+                            History ({permissionRequests.length - pendingRequestsCount})
+                        </button>
+                    </div>
+                )}
             </div>
 
-            <p className="mlab-staff__count">
-                Showing <strong>{filteredAdmins.length}</strong> administrative and compliance accounts
-            </p>
+            {activeSubTab === 'requests' ? (
+                <>
+                    <p className="mlab-staff__count">
+                        Showing <strong>{displayedRequests.length}</strong> {requestFilter === 'pending' ? 'pending access escalation request(s)' : 'processed request(s)'}
+                    </p>
 
-            <div className="mlab-table-wrap">
-                <table className="mlab-table">
-                    <thead>
-                        <tr>
-                            <th>User Details</th>
-                            <th>Contact Info</th>
-                            <th>Security Level / Status</th>
-                            <th>Practitioner Rights</th>
-                            <th>Granular Privileges / Scope</th>
-                            <th style={{ textAlign: 'right', paddingRight: '20px' }}>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {fetching ? (
-                            <tr>
-                                <td colSpan={6} className="mlab-table-empty">
-                                    <div className="ap-fullscreen" style={{ position: 'relative', height: '150px' }}>
-                                        <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem', paddingTop: '2rem' }}>
-                                            <div className="ap-spinner" />
-                                            <span style={{
-                                                fontFamily: 'var(--font-heading)', fontSize: '0.8rem', letterSpacing: '0.14em',
-                                                textTransform: 'uppercase', color: 'var(--mlab-grey)'
-                                            }}>Loading Accounts...</span>
-                                        </div>
-                                    </div>
-                                </td>
-                            </tr>
-                        ) : filteredAdmins.map(admin => {
-                            const isSuspended = admin.isMarkingSuspended === true;
-                            const hasAssessor = (admin.canMarkAssessments || admin.secondaryRoles?.includes('assessor')) && !isSuspended;
-                            const hasFacilitator = admin.canFacilitateCohorts || admin.secondaryRoles?.includes('facilitator');
-                            const hasMentor = admin.isMentor || admin.canVerifyLogbooks || admin.secondaryRoles?.includes('mentor');
-                            const isAuditor = admin.role === 'seta_verifier' || admin.role === 'qcto_auditor';
+                    <div className="mlab-table-wrap">
+                        <table className="mlab-table">
+                            <thead>
+                                <tr>
+                                    <th>Target Staff Member</th>
+                                    <th>Requested Module / Access</th>
+                                    <th>Shared Resource Context</th>
+                                    <th>Requested By</th>
+                                    <th>Status</th>
+                                    <th style={{ textAlign: 'right', paddingRight: '20px' }}>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {loadingRequests ? (
+                                    <tr>
+                                        <td colSpan={6} className="mlab-table-empty">
+                                            <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem', padding: '2rem 0' }}>
+                                                <div className="ap-spinner" />
+                                                <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.8rem', textTransform: 'uppercase', color: 'var(--mlab-grey)' }}>
+                                                    Loading Permission Requests...
+                                                </span>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                ) : displayedRequests.length === 0 ? (
+                                    <tr>
+                                        <td colSpan={6} className="mlab-table-empty">
+                                            <Inbox size={36} color="var(--mlab-green)" style={{ opacity: 0.5 }} />
+                                            <span className="mlab-table-empty__title">
+                                                {requestFilter === 'pending' ? 'No Pending Permission Requests' : 'No Processed Requests Yet'}
+                                            </span>
+                                        </td>
+                                    </tr>
+                                ) : (
+                                    displayedRequests.map((req) => {
+                                        const isBusy = processingRequestId === req.id;
+                                        const pkgTitle = req.resourceTitle || req.containerTitle;
+                                        const pkgRole = req.requestedAccessRole || req.requestedRole;
+                                        const isDeclined = req.status === 'declined' || req.status === 'rejected';
 
-                            return (
-                                <tr key={admin.id}>
-                                    <td>
-                                        <span className="mlab-staff-name">{admin.fullName}</span>
-                                    </td>
-                                    <td>
-                                        <span className="mlab-contact">{admin.email}</span>
-                                    </td>
-                                    <td>
-                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                                            {admin.isSuperAdmin ? (
-                                                <span className="mlab-role-badge mlab-role-badge--assessor" style={{ borderColor: 'var(--mlab-red)', background: 'var(--mlab-red-light)', color: 'var(--mlab-red)' }}>
-                                                    <Shield size={12} /> Super Admin
-                                                </span>
-                                            ) : admin.role === 'seta_verifier' ? (
-                                                <span className="mlab-role-badge" style={{ borderColor: '#0284c7', background: '#e0f2fe', color: '#0369a1' }}>
-                                                    <Eye size={12} /> SETA Verifier
-                                                </span>
-                                            ) : admin.role === 'qcto_auditor' ? (
-                                                <span className="mlab-role-badge" style={{ borderColor: '#16a34a', background: '#dcfce7', color: '#15803d' }}>
-                                                    <Award size={12} /> QCTO Assurer
-                                                </span>
-                                            ) : (
-                                                <span className="mlab-role-badge mlab-role-badge--moderator">
-                                                    <span className="mlab-role-badge__dot" /> {admin.role === 'assistant_admin' ? 'Assistant Admin' : 'Primary Admin'}
-                                                </span>
-                                            )}
-
-                                            {/* AUDITOR ACCESS STATUS & EXTENSION INDICATORS */}
-                                            {isAuditor && (() => {
-                                                const grantInfo = getAuditorGrantStatus(admin.email);
-                                                return (
-                                                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '2px' }}>
-                                                        {grantInfo.status === 'active' && (
-                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#15803d', background: '#dcfce7', padding: '2px 6px', borderRadius: '4px', border: '1px solid #bbf7d0' }}>
-                                                                <Clock size={11} /> {grantInfo.label}
-                                                            </span>
-                                                        )}
-                                                        {grantInfo.status === 'expired' && (
-                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#b91c1c', background: '#fef2f2', padding: '2px 6px', borderRadius: '4px', border: '1px solid #fca5a5' }}>
-                                                                <AlertTriangle size={11} /> Expired
-                                                            </span>
-                                                        )}
-                                                        {grantInfo.status === 'none' && (
-                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#64748b', background: '#f1f5f9', padding: '2px 6px', borderRadius: '4px', border: '1px solid #cbd5e1' }}>
-                                                                <Clock size={11} /> Link Pending
-                                                            </span>
-                                                        )}
-                                                        {grantInfo.isExtended && (
-                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#b45309', background: '#fef3c7', padding: '2px 6px', borderRadius: '4px', border: '1px solid #fcd34d' }}>
-                                                                <RotateCcw size={10} /> Extended ({grantInfo.grantCount - 1}x)
+                                        return (
+                                            <tr key={req.id}>
+                                                <td>
+                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                                        <span className="mlab-staff-name">{req.targetUserName}</span>
+                                                        {req.targetUserEmail && <span className="mlab-contact">{req.targetUserEmail}</span>}
+                                                        {req.targetUserRole && (
+                                                            <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
+                                                                Current Role: {req.targetUserRole.replace('_', ' ')}
                                                             </span>
                                                         )}
                                                     </div>
-                                                );
-                                            })()}
-                                        </div>
-                                    </td>
+                                                </td>
 
-                                    <td>
-                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                                            {isSuspended && (
-                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#b91c1c', background: '#fef2f2', padding: '2px 8px', borderRadius: '4px', border: '1px solid #fca5a5', width: 'fit-content' }}>
-                                                    <AlertTriangle size={11} /> Marking Suspended
-                                                </span>
-                                            )}
-                                            {hasAssessor && (
-                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#0284c7', background: '#e0f2fe', padding: '2px 8px', borderRadius: '4px', border: '1px solid #bae6fd', width: 'fit-content' }}>
-                                                    <PenTool size={11} /> Marking Rights
-                                                </span>
-                                            )}
-                                            {hasFacilitator && (
-                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#15803d', background: '#dcfce7', padding: '2px 8px', borderRadius: '4px', border: '1px solid #bbf7d0', width: 'fit-content' }}>
-                                                    <GraduationCap size={11} /> Facilitator Rights
-                                                </span>
-                                            )}
-                                            {hasMentor && (
-                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#7c3aed', background: '#f3e8ff', padding: '2px 8px', borderRadius: '4px', border: '1px solid #ddd6fe', width: 'fit-content' }}>
-                                                    <Briefcase size={11} /> Mentor Rights
-                                                </span>
-                                            )}
-                                            {!isSuspended && !hasAssessor && !hasFacilitator && !hasMentor && (
-                                                <span style={{ color: '#94a3b8', fontSize: '0.8rem' }}>
-                                                    {isAuditor ? 'External Auditor' : 'Admin Only'}
-                                                </span>
-                                            )}
-                                        </div>
-                                    </td>
+                                                <td>
+                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '0.72rem', fontWeight: 800, color: '#0369a1', background: '#e0f2fe', border: '1px solid #bae6fd', padding: '3px 8px', width: 'fit-content', textTransform: 'uppercase' }}>
+                                                            <Shield size={12} /> {req.requestedModule === 'content' ? 'Content Studio' : req.requestedModule}
+                                                        </span>
+                                                        {pkgRole && (
+                                                            <span style={{ fontSize: '0.72rem', color: '#475569' }}>
+                                                                Package Role: <strong style={{ textTransform: 'uppercase' }}>{pkgRole.replace('_', ' ')}</strong>
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                </td>
 
-                                    <td style={{ color: 'var(--mlab-grey)', fontSize: '0.85rem', lineHeight: '1.4', maxWidth: '260px' }}>
-                                        {formatPrivileges(admin)}
-                                    </td>
+                                                <td style={{ fontSize: '0.82rem', color: 'var(--mlab-midnight)' }}>
+                                                    {pkgTitle ? (
+                                                        <div>
+                                                            <strong>{pkgTitle}</strong>
+                                                            <div style={{ fontSize: '0.7rem', color: '#64748b' }}>Content Package Share</div>
+                                                        </div>
+                                                    ) : (
+                                                        <span style={{ color: '#64748b' }}>Direct Module Request</span>
+                                                    )}
+                                                </td>
 
-                                    <td style={{ textAlign: 'right', paddingRight: '20px' }}>
-                                        <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
-                                            <button
-                                                onClick={() => handleOpenEdit(admin)}
-                                                style={{ background: '#f0f9ff', border: '1px solid #bae6fd', color: '#0284c7', padding: '6px 10px', borderRadius: '4px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase' }}
-                                            >
-                                                <PenTool size={12} /> Edit
-                                            </button>
+                                                <td style={{ fontSize: '0.82rem' }}>
+                                                    <strong>{req.requestedByName || 'Facilitator'}</strong>
+                                                </td>
 
-                                            {/* COPY LINK BUTTON FOR AUDITOR ACCOUNTS */}
-                                            {isAuditor && (
-                                                <button
-                                                    onClick={() => handleCopyLink(admin)}
-                                                    style={{ background: '#f3e8ff', border: '1px solid #ddd6fe', color: '#7c3aed', padding: '6px 10px', borderRadius: '4px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase' }}
-                                                    title="Copy Magic Link to Clipboard"
-                                                >
-                                                    <Copy size={12} /> Copy Link
-                                                </button>
-                                            )}
+                                                <td>
+                                                    {req.status === 'pending' && (
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#b45309', background: '#fef3c7', border: '1px solid #fcd34d', padding: '2px 8px', textTransform: 'uppercase' }}>
+                                                            <Clock size={11} /> Pending Approval
+                                                        </span>
+                                                    )}
+                                                    {req.status === 'approved' && (
+                                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#15803d', background: '#dcfce7', border: '1px solid #bbf7d0', padding: '2px 8px', textTransform: 'uppercase', width: 'fit-content' }}>
+                                                                <CheckCircle2 size={11} /> Approved
+                                                            </span>
+                                                            {req.reviewedByName && <span style={{ fontSize: '0.68rem', color: '#64748b' }}>by {req.reviewedByName}</span>}
+                                                        </div>
+                                                    )}
+                                                    {isDeclined && (
+                                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fca5a5', padding: '2px 8px', textTransform: 'uppercase', width: 'fit-content' }}>
+                                                                <XCircle size={11} /> Declined
+                                                            </span>
+                                                            {req.reviewedByName && <span style={{ fontSize: '0.68rem', color: '#64748b' }}>by {req.reviewedByName}</span>}
+                                                        </div>
+                                                    )}
+                                                </td>
 
-                                            {/* EXTEND BUTTON FOR AUDITOR ACCOUNTS */}
-                                            {isAuditor && (
-                                                <button
-                                                    onClick={() => {
-                                                        setExtendingAuditor(admin);
-                                                        setExtendMode('same_link');
-                                                        setExtendDurationMinutes(120);
-                                                    }}
-                                                    style={{ background: '#fef3c7', border: '1px solid #fcd34d', color: '#b45309', padding: '6px 10px', borderRadius: '4px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase' }}
-                                                >
-                                                    <Clock size={12} /> Extend
-                                                </button>
-                                            )}
+                                                <td style={{ textAlign: 'right', paddingRight: '20px' }}>
+                                                    {req.status === 'pending' ? (
+                                                        <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
+                                                            <button
+                                                                type="button"
+                                                                disabled={isBusy}
+                                                                onClick={() => handleApproveRequest(req)}
+                                                                style={{ background: '#f0fdf4', border: '1px solid #86efac', color: '#15803d', padding: '6px 10px', cursor: isBusy ? 'not-allowed' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', opacity: isBusy ? 0.6 : 1 }}
+                                                            >
+                                                                {isBusy ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} Approve & Grant
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                disabled={isBusy}
+                                                                onClick={() => handleDeclineRequest(req)}
+                                                                style={{ background: '#fef2f2', border: '1px solid #fca5a5', color: '#b91c1c', padding: '6px 10px', cursor: isBusy ? 'not-allowed' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', opacity: isBusy ? 0.6 : 1 }}
+                                                            >
+                                                                <X size={12} /> Decline
+                                                            </button>
+                                                        </div>
+                                                    ) : (
+                                                        <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Processed</span>
+                                                    )}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })
+                                )}
+                            </tbody>
+                        </table>
+                    </div>
+                </>
+            ) : (
+                <>
+                    <p className="mlab-staff__count">
+                        Showing <strong>{filteredAdmins.length}</strong> {showEducators ? 'administrative, compliance, and educator accounts' : 'administrative and compliance accounts'}
+                    </p>
 
-                                            <button
-                                                onClick={() => handleResendEmail(admin)}
-                                                disabled={isResending === admin.id}
-                                                style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#16a34a', padding: '6px 10px', borderRadius: '4px', cursor: isResending === admin.id ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase', opacity: isResending === admin.id ? 0.6 : 1 }}
-                                            >
-                                                {isResending === admin.id ? <Loader2 size={12} className="animate-spin" /> : <Mail size={12} />} Resend
-                                            </button>
-                                        </div>
-                                    </td>
+                    <div className="mlab-table-wrap">
+                        <table className="mlab-table">
+                            <thead>
+                                <tr>
+                                    <th>User Details</th>
+                                    <th>Contact Info</th>
+                                    <th>Security Level / Status</th>
+                                    <th>Practitioner Rights</th>
+                                    <th>Granular Privileges / Scope</th>
+                                    <th style={{ textAlign: 'right', paddingRight: '20px' }}>Actions</th>
                                 </tr>
-                            );
-                        })}
+                            </thead>
+                            <tbody>
+                                {fetching ? (
+                                    <tr>
+                                        <td colSpan={6} className="mlab-table-empty">
+                                            <div className="ap-fullscreen" style={{ position: 'relative', height: '150px' }}>
+                                                <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem', paddingTop: '2rem' }}>
+                                                    <div className="ap-spinner" />
+                                                    <span style={{
+                                                        fontFamily: 'var(--font-heading)', fontSize: '0.8rem', letterSpacing: '0.14em',
+                                                        textTransform: 'uppercase', color: 'var(--mlab-grey)'
+                                                    }}>Loading Accounts...</span>
+                                                </div>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                ) : filteredAdmins.map(admin => {
+                                    const roleLower = String(admin.role || '').toLowerCase();
+                                    const isSuspended = admin.isMarkingSuspended === true;
+                                    const hasAssessor = (admin.canMarkAssessments || admin.secondaryRoles?.includes('assessor') || roleLower === 'assessor') && !isSuspended;
+                                    const hasFacilitator = admin.canFacilitateCohorts || admin.secondaryRoles?.includes('facilitator') || ['facilitator', 'assistant_facilitator', 'support_facilitator'].includes(roleLower);
+                                    const hasMentor = admin.isMentor || admin.canVerifyLogbooks || admin.secondaryRoles?.includes('mentor') || roleLower === 'mentor';
+                                    const isAuditor = roleLower === 'seta_verifier' || roleLower === 'qcto_auditor';
+                                    const isEducator = EDUCATOR_ROLES.has(roleLower) && !admin.isSuperAdmin;
 
-                        {!fetching && filteredAdmins.length === 0 && (
-                            <tr>
-                                <td colSpan={6} className="mlab-table-empty">
-                                    <Shield size={36} color="var(--mlab-green)" style={{ opacity: 0.5 }} />
-                                    <span className="mlab-table-empty__title">No Accounts Found</span>
-                                </td>
-                            </tr>
-                        )}
-                    </tbody>
-                </table>
-            </div>
+                                    return (
+                                        <tr key={admin.id}>
+                                            <td>
+                                                <span className="mlab-staff-name">{admin.fullName}</span>
+                                            </td>
+                                            <td>
+                                                <span className="mlab-contact">{admin.email}</span>
+                                            </td>
+                                            <td>
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                                                    {admin.isSuperAdmin ? (
+                                                        <span className="mlab-role-badge mlab-role-badge--assessor" style={{ borderColor: 'var(--mlab-red)', background: 'var(--mlab-red-light)', color: 'var(--mlab-red)' }}>
+                                                            <Shield size={12} /> Super Admin
+                                                        </span>
+                                                    ) : roleLower === 'seta_verifier' ? (
+                                                        <span className="mlab-role-badge" style={{ borderColor: '#0284c7', background: '#e0f2fe', color: '#0369a1' }}>
+                                                            <Eye size={12} /> SETA Verifier
+                                                        </span>
+                                                    ) : roleLower === 'qcto_auditor' ? (
+                                                        <span className="mlab-role-badge" style={{ borderColor: '#16a34a', background: '#dcfce7', color: '#15803d' }}>
+                                                            <Award size={12} /> QCTO Assurer
+                                                        </span>
+                                                    ) : isEducator ? (
+                                                        <span className="mlab-role-badge mlab-role-badge--facilitator">
+                                                            <GraduationCap size={12} /> {EDUCATOR_ROLE_LABELS[roleLower] || admin.role}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="mlab-role-badge mlab-role-badge--moderator">
+                                                            <span className="mlab-role-badge__dot" /> {roleLower === 'assistant_admin' ? 'Assistant Admin' : 'Primary Admin'}
+                                                        </span>
+                                                    )}
+
+                                                    {isAuditor && (() => {
+                                                        const grantInfo = getAuditorGrantStatus(admin.email);
+                                                        return (
+                                                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '2px' }}>
+                                                                {grantInfo.status === 'active' && (
+                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#15803d', background: '#dcfce7', padding: '2px 6px', borderRadius: '4px', border: '1px solid #bbf7d0' }}>
+                                                                        <Clock size={11} /> {grantInfo.label}
+                                                                    </span>
+                                                                )}
+                                                                {grantInfo.status === 'expired' && (
+                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#b91c1c', background: '#fef2f2', padding: '2px 6px', borderRadius: '4px', border: '1px solid #fca5a5' }}>
+                                                                        <AlertTriangle size={11} /> Expired
+                                                                    </span>
+                                                                )}
+                                                                {grantInfo.status === 'none' && (
+                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#64748b', background: '#f1f5f9', padding: '2px 6px', borderRadius: '4px', border: '1px solid #cbd5e1' }}>
+                                                                        <Clock size={11} /> Link Pending
+                                                                    </span>
+                                                                )}
+                                                                {grantInfo.isExtended && (
+                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.68rem', fontWeight: 800, color: '#b45309', background: '#fef3c7', padding: '2px 6px', borderRadius: '4px', border: '1px solid #fcd34d' }}>
+                                                                        <RotateCcw size={10} /> Extended ({grantInfo.grantCount - 1}x)
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })()}
+                                                </div>
+                                            </td>
+
+                                            <td>
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                                    {isSuspended && (
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#b91c1c', background: '#fef2f2', padding: '2px 8px', borderRadius: '4px', border: '1px solid #fca5a5', width: 'fit-content' }}>
+                                                            <AlertTriangle size={11} /> Marking Suspended
+                                                        </span>
+                                                    )}
+                                                    {hasAssessor && (
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#0284c7', background: '#e0f2fe', padding: '2px 8px', borderRadius: '4px', border: '1px solid #bae6fd', width: 'fit-content' }}>
+                                                            <PenTool size={11} /> Marking Rights
+                                                        </span>
+                                                    )}
+                                                    {hasFacilitator && (
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#15803d', background: '#dcfce7', padding: '2px 8px', borderRadius: '4px', border: '1px solid #bbf7d0', width: 'fit-content' }}>
+                                                            <GraduationCap size={11} /> Facilitator Rights
+                                                        </span>
+                                                    )}
+                                                    {hasMentor && (
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', color: '#7c3aed', background: '#f3e8ff', padding: '2px 8px', borderRadius: '4px', border: '1px solid #ddd6fe', width: 'fit-content' }}>
+                                                            <Briefcase size={11} /> Mentor Rights
+                                                        </span>
+                                                    )}
+                                                    {!isSuspended && !hasAssessor && !hasFacilitator && !hasMentor && (
+                                                        <span style={{ color: '#94a3b8', fontSize: '0.8rem' }}>
+                                                            {isAuditor ? 'External Auditor' : 'Admin Only'}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            </td>
+
+                                            <td style={{ color: 'var(--mlab-grey)', fontSize: '0.85rem', lineHeight: '1.4', maxWidth: '260px' }}>
+                                                {formatPrivileges(admin)}
+                                            </td>
+
+                                            <td style={{ textAlign: 'right', paddingRight: '20px' }}>
+                                                <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
+                                                    <button
+                                                        onClick={() => handleOpenEdit(admin)}
+                                                        style={{ background: '#f0f9ff', border: '1px solid #bae6fd', color: '#0284c7', padding: '6px 10px', borderRadius: '4px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase' }}
+                                                    >
+                                                        <PenTool size={12} /> Edit
+                                                    </button>
+
+                                                    {isAuditor && (
+                                                        <button
+                                                            onClick={() => handleCopyLink(admin)}
+                                                            style={{ background: '#f3e8ff', border: '1px solid #ddd6fe', color: '#7c3aed', padding: '6px 10px', borderRadius: '4px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase' }}
+                                                            title="Copy Magic Link to Clipboard"
+                                                        >
+                                                            <Copy size={12} /> Copy Link
+                                                        </button>
+                                                    )}
+
+                                                    {isAuditor && (
+                                                        <button
+                                                            onClick={() => {
+                                                                setExtendingAuditor(admin);
+                                                                setExtendMode('same_link');
+                                                                setExtendDurationMinutes(120);
+                                                            }}
+                                                            style={{ background: '#fef3c7', border: '1px solid #fcd34d', color: '#b45309', padding: '6px 10px', borderRadius: '4px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase' }}
+                                                        >
+                                                            <Clock size={12} /> Extend
+                                                        </button>
+                                                    )}
+
+                                                    {!isEducator && (
+                                                        <button
+                                                            onClick={() => handleResendEmail(admin)}
+                                                            disabled={isResending === admin.id}
+                                                            style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#16a34a', padding: '6px 10px', borderRadius: '4px', cursor: isResending === admin.id ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem', fontWeight: 'bold', textTransform: 'uppercase', opacity: isResending === admin.id ? 0.6 : 1 }}
+                                                        >
+                                                            {isResending === admin.id ? <Loader2 size={12} className="animate-spin" /> : <Mail size={12} />} Resend
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+
+                                {!fetching && filteredAdmins.length === 0 && (
+                                    <tr>
+                                        <td colSpan={6} className="mlab-table-empty">
+                                            <Shield size={36} color="var(--mlab-green)" style={{ opacity: 0.5 }} />
+                                            <span className="mlab-table-empty__title">No Accounts Found</span>
+                                        </td>
+                                    </tr>
+                                )}
+                            </tbody>
+                        </table>
+                    </div>
+                </>
+            )}
 
             {/* DUAL-MODE MODAL: EXTEND ACCESS DURATION FOR AUDITOR */}
             {extendingAuditor && createPortal(
@@ -714,13 +1256,11 @@ export const AccessManager: React.FC = () => {
                                 <div style={{ color: '#64748b', fontSize: '0.8rem' }}>Email: {extendingAuditor.email}</div>
                             </div>
 
-                            {/* RADIO BUTTON SELECTOR: SAME LINK VS NEW LINK */}
                             <div className="lfm-fg lfm-fg--full">
                                 <label style={{ fontWeight: 'bold', display: 'block', marginBottom: '8px' }}>
                                     Extension Method *
                                 </label>
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-
                                     <label style={{
                                         display: 'flex',
                                         alignItems: 'flex-start',
@@ -769,18 +1309,16 @@ export const AccessManager: React.FC = () => {
                                         />
                                         <div>
                                             <div style={{ fontWeight: 'bold', color: '#0f172a', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                <Send size={14} color="#16a34a" /> Issue &amp; Email New Magic Link
+                                                <Send size={14} color="#16a34a" /> Issue & Email New Magic Link
                                             </div>
                                             <div style={{ fontSize: '0.75rem', color: '#64748b', marginTop: '2px' }}>
                                                 Generates a brand-new access token grant and dispatches a fresh Mailgun email.
                                             </div>
                                         </div>
                                     </label>
-
                                 </div>
                             </div>
 
-                            {/* DURATION SELECTOR */}
                             <div className="lfm-fg lfm-fg--full">
                                 <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 'bold' }}>
                                     Additional / Refreshed Time Window *
@@ -817,7 +1355,7 @@ export const AccessManager: React.FC = () => {
                                 ) : extendMode === 'same_link' ? (
                                     <><Clock size={14} /> Extend Current Session Instantly</>
                                 ) : (
-                                    <><Send size={14} /> Issue &amp; Dispatch New Link</>
+                                    <><Send size={14} /> Issue & Dispatch New Link</>
                                 )}
                             </button>
                         </div>
@@ -858,7 +1396,7 @@ export const AccessManager: React.FC = () => {
                                                 disabled={!!editingAdminId}
                                                 style={{ opacity: editingAdminId ? 0.6 : 1, cursor: editingAdminId ? 'not-allowed' : 'text' }}
                                             />
-                                            {adminType !== 'seta_verifier' && adminType !== 'qcto_auditor' && (
+                                            {adminType !== 'seta_verifier' && adminType !== 'qcto_auditor' && !isEditingOrCreatingEducator && (
                                                 <span style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px', display: 'block' }}>
                                                     Internal admin accounts require an official @mlab.co.za email domain.
                                                 </span>
@@ -868,21 +1406,35 @@ export const AccessManager: React.FC = () => {
                                 </div>
 
                                 <div>
-                                    <div className="lfm-section-hdr" style={{ marginTop: '1.5rem' }}><Shield size={13} /> Role &amp; Permission Tier</div>
+                                    <div className="lfm-section-hdr" style={{ marginTop: '1.5rem' }}><Shield size={13} /> Role & Permission Tier</div>
                                     <div className="lfm-grid" style={{ marginBottom: '1rem' }}>
                                         <div className="lfm-fg lfm-fg--full">
                                             <label>Account Role Level</label>
-                                            <select className="lfm-input" value={adminType} onChange={(e) => setAdminType(e.target.value as any)}>
+                                            <select
+                                                className="lfm-input"
+                                                value={adminType}
+                                                onChange={(e) => setAdminType(e.target.value as any)}
+                                                disabled={Boolean(editingAdminId && isEditingOrCreatingEducator)}
+                                            >
                                                 <option value="admin">Primary Administrator (@mlab.co.za strictly required)</option>
                                                 <option value="assistant_admin">Assistant Admin (@mlab.co.za strictly required)</option>
                                                 <option value="seta_verifier">SETA Verifier (External - Any Domain Allowed)</option>
                                                 <option value="qcto_auditor">QCTO Quality Assurer (External - Any Domain Allowed)</option>
+                                                {isEditingOrCreatingEducator && (
+                                                    <>
+                                                        <option value="facilitator">Primary Facilitator (Educator)</option>
+                                                        <option value="assistant_facilitator">Assistant Facilitator (Educator)</option>
+                                                        <option value="support_facilitator">Support Facilitator (Educator)</option>
+                                                        <option value="assessor">Assessor (Educator)</option>
+                                                        <option value="moderator">Moderator (Educator)</option>
+                                                        <option value="mentor">Mentor (Workplace)</option>
+                                                    </>
+                                                )}
                                             </select>
                                         </div>
                                     </div>
                                 </div>
 
-                                {/* SEARCHABLE MULTI-SELECT DROPDOWN FOR SCOPED COHORT ACCESS */}
                                 {(adminType === 'seta_verifier' || adminType === 'qcto_auditor') && (
                                     <div>
                                         <div className="lfm-section-hdr" style={{ marginTop: '1.5rem', color: '#0284c7' }}>
@@ -893,7 +1445,6 @@ export const AccessManager: React.FC = () => {
                                                 Select the specific cohort(s) this auditor is authorized to inspect. Leaving all unselected grants access to all cohorts.
                                             </p>
 
-                                            {/* SELECTED COHORT BADGES */}
                                             {allowedCohortIds.length > 0 && (
                                                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px' }}>
                                                     {allowedCohortIds.map(cId => {
@@ -926,7 +1477,6 @@ export const AccessManager: React.FC = () => {
                                                 </div>
                                             )}
 
-                                            {/* DROPDOWN CONTAINER */}
                                             <div ref={cohortDropdownRef} style={{ position: 'relative' }}>
                                                 <div
                                                     onClick={() => setIsCohortDropdownOpen(!isCohortDropdownOpen)}
@@ -952,7 +1502,6 @@ export const AccessManager: React.FC = () => {
                                                     {isCohortDropdownOpen ? <ChevronUp size={16} color="#0284c7" /> : <ChevronDown size={16} color="#64748b" />}
                                                 </div>
 
-                                                {/* POPUP DROPDOWN PANEL WITH LIVE SEARCH */}
                                                 {isCohortDropdownOpen && (
                                                     <div style={{
                                                         position: 'absolute',
@@ -970,7 +1519,6 @@ export const AccessManager: React.FC = () => {
                                                         flexDirection: 'column',
                                                         overflow: 'hidden'
                                                     }}>
-                                                        {/* SEARCH INPUT */}
                                                         <div style={{ padding: '8px', borderBottom: '1px solid #e2e8f0', background: '#f8fafc', display: 'flex', alignItems: 'center', gap: '6px' }}>
                                                             <Search size={14} color="#94a3b8" />
                                                             <input
@@ -998,7 +1546,6 @@ export const AccessManager: React.FC = () => {
                                                             )}
                                                         </div>
 
-                                                        {/* COHORT CHECKBOX LIST */}
                                                         <div style={{ overflowY: 'auto', flex: 1, padding: '4px' }}>
                                                             {searchedCohorts.length === 0 ? (
                                                                 <div style={{ padding: '12px', fontSize: '0.78rem', color: '#64748b', textAlign: 'center' }}>
@@ -1050,7 +1597,7 @@ export const AccessManager: React.FC = () => {
                                     </div>
                                 )}
 
-                                {(adminType === 'admin' || adminType === 'assistant_admin') && (
+                                {(adminType === 'admin' || adminType === 'assistant_admin' || isEditingOrCreatingEducator) && (
                                     <div>
                                         <div className="lfm-section-hdr" style={{ marginTop: '1.5rem' }}>
                                             <PenTool size={13} /> Practitioner Capabilities
@@ -1065,7 +1612,7 @@ export const AccessManager: React.FC = () => {
                                                     onChange={(e) => setGrantAssessorRights(e.target.checked)}
                                                 />
                                                 <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                                    <span style={{ fontWeight: 'bold', color: isMarkingSuspended ? '#94a3b8' : '#0369a1' }}>Grant Assessor &amp; Marking Rights</span>
+                                                    <span style={{ fontWeight: 'bold', color: isMarkingSuspended ? '#94a3b8' : '#0369a1' }}>Grant Assessor & Marking Rights</span>
                                                 </div>
                                             </label>
 
@@ -1077,15 +1624,26 @@ export const AccessManager: React.FC = () => {
                                                     onChange={(e) => setGrantFacilitatorRights(e.target.checked)}
                                                 />
                                                 <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                                    <span style={{ fontWeight: 'bold', color: '#15803d' }}>Grant Facilitator &amp; Educator Rights</span>
+                                                    <span style={{ fontWeight: 'bold', color: '#15803d' }}>Grant Facilitator & Educator Rights</span>
+                                                </div>
+                                            </label>
+
+                                            <label className="lfm-checkbox-row" style={{ alignItems: 'flex-start', padding: '0.5rem 0' }}>
+                                                <input
+                                                    type="checkbox"
+                                                    style={{ marginTop: '2px' }}
+                                                    checked={grantMentorRights}
+                                                    onChange={(e) => setGrantMentorRights(e.target.checked)}
+                                                />
+                                                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                                                    <span style={{ fontWeight: 'bold', color: '#7c3aed' }}>Grant Mentor & Logbook Rights</span>
                                                 </div>
                                             </label>
                                         </div>
                                     </div>
                                 )}
 
-                                {/* GRANULAR PRIVILEGES CHECKLIST */}
-                                {(adminType === 'admin' || adminType === 'assistant_admin') && (
+                                {(adminType === 'admin' || adminType === 'assistant_admin' || isEditingOrCreatingEducator) && (
                                     <div style={{ opacity: isSuperAdmin && adminType === 'admin' ? 0.4 : 1, pointerEvents: isSuperAdmin && adminType === 'admin' ? 'none' : 'auto', transition: '0.3s' }}>
                                         <div className="lfm-section-hdr" style={{ marginTop: '1.5rem' }}><Layers size={13} /> Granular Privileges</div>
                                         <div className="lfm-flags-panel" style={{ marginTop: 0, gap: '1rem', display: 'grid', gridTemplateColumns: '1fr 1fr' }}>
@@ -1106,7 +1664,6 @@ export const AccessManager: React.FC = () => {
                                         </div>
                                     </div>
                                 )}
-
                             </div>
 
                             <div className="lfm-footer">

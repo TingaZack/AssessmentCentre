@@ -14,7 +14,7 @@ import {
 } from '../../../services/contentService';
 import {
     X, Calendar, PlayCircle, Ban, Clock, Users, ArrowRight, Settings2,
-    Trash2, Rocket, Plus, AlertTriangle, BarChart3, Infinity as InfinityIcon, Search, ChevronDown
+    Trash2, Rocket, Plus, AlertTriangle, BarChart3, Infinity as InfinityIcon, Search, ChevronDown, History
 } from 'lucide-react';
 import type { CohortRun } from '../../../types/content.types';
 import type { EnrichedContentContainer } from './ContentAuthoring';
@@ -26,6 +26,7 @@ interface CohortRunsDrawerProps {
     containerId: string;
     containerName: string;
     containerData?: EnrichedContentContainer;
+    canEdit?: boolean;
     cohorts: { id: string; name: string }[];
     onLaunchNew?: (run: ExtendedCohortRun, containerData?: EnrichedContentContainer) => void;
     onAnalyticsClick?: (runId: string) => void;
@@ -37,6 +38,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     containerId,
     containerName,
     containerData: propContainerData,
+    canEdit = true,
     cohorts = [],
     onLaunchNew,
     onAnalyticsClick
@@ -47,7 +49,10 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     const [loading, setLoading] = useState(true);
     const [editingRunId, setEditingRunId] = useState<string | null>(null);
 
-    const masterContainer: Partial<EnrichedContentContainer> = propContainerData || fetchedContainerData || {};
+    const masterContainer: Partial<EnrichedContentContainer> & {
+        currentVersion?: string;
+        versionNumber?: number;
+    } = propContainerData || fetchedContainerData || {};
 
     const [editConfig, setEditConfig] = useState<CohortRunSettingsData & {
         start: string;
@@ -59,6 +64,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
         description: '',
         themeColor: '#0284c7',
         illustrationType: 'code',
+        isApplicationWindowEnabled: false,
         applicationStartDate: '',
         applicationEndDate: '',
         level: 'beginner',
@@ -181,7 +187,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     };
 
     const handleCreateTimeline = async () => {
-        if (!newTimelineName.trim()) return;
+        if (!canEdit || !newTimelineName.trim()) return;
         setIsCreating(true);
 
         try {
@@ -197,6 +203,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     };
 
     const handleUpdateStatus = async (runId: string, newStatus: CohortRun['status']) => {
+        if (!canEdit) return;
         try {
             await updateCohortRunStatus(runId, newStatus);
             toast.success(`Run status updated to ${newStatus.toUpperCase()}`);
@@ -206,6 +213,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     };
 
     const requestDeleteRun = (run: ExtendedCohortRun) => {
+        if (!canEdit) return;
         setConfirmModal({
             isOpen: true,
             type: 'warning',
@@ -226,6 +234,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     };
 
     const handleStartEditing = (run: ExtendedCohortRun) => {
+        if (!canEdit) return;
         const linkedCohortIds: string[] = run.cohortIds || (run.cohortId ? [run.cohortId] : []);
         const rawIssuerMode = run.certificateIssuerMode || (masterContainer.checkpointMetadata?.certificateIssuerMode as string);
         const normalizedMode: 'mlab_internal' | 'external_authority' = rawIssuerMode === 'external_authority' ? 'external_authority' : 'mlab_internal';
@@ -235,6 +244,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
             description: run.description || masterContainer.description || (masterContainer.checkpointMetadata?.courseDescription as string) || '',
             themeColor: run.themeColor || masterContainer.themeColor || (masterContainer.checkpointMetadata?.themeColor as string) || '#0284c7',
             illustrationType: run.illustrationType || masterContainer.illustrationType || (masterContainer.checkpointMetadata?.illustrationType as string) || 'code',
+            isApplicationWindowEnabled: (run as any).isApplicationWindowEnabled ?? Boolean(run.applicationStartDate || run.applicationEndDate),
             applicationStartDate: run.applicationStartDate || '',
             applicationEndDate: run.applicationEndDate || '',
             level: run.level || masterContainer.level || (masterContainer.checkpointMetadata?.courseLevel as string) || 'beginner',
@@ -284,6 +294,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
             description: masterContainer.description || (masterContainer.checkpointMetadata?.courseDescription as string) || '',
             themeColor: masterContainer.themeColor || (masterContainer.checkpointMetadata?.themeColor as string) || '#0284c7',
             illustrationType: masterContainer.illustrationType || (masterContainer.checkpointMetadata?.illustrationType as string) || 'code',
+            isApplicationWindowEnabled: false,
             applicationStartDate: '',
             applicationEndDate: '',
             level: masterContainer.level || (masterContainer.checkpointMetadata?.courseLevel as string) || 'beginner',
@@ -313,6 +324,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     };
 
     const handleSaveConfig = async (run: ExtendedCohortRun) => {
+        if (!canEdit) return;
         if (!editConfig.runName.trim()) {
             toast.warning("Please enter a Title for this cohort batch.");
             return;
@@ -334,8 +346,9 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
                     description: editConfig.description.trim(),
                     themeColor: editConfig.themeColor,
                     illustrationType: editConfig.illustrationType,
-                    applicationStartDate: editConfig.applicationStartDate,
-                    applicationEndDate: editConfig.applicationEndDate,
+                    isApplicationWindowEnabled: editConfig.isApplicationWindowEnabled,
+                    applicationStartDate: editConfig.isApplicationWindowEnabled ? editConfig.applicationStartDate : '',
+                    applicationEndDate: editConfig.isApplicationWindowEnabled ? editConfig.applicationEndDate : '',
                     level: editConfig.level,
                     isCertificateAwarded: editConfig.isCertificateAwarded,
                     certificateIssuerMode: editConfig.certificateIssuerMode,
@@ -390,8 +403,11 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
     };
 
     const handleLaunchRun = (run: ExtendedCohortRun) => {
-        const enrichedRun: ExtendedCohortRun = {
+        if (!canEdit) return;
+        const enrichedRun: ExtendedCohortRun & { contentVersion?: string; contentVersionNumber?: number } = {
             ...run,
+            contentVersion: (run as any).contentVersion || masterContainer.currentVersion || 'v1',
+            contentVersionNumber: (run as any).contentVersionNumber || masterContainer.versionNumber || 1,
             description: run.description || masterContainer.description || (masterContainer.checkpointMetadata?.courseDescription as string) || '',
             themeColor: run.themeColor || masterContainer.themeColor || (masterContainer.checkpointMetadata?.themeColor as string) || '#0284c7',
             illustrationType: run.illustrationType || masterContainer.illustrationType || (masterContainer.checkpointMetadata?.illustrationType as string) || 'code',
@@ -449,8 +465,13 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
                 {/* DRAWER HEADER */}
                 <div className="lfm-header">
                     <div>
-                        <div style={{ fontSize: '0.72rem', color: 'var(--mlab-green)', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                            Delivery Timelines Ledger
+                        <div style={{ fontSize: '0.72rem', color: 'var(--mlab-green)', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <span>Delivery Timelines Ledger</span>
+                            {masterContainer.currentVersion && (
+                                <span style={{ background: 'rgba(255,255,255,0.15)', color: '#e0f2fe', padding: '1px 6px', fontSize: '0.66rem' }}>
+                                    Blueprint {masterContainer.currentVersion}
+                                </span>
+                            )}
                         </div>
                         <h2 className="lfm-header__title" style={{ textTransform: 'none', letterSpacing: 'normal' }}>
                             {containerName}
@@ -467,35 +488,37 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
                 <div className="lfm-body" style={{ padding: '1.5rem', overflowY: 'auto' }}>
 
                     {/* CREATE NEW TIMELINE ACTION BAR */}
-                    <div style={{ background: 'var(--mlab-white)', border: '2px solid var(--mlab-blue)', padding: '1.25rem', marginBottom: '1rem' }}>
-                        <div className="lfm-section-hdr" style={{ borderBottom: 'none', paddingBottom: 0, marginBottom: '0.75rem' }}>
-                            <Plus size={13} /> Draft New Timeline Blueprint
+                    {canEdit && (
+                        <div style={{ background: 'var(--mlab-white)', border: '2px solid var(--mlab-blue)', padding: '1.25rem', marginBottom: '1rem' }}>
+                            <div className="lfm-section-hdr" style={{ borderBottom: 'none', paddingBottom: 0, marginBottom: '0.75rem' }}>
+                                <Plus size={13} /> Draft New Timeline Blueprint
+                            </div>
+                            <div style={{ display: 'flex', gap: '8px' }}>
+                                <Tooltip content="Enter a title for this delivery run (e.g., 'Spring 2026 Cohort Intake')." placement="top">
+                                    <input
+                                        type="text"
+                                        className="lfm-input"
+                                        style={{ flex: 1 }}
+                                        placeholder="e.g. Spring 2026 Intake"
+                                        value={newTimelineName}
+                                        onChange={(e) => setNewTimelineName(e.target.value)}
+                                        onKeyDown={(e) => e.key === 'Enter' && handleCreateTimeline()}
+                                    />
+                                </Tooltip>
+                                <Tooltip content="Draft a new timeline run linked to this master package." placement="top">
+                                    <button
+                                        type="button"
+                                        className="lfm-btn lfm-btn--primary"
+                                        onClick={handleCreateTimeline}
+                                        disabled={!newTimelineName.trim() || isCreating}
+                                        style={{ minWidth: '100px', justifyContent: 'center' }}
+                                    >
+                                        {isCreating ? <Clock className="lfm-spin" size={14} /> : 'Create'}
+                                    </button>
+                                </Tooltip>
+                            </div>
                         </div>
-                        <div style={{ display: 'flex', gap: '8px' }}>
-                            <Tooltip content="Enter a title for this delivery run (e.g., 'Spring 2026 Cohort Intake')." placement="top">
-                                <input
-                                    type="text"
-                                    className="lfm-input"
-                                    style={{ flex: 1 }}
-                                    placeholder="e.g. Spring 2026 Intake"
-                                    value={newTimelineName}
-                                    onChange={(e) => setNewTimelineName(e.target.value)}
-                                    onKeyDown={(e) => e.key === 'Enter' && handleCreateTimeline()}
-                                />
-                            </Tooltip>
-                            <Tooltip content="Draft a new timeline run linked to this master package." placement="top">
-                                <button
-                                    type="button"
-                                    className="lfm-btn lfm-btn--primary"
-                                    onClick={handleCreateTimeline}
-                                    disabled={!newTimelineName.trim() || isCreating}
-                                    style={{ minWidth: '100px', justifyContent: 'center' }}
-                                >
-                                    {isCreating ? <Clock className="lfm-spin" size={14} /> : 'Create'}
-                                </button>
-                            </Tooltip>
-                        </div>
-                    </div>
+                    )}
 
                     {/* TIMELINES LIST */}
                     {loading ? (
@@ -511,8 +534,9 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
                     ) : (
                         runs.map(run => {
                             const colors = getStatusColor(run.status);
-                            const isEditing = editingRunId === run.id;
+                            const isEditing = canEdit && editingRunId === run.id;
                             const hasSchedule = run.generatedSchedule && run.generatedSchedule.length > 0;
+                            const runVersion = (run as any).contentVersion as string | undefined;
 
                             const linkedCohortIds: string[] = run.cohortIds || (run.cohortId ? [run.cohortId] : []);
 
@@ -533,6 +557,11 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                             <PlayCircle size={16} color="var(--mlab-blue)" />
                                             <strong style={{ fontSize: '0.9rem', color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)' }}>{run.cohortName || run.name}</strong>
+                                            {runVersion && (
+                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '0.65rem', fontWeight: 800, background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '1px 6px' }}>
+                                                    <History size={10} /> {runVersion}
+                                                </span>
+                                            )}
                                         </div>
                                         <Tooltip content={`Current status: ${run.status.toUpperCase()}`} placement="left">
                                             <span style={{ background: colors.bg, color: colors.text, border: `1px solid ${colors.border}`, padding: '2px 8px', fontSize: '0.65rem', fontWeight: 800, textTransform: 'uppercase', fontFamily: 'var(--font-body)' }}>
@@ -738,7 +767,7 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
                                                 </button>
                                             </Tooltip>
 
-                                            {!isEditing && (
+                                            {canEdit && !isEditing && (
                                                 <Tooltip content="Edit runtime branding, metadata, assigned cohorts, and pacing dates." placement="top">
                                                     <button
                                                         type="button"
@@ -752,51 +781,55 @@ export const CohortRunsDrawer: React.FC<CohortRunsDrawerProps> = ({
                                             )}
 
                                             {/* Dynamic Status Action Button */}
-                                            {run.status === 'draft' ? (
-                                                <Tooltip content="Generate lesson schedules and launch this timeline into active production." placement="top">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleLaunchRun(run)}
-                                                        className="lfm-btn lfm-btn--primary"
-                                                        style={{ padding: '4px 10px', fontSize: '0.68rem' }}
-                                                    >
-                                                        <Rocket size={13} /> Launch
-                                                    </button>
-                                                </Tooltip>
-                                            ) : run.status === 'active' ? (
-                                                <Tooltip content="Temporarily pause learner progression for this run." placement="top">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleUpdateStatus(run.id, 'paused')}
-                                                        className="lfm-btn"
-                                                        style={{ background: '#fff1f2', border: '1px solid #fecdd3', color: '#be123c', padding: '4px 10px', fontSize: '0.68rem' }}
-                                                    >
-                                                        <Ban size={13} /> Pause
-                                                    </button>
-                                                </Tooltip>
-                                            ) : run.status === 'paused' ? (
-                                                <Tooltip content="Resume active learner progression for this run." placement="top">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleUpdateStatus(run.id, 'active')}
-                                                        className="lfm-btn"
-                                                        style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#16a34a', padding: '4px 10px', fontSize: '0.68rem' }}
-                                                    >
-                                                        <PlayCircle size={13} /> Resume
-                                                    </button>
-                                                </Tooltip>
-                                            ) : null}
+                                            {canEdit && (
+                                                run.status === 'draft' ? (
+                                                    <Tooltip content="Generate lesson schedules and launch this timeline into active production." placement="top">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleLaunchRun(run)}
+                                                            className="lfm-btn lfm-btn--primary"
+                                                            style={{ padding: '4px 10px', fontSize: '0.68rem' }}
+                                                        >
+                                                            <Rocket size={13} /> Launch
+                                                        </button>
+                                                    </Tooltip>
+                                                ) : run.status === 'active' ? (
+                                                    <Tooltip content="Temporarily pause learner progression for this run." placement="top">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleUpdateStatus(run.id, 'paused')}
+                                                            className="lfm-btn"
+                                                            style={{ background: '#fff1f2', border: '1px solid #fecdd3', color: '#be123c', padding: '4px 10px', fontSize: '0.68rem' }}
+                                                        >
+                                                            <Ban size={13} /> Pause
+                                                        </button>
+                                                    </Tooltip>
+                                                ) : run.status === 'paused' ? (
+                                                    <Tooltip content="Resume active learner progression for this run." placement="top">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleUpdateStatus(run.id, 'active')}
+                                                            className="lfm-btn"
+                                                            style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#16a34a', padding: '4px 10px', fontSize: '0.68rem' }}
+                                                        >
+                                                            <PlayCircle size={13} /> Resume
+                                                        </button>
+                                                    </Tooltip>
+                                                ) : null
+                                            )}
 
-                                            <Tooltip content="Permanently delete this timeline run." placement="top">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => requestDeleteRun(run)}
-                                                    className="lfm-btn lfm-btn--ghost"
-                                                    style={{ border: 'none', color: 'var(--mlab-grey-lt)', padding: '4px 8px', marginLeft: 'auto' }}
-                                                >
-                                                    <Trash2 size={14} />
-                                                </button>
-                                            </Tooltip>
+                                            {canEdit && (
+                                                <Tooltip content="Permanently delete this timeline run." placement="top">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => requestDeleteRun(run)}
+                                                        className="lfm-btn lfm-btn--ghost"
+                                                        style={{ border: 'none', color: 'var(--mlab-grey-lt)', padding: '4px 8px', marginLeft: 'auto' }}
+                                                    >
+                                                        <Trash2 size={14} />
+                                                    </button>
+                                                </Tooltip>
+                                            )}
                                         </div>
                                     </div>
                                 </div>

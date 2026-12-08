@@ -626,6 +626,8 @@ export const useStore = create<StoreState>()(
     },
 
     fetchSubmissions: async () => {
+      const role = String(get().user?.role || "").toLowerCase();
+      if (!get().user || role === "learner") return;
       try {
         const snap = await getDocs(collection(db, "learner_submissions"));
         set({ submissions: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
@@ -635,6 +637,8 @@ export const useStore = create<StoreState>()(
     },
 
     fetchEnrollments: async () => {
+      const role = String(get().user?.role || "").toLowerCase();
+      if (!get().user || role === "learner") return;
       try {
         const snap = await getDocs(collection(db, "enrollments"));
         set({ enrollments: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
@@ -667,7 +671,28 @@ export const useStore = create<StoreState>()(
     learnersLastFetched: null,
 
     fetchLearners: async (force = false) => {
-      const { learnersLastFetched, learnersLoading } = get();
+      const { learnersLastFetched, learnersLoading, user } = get();
+      const role = String(user?.role || "").toLowerCase();
+      const allowedStaffRoles = new Set([
+        "admin",
+        "assistant_admin",
+        "super_admin",
+        "facilitator",
+        "assistant_facilitator",
+        "support_facilitator",
+        "assessor",
+        "moderator",
+        "mentor",
+        "staff",
+      ]);
+
+      if (
+        !user ||
+        (!allowedStaffRoles.has(role) && !(user as any).isSuperAdmin)
+      ) {
+        set({ learnersLoading: false });
+        return;
+      }
 
       if (
         !force &&
@@ -796,6 +821,10 @@ export const useStore = create<StoreState>()(
           learnersLastFetched: Date.now(),
         });
       } catch (systemError: any) {
+        if (systemError?.code === "permission-denied") {
+          set({ learnersLoading: false });
+          return;
+        }
         console.error("Critical Failure in fetchLearners:", systemError);
         set({
           learnersError:
