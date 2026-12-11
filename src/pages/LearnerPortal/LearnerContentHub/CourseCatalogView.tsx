@@ -94,10 +94,14 @@ interface CourseCatalogViewProps {
     onSelectCourse: (course: CoursePackage) => void;
     onContinueLearning: () => void;
     learnerCohortIds?: string[];
+    onNavigateTab?: (tab: string) => void;
 }
 
 type CategoryKey = 'ALL' | 'SECAM' | 'QCTO' | 'OPEN' | 'SAVED';
 type ViewMode = 'grid' | 'list';
+
+const safeArray = <T,>(val: unknown, fallback: T[] = []): T[] =>
+    Array.isArray(val) ? (val as T[]) : fallback;
 
 // Robust Timeline Duration Calculator using Moment.js
 export const calculateDurationWeeks = (course: CoursePackage | ExtendedCatalogCourse): number => {
@@ -196,7 +200,8 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
     continueLearningUnit,
     onSelectCourse,
     onContinueLearning,
-    learnerCohortIds: propLearnerCohortIds
+    learnerCohortIds: propLearnerCohortIds,
+    onNavigateTab
 }) => {
     const toast = useToast();
     const [searchQuery, setSearchQuery] = useState('');
@@ -206,60 +211,91 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
     const [viewMode, setViewMode] = useState<ViewMode>('grid');
 
     const [savingCourseIds, setSavingCourseIds] = useState<Set<string>>(() => new Set());
-    const [liveCohortRunsMap, setLiveCohortRunsMap] = useState(() => new Map());
+    const [liveCohortRunsMap, setLiveCohortRunsMap] = useState(() => new Map<string, LiveCohortRunDoc>());
     const [savedCourseIds, setSavedCourseIds] = useState<Set<string>>(() => new Set());
-    const [resolvedCohortIds, setResolvedCohortIds] = useState<string[]>(propLearnerCohortIds || []);
-    const [completedUnitsByCourse, setCompletedUnitsByCourse] = useState(() => new Map());
+    const [resolvedCohortIds, setResolvedCohortIds] = useState<string[]>(() =>
+        safeArray<string>(propLearnerCohortIds).map(id => String(id).trim().toLowerCase()).filter(Boolean)
+    );
+    const [completedUnitsByCourse, setCompletedUnitsByCourse] = useState(() => new Map<string, Set<string>>());
 
-    // Sync prop cohort IDs if supplied by parent
+    // Auto-resolve and merge all signed-in learner's cohort identifiers across `learners` and `enrollments`
     useEffect(() => {
-        if (propLearnerCohortIds && propLearnerCohortIds.length > 0) {
-            setResolvedCohortIds(propLearnerCohortIds);
-        }
-    }, [propLearnerCohortIds]);
-
-    // Auto-resolve signed-in learner's cohort IDs if not explicitly passed via props
-    useEffect(() => {
-        if (propLearnerCohortIds && propLearnerCohortIds.length > 0) return;
         const currentUser = auth.currentUser;
+        const collected = new Set<string>(
+            safeArray<string>(propLearnerCohortIds).map(id => String(id).trim().toLowerCase()).filter(Boolean)
+        );
+        setResolvedCohortIds(Array.from(collected));
+
         if (!currentUser?.uid && !currentUser?.email) return;
 
-        const collected = new Set<string>();
         const unsubs: (() => void)[] = [];
-
+        const queriedEnrollmentKeys = new Set<string>();
         const syncCollected = () => setResolvedCohortIds(Array.from(collected));
 
-        if (currentUser.uid) {
-            const qByAuth = query(collection(db, 'learners'), where('authUid', '==', currentUser.uid));
-            unsubs.push(onSnapshot(qByAuth, snap => {
-                snap.docs.forEach(d => {
-                    const data = d.data();
-                    if (data.cohortId) collected.add(String(data.cohortId).trim());
-                    if (Array.isArray(data.enrolledCohortIds)) {
-                        data.enrolledCohortIds.forEach((id: string) => collected.add(String(id).trim()));
-                    }
-                    if (Array.isArray(data.enrollments)) {
-                        data.enrollments.forEach((e: { cohortId?: string }) => {
-                            if (e?.cohortId) collected.add(String(e.cohortId).trim());
-                        });
-                    }
+        const extractCohortRefs = (data: Record<string, any>) => {
+            if (typeof data.cohortId === 'string' && data.cohortId) {
+                collected.add(data.cohortId.trim().toLowerCase());
+            }
+            if (typeof data.cohortName === 'string' && data.cohortName) {
+                collected.add(data.cohortName.trim().toLowerCase());
+            }
+            if (Array.isArray(data.enrolledCohortIds)) {
+                data.enrolledCohortIds.forEach((id: unknown) => {
+                    if (typeof id === 'string' && id) collected.add(id.trim().toLowerCase());
                 });
-                syncCollected();
-            }));
+            }
+            if (Array.isArray(data.enrollments)) {
+                data.enrollments.forEach((e: { cohortId?: string; cohortName?: string }) => {
+                    if (typeof e?.cohortId === 'string' && e.cohortId) collected.add(e.cohortId.trim().toLowerCase());
+                    if (typeof e?.cohortName === 'string' && e.cohortName) collected.add(e.cohortName.trim().toLowerCase());
+                });
+            }
+        };
+
+        const subscribeEnrollmentsForKey = (learnerKey: string) => {
+            const cleanKey = String(learnerKey || '').trim();
+            if (!cleanKey || queriedEnrollmentKeys.has(cleanKey)) return;
+            queriedEnrollmentKeys.add(cleanKey);
+
+            unsubs.push(onSnapshot(
+                query(collection(db, 'enrollments'), where('learnerId', '==', cleanKey)),
+                snap => {
+                    snap.docs.forEach(d => {
+                        const data = d.data();
+                        const status = String(data.status || '').toLowerCase();
+                        if (!status.includes('drop') && status !== 'transferred') {
+                            extractCohortRefs(data);
+                        }
+                    });
+                    syncCollected();
+                },
+                err => console.warn('[CourseCatalogView] enrollments listener notice:', err)
+            ));
+        };
+
+        const handleLearnerDoc = (docId: string, data: Record<string, any>) => {
+            extractCohortRefs(data);
+            subscribeEnrollmentsForKey(docId);
+            if (typeof data.idNumber === 'string' && data.idNumber) subscribeEnrollmentsForKey(data.idNumber);
+            if (typeof data.learnerId === 'string' && data.learnerId) subscribeEnrollmentsForKey(data.learnerId);
+            syncCollected();
+        };
+
+        if (currentUser.uid) {
+            subscribeEnrollmentsForKey(currentUser.uid);
+            unsubs.push(onSnapshot(
+                query(collection(db, 'learners'), where('authUid', '==', currentUser.uid)),
+                snap => snap.docs.forEach(d => handleLearnerDoc(d.id, d.data())),
+                err => console.warn('[CourseCatalogView] learners authUid listener notice:', err)
+            ));
         }
 
         if (currentUser.email) {
-            const qByEmail = query(collection(db, 'learners'), where('email', '==', currentUser.email.toLowerCase().trim()));
-            unsubs.push(onSnapshot(qByEmail, snap => {
-                snap.docs.forEach(d => {
-                    const data = d.data();
-                    if (data.cohortId) collected.add(String(data.cohortId).trim());
-                    if (Array.isArray(data.enrolledCohortIds)) {
-                        data.enrolledCohortIds.forEach((id: string) => collected.add(String(id).trim()));
-                    }
-                });
-                syncCollected();
-            }));
+            unsubs.push(onSnapshot(
+                query(collection(db, 'learners'), where('email', '==', currentUser.email.toLowerCase().trim())),
+                snap => snap.docs.forEach(d => handleLearnerDoc(d.id, d.data())),
+                err => console.warn('[CourseCatalogView] learners email listener notice:', err)
+            ));
         }
 
         return () => unsubs.forEach(u => u());
@@ -294,13 +330,16 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
         const currentUser = auth.currentUser;
         if (!currentUser?.uid) return;
 
-        const q = query(collection(db, 'learnerProgress'), where('userId', '==', currentUser.uid));
+        const q = query(collection(db, 'learner_content_progress'), where('userId', '==', currentUser.uid));
         const unsubscribe = onSnapshot(q, (snapshot) => {
             const map = new Map<string, Set<string>>();
             snapshot.docs.forEach(docSnap => {
                 const data = docSnap.data();
                 const keys = [data.cohortRunId, data.containerId, data.courseId].filter(Boolean) as string[];
-                const completedIds: string[] = Array.isArray(data.completedUnitIds) ? data.completedUnitIds : [];
+                const completedIds: string[] = Array.isArray(data.completedUnitIds) ? [...data.completedUnitIds] : [];
+                if (data.unitId && (data.completed === true || data.status === 'completed' || (data.watchPct || 0) >= 90)) {
+                    completedIds.push(data.unitId);
+                }
                 keys.forEach(k => {
                     const existing = map.get(k) || new Set<string>();
                     completedIds.forEach(id => existing.add(id));
@@ -309,7 +348,7 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
             });
             setCompletedUnitsByCourse(map);
         }, (err) => {
-            console.warn('[CourseCatalogView] learnerProgress listener notice:', err);
+            console.warn('[CourseCatalogView] learner_content_progress listener notice:', err);
         });
 
         return () => unsubscribe();
@@ -346,11 +385,11 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
         return () => unsubscribe();
     }, []);
 
-
     const enrichedCourses = useMemo((): ExtendedCatalogCourse[] => {
         const todayMoment = moment().startOf('day');
+        const safeCourses = safeArray<CoursePackage>(courses);
 
-        return courses
+        return safeCourses
             .map((course): ExtendedCatalogCourse | null => {
                 const extCourse = course as ExtendedCatalogCourse;
                 const runId = course.cohortRunId || extCourse.timelineId || extCourse.placementId || course.id;
@@ -363,20 +402,22 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                     return null;
                 }
 
-                // 1. Cohort targeting check (reflect only to selected cohorts unless 'ALL')
-                // Empty arrays are truthy, so check lengths explicitly to let each fallback actually apply.
+                // 1. Cohort targeting check (case-insensitive across cohort IDs and names)
+                const liveCohortIds = safeArray<string>(liveRun?.cohortIds);
+                const extCohortIds = safeArray<string>(extCourse.cohortIds);
                 const targetCohortIds: string[] =
-                    liveRun?.cohortIds?.length ? liveRun.cohortIds
-                        : liveRun?.cohortId ? [liveRun.cohortId]
-                            : extCourse.cohortIds?.length ? extCourse.cohortIds
-                                : extCourse.cohortId ? [extCourse.cohortId]
+                    liveCohortIds.length > 0 ? liveCohortIds
+                        : typeof liveRun?.cohortId === 'string' && liveRun.cohortId ? [liveRun.cohortId]
+                            : extCohortIds.length > 0 ? extCohortIds
+                                : typeof extCourse.cohortId === 'string' && extCourse.cohortId ? [extCourse.cohortId]
                                     : [];
 
+                const normalizedTargets = targetCohortIds.map(id => String(id).trim().toLowerCase()).filter(Boolean);
                 const hasExistingProgress = (course.completedUnitsCount || 0) > 0 || Boolean(course.hasStarted);
 
-                if (targetCohortIds.length > 0 && !targetCohortIds.includes('ALL') && !hasExistingProgress) {
-                    const isUnassignedOnly = targetCohortIds.length === 1 && targetCohortIds[0] === 'Unassigned';
-                    const matchesLearnerCohort = resolvedCohortIds.some(cId => targetCohortIds.includes(cId));
+                if (normalizedTargets.length > 0 && !normalizedTargets.includes('all') && !hasExistingProgress) {
+                    const isUnassignedOnly = normalizedTargets.length === 1 && normalizedTargets[0] === 'unassigned';
+                    const matchesLearnerCohort = resolvedCohortIds.some(cId => normalizedTargets.includes(cId));
 
                     if (isUnassignedOnly) {
                         if (resolvedCohortIds.length > 0) return null;
@@ -405,7 +446,11 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                 const appEndDate = liveRun?.applicationEndDate || course.applicationEndDate || extCourse.applicationEndDate || undefined;
 
                 const enforceStrictDeadline = isTimeBound && (timeConfig.enforceStrictDeadline ?? extCourse.enforceStrictDeadline ?? true);
-                const generatedSchedule: RunScheduleEntry[] = liveRun?.generatedSchedule || extCourse.generatedSchedule || [];
+                const generatedSchedule: RunScheduleEntry[] = Array.isArray(liveRun?.generatedSchedule)
+                    ? liveRun.generatedSchedule
+                    : Array.isArray(extCourse.generatedSchedule)
+                        ? extCourse.generatedSchedule
+                        : [];
 
                 const startMoment = startDate ? moment(startDate).startOf('day') : null;
                 const endMoment = endDate ? moment(endDate).endOf('day') : null;
@@ -458,11 +503,15 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                 const pacingModel: 'cohort_scheduled' | 'individual_self_paced' =
                     isTimeBound ? 'cohort_scheduled' : 'individual_self_paced';
 
+                const resolvedTags = Array.isArray(liveRun?.tags) && liveRun.tags.length > 0
+                    ? liveRun.tags
+                    : safeArray<string>(course.tags);
+
                 return {
                     ...extCourse,
                     title: liveRun?.name || course.title,
                     level: liveRun?.level || course.level,
-                    tags: (liveRun?.tags && liveRun.tags.length > 0) ? liveRun.tags : course.tags,
+                    tags: resolvedTags,
                     startDate,
                     endDate,
                     applicationStartDate: appStartDate,
@@ -490,7 +539,6 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
     }, [courses, liveCohortRunsMap, resolvedCohortIds, completedUnitsByCourse]);
 
     const secamCount = useMemo(() => enrichedCourses.filter(c => c.framework === 'secam').length, [enrichedCourses]);
-
     const qctoCount = useMemo(() => enrichedCourses.filter(c => c.framework === 'qcto').length, [enrichedCourses]);
     const openCount = useMemo(() => enrichedCourses.filter(isApplicationWindowOpen).length, [enrichedCourses]);
     const inProgressCount = useMemo(
@@ -510,7 +558,7 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
             const lowerQ = searchQuery.toLowerCase();
             filtered = filtered.filter(c =>
                 c.title.toLowerCase().includes(lowerQ) ||
-                (c.tags || []).some(t => t.toLowerCase().includes(lowerQ))
+                safeArray<string>(c.tags).some(t => String(t).toLowerCase().includes(lowerQ))
             );
         }
 
@@ -543,7 +591,6 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
             );
         }
 
-        // Copy before sorting so we never mutate the memoised enrichedCourses array
         return [...filtered].sort((a, b) => {
             const aProgress = a.completedUnitsCount ? 1 : 0;
             const bProgress = b.completedUnitsCount ? 1 : 0;
@@ -651,7 +698,7 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
     ];
 
     return (
-        <div className="ccv">
+        <div className="ccv" style={{ display: 'flex', flexDirection: 'column', minHeight: '100%' }}>
 
             {/* ───── CONTINUE LEARNING ───── */}
             {continueLearningCourse && continueLearningUnit && (
@@ -821,7 +868,7 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                         const durationWeeks = calculateDurationWeeks(course);
                         const isTimeBound = course.pacingModel === 'cohort_scheduled';
                         const overdueCount = course.overdueLessonsCount || 0;
-                        const tags = (course.tags || []).slice(0, 4);
+                        const tags = safeArray<string>(course.tags).slice(0, 4);
 
                         const theme = getThemeStyles(course.themeColor, course.framework);
                         const accentColor = course.themeColor || theme.borderTopColor || '#0284c7';
@@ -975,16 +1022,48 @@ export const CourseCatalogView: React.FC<CourseCatalogViewProps> = ({
                 )}
             </div>
 
-            {/* ───── HELP ───── */}
-            <aside className="ccv-help">
-                <HelpCircle size={28} />
-                <div>
-                    <h4>Stuck on a lesson?</h4>
-                    <p>
-                        Message your facilitator directly, or use the AI Sandbox inside any lesson for instant debugging help.
-                    </p>
+            {/* ───── PERSISTENT FOOTER ───── */}
+            <footer
+                className="ccv-help"
+                style={{
+                    marginTop: 'auto',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '1rem'
+                }}
+            >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+                    <HelpCircle size={28} style={{ flexShrink: 0 }} />
+                    <div>
+                        <h4>Stuck on a lesson?</h4>
+                        <p>
+                            Message your facilitator directly, ask peers in your cohort channel, or use the AI Sandbox inside any lesson for instant debugging help.
+                        </p>
+                    </div>
                 </div>
-            </aside>
+
+                {onNavigateTab && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            className="lfm-btn lfm-btn--green"
+                            onClick={() => onNavigateTab('coaching')}
+                        >
+                            Coaching &amp; Support
+                        </button>
+                        <button
+                            type="button"
+                            className="lfm-btn lfm-btn--ghost"
+                            style={{ background: 'rgba(255,255,255,0.1)', color: '#ffffff', borderColor: 'rgba(255,255,255,0.28)' }}
+                            onClick={() => onNavigateTab('community')}
+                        >
+                            Cohort Community
+                        </button>
+                    </div>
+                )}
+            </footer>
         </div>
     );
 };

@@ -8839,7 +8839,7 @@ export const autoFinalizeAttendance = onSchedule(
     timeoutSeconds: 300,
     memory: "256MiB",
   },
-  async (event) => {
+  async () => {
     try {
       const db = admin.firestore();
       logger.info("🕒 [autoFinalizeAttendance] CRON JOB INITIATED...");
@@ -8852,15 +8852,39 @@ export const autoFinalizeAttendance = onSchedule(
         ? settingsSnap.data()?.campuses || []
         : [];
 
+      const getMs = (val: any): number | null => {
+        if (!val) return null;
+        if (typeof val.toMillis === "function") return val.toMillis();
+        if (typeof val === "number") return val;
+        const parsed = new Date(val).getTime();
+        return isNaN(parsed) ? null : parsed;
+      };
+
+      const resolveFallbackCheckoutMs = (
+        baseMs: number,
+        campusId?: string,
+      ): number => {
+        const myCampus =
+          campuses.find((c: any) => c.id === campusId) ||
+          campuses.find((c: any) => c.isDefault) ||
+          campuses[0];
+        const fallbackTimeStr = myCampus?.campusTimes?.checkoutStart || "16:00";
+        const [fallbackH, fallbackM] = fallbackTimeStr.split(":").map(Number);
+        const outDate = new Date(baseMs);
+        outDate.setHours(fallbackH || 16, fallbackM || 0, 0, 0);
+        return Math.max(outDate.getTime(), baseMs);
+      };
+
+      let totalQctoClosed = 0;
+      let totalBootcampClosed = 0;
+
+      // ══════════════════════════════════════════════════════════════════
+      // PASS 1: ALL ACTIVE KIOSK SESSIONS (Routes QCTO vs Bootcamp)
+      // ══════════════════════════════════════════════════════════════════
       const activeSessionsSnap = await db
         .collection("kiosk_sessions")
         .where("status", "==", "active")
         .get();
-
-      if (activeSessionsSnap.empty) return;
-
-      let totalRegistersCreated = 0;
-      let totalScansProcessed = 0;
 
       for (const sessionDoc of activeSessionsSnap.docs) {
         const sessionData = sessionDoc.data();
@@ -8870,16 +8894,31 @@ export const autoFinalizeAttendance = onSchedule(
 
         const cohortSnap = await db.collection("cohorts").doc(cohortId).get();
         const cohortData = cohortSnap.exists ? cohortSnap.data() : null;
-        // In cohorts collection, learnerIds are also saved as the Document IDs (ID Numbers)
-        const enrolledLearnerIds = cohortData?.learnerIds || [];
         const campusId = cohortData?.campusId;
 
-        const myCampus =
-          campuses.find((c: any) => c.id === campusId) ||
-          campuses.find((c: any) => c.isDefault) ||
-          campuses[0];
-        const fallbackTimeStr = myCampus?.campusTimes?.checkoutStart || "16:00";
-        const [fallbackH, fallbackM] = fallbackTimeStr.split(":").map(Number);
+        const isBootcamp = Boolean(
+          sessionData.isBootcamp ||
+          cohortData?.isBootcamp ||
+          cohortData?.cohortType === "bootcamp" ||
+          cohortData?.type === "bootcamp",
+        );
+
+        // Merge enrolled learner IDs from cohort.learnerIds + active enrollments
+        const enrollSnap = await db
+          .collection("enrollments")
+          .where("cohortId", "==", cohortId)
+          .get();
+
+        const enrolledSet = new Set<string>(cohortData?.learnerIds || []);
+        enrollSnap.docs.forEach((d) => {
+          const e = d.data();
+          const st = String(e.status || "").toLowerCase();
+          if (!st.includes("drop") && !st.includes("withdrawn")) {
+            const id = String(e.learnerId || e.idNumber || "").trim();
+            if (id) enrolledSet.add(id);
+          }
+        });
+        const enrolledLearnerIds = Array.from(enrolledSet);
 
         const liveScansSnap = await db
           .collection("live_attendance_scans")
@@ -8887,14 +8926,6 @@ export const autoFinalizeAttendance = onSchedule(
           .where("dateString", "==", sessionDate)
           .get();
 
-        const getMs = (val: any) => {
-          if (!val) return null;
-          if (val.toMillis) return val.toMillis();
-          if (typeof val === "number") return val;
-          return new Date(val).getTime();
-        };
-
-        //  GROUP TAPS DIRECTLY BY LEARNER ID
         const groupedScans: Record<string, any[]> = {};
         liveScansSnap.docs.forEach((d) => {
           const data = d.data();
@@ -8906,7 +8937,6 @@ export const autoFinalizeAttendance = onSchedule(
         const scansMap: Record<string, any> = {};
         const presentLearnerIds = Object.keys(groupedScans);
 
-        // MAP TAPS AND TIMESTAMPS
         presentLearnerIds.forEach((lId) => {
           const userTaps = groupedScans[lId];
           userTaps.sort((a, b) => {
@@ -8943,6 +8973,10 @@ export const autoFinalizeAttendance = onSchedule(
               getMs(userTaps[0].checkOutAt);
           }
 
+          if (checkInMs && !checkOutMs) {
+            checkOutMs = resolveFallbackCheckoutMs(checkInMs, campusId);
+          }
+
           scansMap[lId] = {
             checkInAt: checkInMs,
             lunchOutAt: lunchOutMs,
@@ -8951,63 +8985,299 @@ export const autoFinalizeAttendance = onSchedule(
           };
         });
 
-        // AUTO-IMPUTE MISSING CHECKOUTS
-        presentLearnerIds.forEach((lId) => {
-          const scan = scansMap[lId];
-          if (scan.checkInAt && !scan.checkOutAt) {
-            const outDate = new Date(scan.checkInAt);
-            outDate.setHours(fallbackH || 16, fallbackM || 0, 0, 0);
-            scan.checkOutAt = Math.max(outDate.getTime(), scan.checkInAt);
-          }
-        });
-
         const absentIds = enrolledLearnerIds.filter(
-          (id: string) => !presentLearnerIds.includes(id),
+          (id) => !presentLearnerIds.includes(id),
         );
 
         const batch = db.batch();
 
-        await db.collection("attendance").add({
-          cohortId: cohortId,
-          cohortName: cohortData?.name || "Unknown Cohort",
-          facilitatorId: facilitatorId,
-          date: sessionDate,
-          presentLearners: presentLearnerIds,
-          absentLearners: absentIds,
-          reasons: {},
-          proofs: {},
-          scans: scansMap,
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
-          finalizedBy: "system-auto",
-          method: "system_cron_job",
-        });
+        if (isBootcamp) {
+          // ── BOOTCAMP KIOSK FINALIZATION -> attendance_logs + attendance_records ──
+          const expectedDuration = 480; // Standard 8-hour campus day (mins)
+          const logRef = db
+            .collection("attendance_logs")
+            .doc(`kiosk_${cohortId}_${sessionDate}`);
+
+          let presentCount = 0;
+          let partialCount = 0;
+
+          presentLearnerIds.forEach((lId) => {
+            const scan = scansMap[lId];
+            const grossMins =
+              scan.checkInAt && scan.checkOutAt
+                ? Math.max(
+                    0,
+                    Math.round((scan.checkOutAt - scan.checkInAt) / 60000),
+                  )
+                : expectedDuration;
+            const lunchMins =
+              scan.lunchOutAt && scan.lunchInAt
+                ? Math.max(
+                    0,
+                    Math.round((scan.lunchInAt - scan.lunchOutAt) / 60000),
+                  )
+                : 0;
+            const actualDuration = Math.max(0, grossMins - lunchMins);
+            const pct = Math.min(
+              100,
+              Math.round((actualDuration / expectedDuration) * 100),
+            );
+            const status =
+              pct >= 80 ? "Present" : pct > 20 ? "Partial" : "Absent";
+
+            if (status === "Present") presentCount++;
+            else if (status === "Partial") partialCount++;
+
+            const recRef = db
+              .collection("attendance_records")
+              .doc(`${cohortId}_${sessionDate}_${lId}`);
+
+            batch.set(
+              recRef,
+              {
+                attendanceLogId: logRef.id,
+                cohortId,
+                learnerId: lId,
+                sessionDate,
+                expectedDuration,
+                actualDuration,
+                compliancePct: pct,
+                status,
+                scans: scan,
+                source: "kiosk",
+                finalizedBy: "system-auto",
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true },
+            );
+          });
+
+          absentIds.forEach((lId) => {
+            const recRef = db
+              .collection("attendance_records")
+              .doc(`${cohortId}_${sessionDate}_${lId}`);
+
+            batch.set(
+              recRef,
+              {
+                attendanceLogId: logRef.id,
+                cohortId,
+                learnerId: lId,
+                sessionDate,
+                expectedDuration,
+                actualDuration: 0,
+                compliancePct: 0,
+                status: "Absent",
+                source: "kiosk",
+                finalizedBy: "system-auto",
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true },
+            );
+          });
+
+          batch.set(
+            logRef,
+            {
+              cohortId,
+              cohortName: cohortData?.name || "Bootcamp Cohort",
+              facilitatorId,
+              sessionDate,
+              sessionTitle: "On-Campus Kiosk Session",
+              expectedDuration,
+              totalEnrolled: enrolledLearnerIds.length,
+              totalPresent: presentCount,
+              totalPartial: partialCount,
+              totalAbsent:
+                absentIds.length +
+                (presentLearnerIds.length - presentCount - partialCount),
+              totalExempt: 0,
+              status: "completed",
+              source: "kiosk",
+              finalizedBy: "system-auto",
+              finalizedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+
+          totalBootcampClosed++;
+        } else {
+          // ── QCTO KIOSK FINALIZATION -> attendance ──
+          const attRef = db.collection("attendance").doc();
+          batch.set(attRef, {
+            cohortId,
+            cohortName: cohortData?.name || "Unknown Cohort",
+            facilitatorId,
+            date: sessionDate,
+            presentLearners: presentLearnerIds,
+            absentLearners: absentIds,
+            reasons: {},
+            proofs: {},
+            scans: scansMap,
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            finalizedBy: "system-auto",
+            method: "system_cron_job",
+          });
+
+          presentLearnerIds.forEach((id) => {
+            batch.update(db.collection("learners").doc(id), {
+              labHours: admin.firestore.FieldValue.increment(8),
+              professionalismStreak: admin.firestore.FieldValue.increment(1),
+            });
+          });
+
+          absentIds.forEach((id) => {
+            batch.update(db.collection("learners").doc(id), {
+              professionalismStreak: 0,
+              professionalismScore: admin.firestore.FieldValue.increment(-5),
+            });
+          });
+
+          totalQctoClosed++;
+        }
 
         liveScansSnap.docs.forEach((scanDoc) => batch.delete(scanDoc.ref));
-
-        presentLearnerIds.forEach((id: string) => {
-          const learnerRef = db.collection("learners").doc(id);
-          batch.update(learnerRef, {
-            labHours: admin.firestore.FieldValue.increment(8),
-            professionalismStreak: admin.firestore.FieldValue.increment(1),
-          });
-        });
-
-        absentIds.forEach((id: string) => {
-          const learnerRef = db.collection("learners").doc(id);
-          batch.update(learnerRef, {
-            professionalismStreak: 0,
-            professionalismScore: admin.firestore.FieldValue.increment(-5),
-          });
-        });
-
         batch.update(sessionDoc.ref, { status: "completed" });
         await batch.commit();
-
-        totalRegistersCreated++;
-        totalScansProcessed += liveScansSnap.size;
       }
+
+      // ══════════════════════════════════════════════════════════════════
+      // PASS 2: OPEN ONLINE / NON-KIOSK BOOTCAMP LOGS (attendance_logs)
+      // ══════════════════════════════════════════════════════════════════
+      const openBootcampLogsSnap = await db
+        .collection("attendance_logs")
+        .where("status", "in", ["active", "in_progress", "open"])
+        .get();
+
+      for (const logDoc of openBootcampLogsSnap.docs) {
+        const logData = logDoc.data();
+        const cohortId = logData.cohortId;
+        const sessionDate = (logData.sessionDate || logData.date || "").split(
+          "T",
+        )[0];
+        if (!cohortId || !sessionDate) continue;
+
+        const cohortSnap = await db.collection("cohorts").doc(cohortId).get();
+        const cohortData = cohortSnap.exists ? cohortSnap.data() : null;
+        const campusId = cohortData?.campusId;
+        const expectedDuration = Number(logData.expectedDuration || 120);
+
+        const enrollSnap = await db
+          .collection("enrollments")
+          .where("cohortId", "==", cohortId)
+          .get();
+
+        const enrolledIds = new Set<string>(cohortData?.learnerIds || []);
+        enrollSnap.docs.forEach((d) => {
+          const e = d.data();
+          const st = String(e.status || "").toLowerCase();
+          if (!st.includes("drop") && !st.includes("withdrawn")) {
+            const id = String(e.learnerId || e.idNumber || "").trim();
+            if (id) enrolledIds.add(id);
+          }
+        });
+
+        const recsSnap = await db
+          .collection("attendance_records")
+          .where("cohortId", "==", cohortId)
+          .where("sessionDate", "==", sessionDate)
+          .get();
+
+        const batch = db.batch();
+        const recordedIds = new Set<string>();
+        let presentCount = 0;
+        let partialCount = 0;
+        let absentCount = 0;
+        let exemptCount = 0;
+
+        recsSnap.docs.forEach((recDoc) => {
+          const rec = recDoc.data();
+          const lId = String(rec.learnerId || rec.idNumber || "").trim();
+          if (lId) recordedIds.add(lId);
+
+          let status = String(rec.status || "");
+          let actualDuration = Number(rec.actualDuration || 0);
+          const checkInMs =
+            getMs(rec.checkInTime) ||
+            getMs(rec.checkInAt) ||
+            getMs(rec.joinedAt);
+          const checkOutMs =
+            getMs(rec.checkOutTime) ||
+            getMs(rec.checkOutAt) ||
+            getMs(rec.leftAt);
+
+          if (checkInMs && !checkOutMs) {
+            const imputedOutMs = resolveFallbackCheckoutMs(checkInMs, campusId);
+            actualDuration = Math.max(
+              actualDuration,
+              Math.round((imputedOutMs - checkInMs) / 60000),
+            );
+            const pct =
+              expectedDuration > 0
+                ? (actualDuration / expectedDuration) * 100
+                : 100;
+            if (pct >= 80) status = "Present";
+            else if (pct > 20) status = "Partial";
+            else status = "Absent";
+
+            batch.update(recDoc.ref, {
+              checkOutTime: new Date(imputedOutMs).toISOString(),
+              checkOutAt: imputedOutMs,
+              actualDuration,
+              compliancePct: Math.min(100, Math.round(pct)),
+              status,
+              autoCheckedOut: true,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+
+          const norm = status.toLowerCase();
+          if (norm === "exempt") exemptCount++;
+          else if (norm === "present") presentCount++;
+          else if (norm === "partial") partialCount++;
+          else absentCount++;
+        });
+
+        enrolledIds.forEach((lId) => {
+          if (recordedIds.has(lId)) return;
+          batch.set(
+            db
+              .collection("attendance_records")
+              .doc(`${cohortId}_${sessionDate}_${lId}`),
+            {
+              attendanceLogId: logDoc.id,
+              cohortId,
+              learnerId: lId,
+              sessionDate,
+              expectedDuration,
+              actualDuration: 0,
+              status: "Absent",
+              compliancePct: 0,
+              finalizedBy: "system-auto",
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true },
+          );
+          absentCount++;
+        });
+
+        batch.update(logDoc.ref, {
+          status: "completed",
+          totalEnrolled: enrolledIds.size || recordedIds.size,
+          totalPresent: presentCount,
+          totalPartial: partialCount,
+          totalAbsent: absentCount,
+          totalExempt: exemptCount,
+          finalizedBy: "system-auto",
+          finalizedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        await batch.commit();
+        totalBootcampClosed++;
+      }
+
       logger.info(
-        `🏁 [autoFinalizeAttendance] COMPLETED. Created: ${totalRegistersCreated}`,
+        `🏁 [autoFinalizeAttendance] COMPLETED. QCTO: ${totalQctoClosed}, Bootcamp: ${totalBootcampClosed}`,
       );
     } catch (error: any) {
       logger.error(" CRITICAL ERROR in autoFinalizeAttendance:", error);
@@ -17592,5 +17862,338 @@ export const onCommunityMessageCreated = onDocumentCreated(
 
     await batch.commit();
     await Promise.all(pushPromises);
+  },
+);
+
+export const getServerTime = onCall(
+  {
+    region: "us-central1",
+    cors: true,
+    invoker: "public",
+  },
+  () => {
+    const nowMs = Date.now();
+    return {
+      serverTimeMs: nowMs,
+      iso: new Date(nowMs).toISOString(),
+    };
+  },
+);
+
+// ============================================================================
+// WORKPLACE LOGS: IN-APP (APPROVAL & REJECTION) + REMEDIAL EMAIL (REJECTION ONLY)
+// ============================================================================
+
+const stripHtmlForNotification = (html?: string | null): string => {
+  if (!html) return "";
+  return String(html)
+    .replace(/<[^>]*>/g, " ")
+    .replace(/ /gi, " ")
+    .replace(/&/gi, "&")
+    .replace(/</gi, "<")
+    .replace(/>/gi, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+};
+
+const sanitizeEmailRichHtml = (html?: string | null): string => {
+  if (!html) return "";
+  return String(html)
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+    .replace(/\son\w+="[^"]*"/gi, "")
+    .replace(/\son\w+='[^']*'/gi, "")
+    .trim();
+};
+
+export const onWorkplaceLogStatusChanged = onDocumentUpdated(
+  {
+    document: "workplace_logs/{logId}",
+    secrets: [mailgunSecret],
+  },
+  async (event) => {
+    const beforeData = event.data?.before.data();
+    const afterData = event.data?.after.data();
+    const logId = event.params.logId;
+
+    if (!beforeData || !afterData) return;
+
+    const prevStatus = String(beforeData.status || "")
+      .trim()
+      .toLowerCase();
+    const nextStatus = String(afterData.status || "")
+      .trim()
+      .toLowerCase();
+
+    // Only trigger when status transitions into "approved" or "rejected"
+    if (prevStatus === nextStatus) return;
+    if (nextStatus !== "approved" && nextStatus !== "rejected") return;
+
+    const isApproved = nextStatus === "approved";
+    const db = admin.firestore();
+
+    try {
+      const rawLearnerId = String(afterData.learnerId || "").trim();
+      const cleanIdNumber = rawLearnerId.includes("_")
+        ? rawLearnerId.split("_")[1]
+        : rawLearnerId;
+
+      // 1. Resolve Learner Profile (authUid, fullName, email)
+      let learnerDocData: any = null;
+      let resolvedAuthUid = String(afterData.authUid || "").trim();
+
+      if (rawLearnerId) {
+        const directSnap = await db
+          .collection("learners")
+          .doc(rawLearnerId)
+          .get();
+        if (directSnap.exists) {
+          learnerDocData = directSnap.data();
+        } else if (cleanIdNumber) {
+          const byIdSnap = await db
+            .collection("learners")
+            .where("idNumber", "==", cleanIdNumber)
+            .limit(1)
+            .get();
+          if (!byIdSnap.empty) {
+            learnerDocData = byIdSnap.docs[0].data();
+          }
+        }
+      }
+
+      if (!resolvedAuthUid && learnerDocData?.authUid) {
+        resolvedAuthUid = String(learnerDocData.authUid).trim();
+      }
+
+      let userDocData: any = null;
+      if (resolvedAuthUid) {
+        const uSnap = await db.collection("users").doc(resolvedAuthUid).get();
+        if (uSnap.exists) userDocData = uSnap.data();
+      }
+
+      const learnerName =
+        afterData.learnerName ||
+        learnerDocData?.fullName ||
+        userDocData?.fullName ||
+        "Learner";
+
+      // 2. Resolve Reviewing Mentor Display Name
+      const reviewerUid = String(
+        afterData.verifiedBy ||
+          afterData.verifiedMentorId ||
+          afterData.mentorId ||
+          "",
+      ).trim();
+
+      let mentorDisplayName = String(afterData.mentorName || "").trim();
+      if (!mentorDisplayName && reviewerUid) {
+        const mentorSnap = await db.collection("users").doc(reviewerUid).get();
+        if (mentorSnap.exists) {
+          mentorDisplayName =
+            mentorSnap.data()?.fullName || mentorSnap.data()?.name || "";
+        }
+      }
+      if (!mentorDisplayName) {
+        mentorDisplayName = "Your Workplace Mentor";
+      }
+
+      // 3. Format Log Metadata & Notes
+      const formattedDate = afterData.dateString
+        ? new Date(afterData.dateString).toLocaleDateString("en-ZA", {
+            timeZone: "Africa/Johannesburg",
+            weekday: "long",
+            day: "numeric",
+            month: "long",
+            year: "numeric",
+          })
+        : "your recent shift";
+
+      const hoursLogged = Number(afterData.totalHours || 0);
+      const shiftSummary =
+        afterData.startTime && afterData.endTime
+          ? `${afterData.startTime} – ${afterData.endTime} (${hoursLogged}h)`
+          : `${hoursLogged} hour(s)`;
+
+      const moduleName =
+        afterData.moduleName ||
+        afterData.workActivityLabel ||
+        "Workplace Experience Logbook";
+
+      const rawNoteHtml = isApproved
+        ? afterData.supervisorComment
+        : afterData.rejectionReason;
+      const plainNote = stripHtmlForNotification(rawNoteHtml);
+      const safeRichNoteHtml = sanitizeEmailRichHtml(rawNoteHtml);
+
+      // 4. IN-APP NOTIFICATION (Sent for BOTH Approved and Rejected)
+      const recipientTargetId = resolvedAuthUid || rawLearnerId;
+      const notifTitle = isApproved
+        ? "Workplace Logbook Approved"
+        : "Logbook Entry Rejected — Action Required";
+
+      const notifMessage = isApproved
+        ? `${mentorDisplayName} approved and signed your workplace logbook for ${formattedDate}.${
+            plainNote ? ` Note: "${plainNote.slice(0, 140)}"` : ""
+          }`
+        : `${mentorDisplayName} returned your workplace logbook for ${formattedDate} for remedial updates.${
+            plainNote ? ` Feedback: "${plainNote.slice(0, 140)}"` : ""
+          }`;
+
+      if (recipientTargetId) {
+        const batch = db.batch();
+        const notifRef = db.collection("notifications").doc();
+
+        const notifPayload = {
+          id: notifRef.id,
+          userId: recipientTargetId,
+          recipientId: recipientTargetId,
+          learnerId: cleanIdNumber || rawLearnerId,
+          type: isApproved
+            ? "workplace_log_approved"
+            : "workplace_log_rejected",
+          title: notifTitle,
+          message: notifMessage,
+          logId,
+          cohortId: afterData.cohortId || null,
+          route: "/portal?tab=attendance",
+          link: "/portal?tab=attendance",
+          read: false,
+          isRead: false,
+          createdAt: FieldValue.serverTimestamp(),
+          timestamp: FieldValue.serverTimestamp(),
+        };
+
+        batch.set(notifRef, notifPayload);
+
+        if (resolvedAuthUid) {
+          const userNotifRef = db
+            .collection("users")
+            .doc(resolvedAuthUid)
+            .collection("notifications")
+            .doc(notifRef.id);
+          batch.set(userNotifRef, notifPayload);
+        }
+
+        await batch.commit();
+        logger.info(
+          `[onWorkplaceLogStatusChanged] In-app notification created for ${recipientTargetId} (${nextStatus})`,
+        );
+      }
+
+      // 5. PUSH NOTIFICATION (Sent for BOTH Approved and Rejected)
+      if (resolvedAuthUid) {
+        const prefs = userDocData?.notificationPreferences || {};
+        if (prefs.masterPush !== false) {
+          const targetCondition = `'${resolvedAuthUid}_prod' in topics || '${resolvedAuthUid}_beta' in topics || '${resolvedAuthUid}_dev' in topics`;
+          await admin
+            .messaging()
+            .send({
+              condition: targetCondition,
+              notification: {
+                title: notifTitle,
+                body: notifMessage,
+              },
+              android: {
+                priority: "high",
+                notification: {
+                  sound: "default",
+                  channelId: "default",
+                },
+              },
+              apns: {
+                payload: {
+                  aps: { sound: "default", badge: 1 },
+                },
+                headers: { "apns-priority": "10" },
+              },
+              data: {
+                route: "/portal?tab=attendance",
+                type: isApproved
+                  ? "workplace_log_approved"
+                  : "workplace_log_rejected",
+                logId,
+              },
+            })
+            .catch((pushErr) =>
+              logger.warn(
+                `[onWorkplaceLogStatusChanged] Push skipped for ${resolvedAuthUid}:`,
+                pushErr?.message || pushErr,
+              ),
+            );
+        }
+      }
+
+      // 6. EMAIL NOTIFICATION (Sent ONLY on Rejection with Remedial Steps)
+      if (!isApproved) {
+        const resolvedEmail =
+          userDocData?.email ||
+          (await findLearnerEmail(db, rawLearnerId, {
+            ...learnerDocData,
+            ...afterData,
+          }));
+
+        const cleanEmail = resolvedEmail
+          ? String(resolvedEmail).trim().toLowerCase()
+          : "";
+
+        if (cleanEmail && isValidEmailFormat(cleanEmail)) {
+          const logbookPortalLink = `${APP_URL}/portal?tab=attendance`;
+
+          const emailParams: EmailTemplateParams = {
+            title: "Logbook Revision Required",
+            subtitle: `Action Required · ${formattedDate}`,
+            recipientName: learnerName,
+            bodyHtml: `
+              <p><strong>${mentorDisplayName}</strong> has reviewed your workplace logbook entry for <strong>${formattedDate}</strong> and returned it for remedial updates before it can be signed off.</p>
+              
+              <!-- MENTOR REJECTION REASON -->
+              <div style="background-color: #fef2f2; padding: 15px; border-radius: 6px; border: 1px solid #fecaca; border-left: 4px solid #dc2626; margin: 20px 0;">
+                  <p style="margin: 0 0 6px 0; color: #991b1b; font-size: 13px;"><strong>Log Date & Shift:</strong> ${formattedDate} (${shiftSummary})</p>
+                  <p style="margin: 0 0 8px 0; color: #991b1b; font-size: 13px;"><strong>Module / Activity:</strong> ${moduleName}</p>
+                  <p style="margin: 0 0 6px 0; color: #991b1b; font-size: 12px; font-weight: bold; text-transform: uppercase;">Supervisor Feedback & Reason for Return:</p>
+                  <div style="margin: 0; color: #7f1d1d; font-size: 13px; line-height: 1.55;">
+                    ${safeRichNoteHtml || "<i>No specific reason was recorded. Please contact your workplace mentor for clarification.</i>"}
+                  </div>
+              </div>
+
+              <!-- REMEDIAL STEPS TO UNDERTAKE -->
+              <div style="background-color: #fffbeb; padding: 15px; border-radius: 6px; border: 1px solid #fde68a; border-left: 4px solid #f59e0b; margin: 20px 0;">
+                  <p style="margin: 0 0 8px 0; color: #92400e; font-size: 13px;"><strong>Remedial Actions Required:</strong></p>
+                  <ol style="margin: 0; padding-left: 20px; color: #78350f; font-size: 13px; line-height: 1.65;">
+                      <li style="margin-bottom: 6px;">Open your <strong>Workplace Logbook</strong> in the Learner Portal and locate the returned entry for <strong>${formattedDate}</strong>.</li>
+                      <li style="margin-bottom: 6px;">Review your mentor's feedback above and revise your <strong>Tasks Performed</strong>, shift hours, or curriculum/skill alignment accordingly.</li>
+                      <li style="margin-bottom: 6px;">Upload or replace any missing <strong>Supporting Evidence / Portfolio Artifacts</strong> if requested by your supervisor.</li>
+                      <li>Save your updates and <strong>resubmit the logbook entry</strong> so your mentor can complete verification and sign-off.</li>
+                  </ol>
+              </div>
+
+              <p>Please complete these remedial updates promptly so your verified workplace hours remain up to date.</p>
+            `,
+            ctaText: "Revise & Resubmit Logbook",
+            ctaLink: logbookPortalLink,
+            showStepIndicator: false,
+          };
+
+          await sendMailgunEmail({
+            to: cleanEmail,
+            subject: `Action Required: Workplace Logbook Returned for Revision (${formattedDate})`,
+            text: buildMlabEmailPlainText(emailParams),
+            html: buildMlabEmailHtml(emailParams),
+          });
+
+          logger.info(
+            `[onWorkplaceLogStatusChanged] Rejection remedial email dispatched to ${cleanEmail} for log ${logId}`,
+          );
+        } else {
+          logger.warn(
+            `[onWorkplaceLogStatusChanged] No valid email found for learner ${rawLearnerId} on rejected log ${logId}`,
+          );
+        }
+      }
+    } catch (error) {
+      logger.error(
+        `[onWorkplaceLogStatusChanged] Failed processing notifications for log ${logId}:`,
+        error,
+      );
+    }
   },
 );

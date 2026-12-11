@@ -57,6 +57,16 @@ interface CourseStoreState {
   recomputeCourses: () => void;
 }
 
+const EXCLUDED_RUN_STATUSES = new Set([
+  "paused",
+  "draft",
+  "archived",
+  "cancelled",
+]);
+
+const safeArray = <T>(val: unknown, fallback: T[] = []): T[] =>
+  Array.isArray(val) ? (val as T[]) : fallback;
+
 export const useCourseStore = create<CourseStoreState>((set, get) => ({
   containersMap: {},
   cohortRuns: [],
@@ -90,12 +100,10 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
 
     const computedCourses: CoursePackage[] = cohortRuns
       .filter((runData) => {
-        const rawStatus = String(
-          runData.status || runData.runStatus || "",
-        ).toLowerCase();
-        return !["paused", "draft", "archived", "cancelled"].includes(
-          rawStatus,
-        );
+        const rawStatus = String(runData.status || runData.runStatus || "")
+          .toLowerCase()
+          .trim();
+        return !EXCLUDED_RUN_STATUSES.has(rawStatus);
       })
       .map((runData) => {
         const runId = runData.id;
@@ -159,7 +167,7 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
           containerData.title ||
           "Untitled Cohort Run";
 
-        // EXTRACT NESTED TIMBOUNDCONFIG DATES AND PACING
+        // EXTRACT NESTED TIMEBOUNDCONFIG DATES AND PACING
         const timeConfig =
           runData.timeBoundConfig ||
           containerData.checkpointMetadata?.defaultTimeBoundConfig ||
@@ -191,7 +199,7 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
 
         const isTimeBound =
           timeConfig.isTimeBound !== undefined
-            ? timeConfig.isTimeBound
+            ? Boolean(timeConfig.isTimeBound)
             : startDate || endDate
               ? true
               : false;
@@ -276,7 +284,7 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
         const estimatedTotalHours =
           Math.round((contentHours + courseworkHours) * 10) / 10;
 
-        let isEvergreen = !isTimeBound;
+        const isEvergreen = !isTimeBound;
         let cohortDurationLabel = "1 Week";
 
         // ACCURATE POSITIVE WEEK CALCULATION
@@ -302,6 +310,70 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
         const isBookmarked =
           savedCourseIds.has(runId) || savedCourseIds.has(containerId);
 
+        const rawCohortIds = safeArray<string>(runData.cohortIds);
+        const targetCohortIds: string[] =
+          rawCohortIds.length > 0
+            ? rawCohortIds
+            : typeof runData.cohortId === "string" && runData.cohortId
+              ? [runData.cohortId]
+              : [];
+
+        const resolvedTags = safeArray<string>(
+          runData.tags,
+          safeArray<string>(
+            containerData.tags,
+            safeArray<string>(containerData.checkpointMetadata?.courseTags),
+          ),
+        );
+
+        const resolvedOutcomes = safeArray<string>(
+          runData.learningOutcomes,
+          safeArray<string>(
+            containerData.learningOutcomes,
+            safeArray<string>(
+              containerData.checkpointMetadata?.learningOutcomes,
+            ),
+          ),
+        );
+
+        const resolvedPrerequisites = safeArray<string>(
+          runData.prerequisites,
+          safeArray<string>(
+            containerData.prerequisites,
+            safeArray<string>(containerData.checkpointMetadata?.prerequisites),
+          ),
+        );
+
+        const resolvedAudience = safeArray<string>(
+          runData.targetAudience,
+          safeArray<string>(
+            containerData.targetAudience,
+            safeArray<string>(containerData.checkpointMetadata?.targetAudience),
+          ),
+        );
+
+        const resolvedInstructors = safeArray(
+          runData.instructors,
+          safeArray(
+            containerData.instructors,
+            safeArray(containerData.checkpointMetadata?.instructors, [
+              {
+                name: "mLab Facilitator",
+                role: "Lead Facilitator",
+                avatarUrl: "",
+              },
+            ]),
+          ),
+        );
+
+        const resolvedAttachments = safeArray(
+          runData.attachments,
+          safeArray(
+            containerData.attachments,
+            safeArray(containerData.checkpointMetadata?.attachments),
+          ),
+        );
+
         return {
           id: containerId,
           title: timelineBlueprintName,
@@ -312,6 +384,7 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
             containerData.checkpointMetadata?.courseDescription ||
             "",
           framework:
+            runData.framework ||
             containerData.framework ||
             (containerData.checkpointMetadata?.secamStructure
               ? "secam"
@@ -326,11 +399,7 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
             containerData.level ||
             containerData.checkpointMetadata?.courseLevel ||
             "beginner",
-          tags:
-            runData.tags ||
-            containerData.tags ||
-            containerData.checkpointMetadata?.courseTags ||
-            [],
+          tags: resolvedTags,
 
           contentHours,
           courseworkHours,
@@ -338,15 +407,20 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
 
           cohortRunId: runId,
           cohortRunName: runData.name || runData.cohortName || null,
+          cohortId: runData.cohortId || targetCohortIds[0] || undefined,
+          cohortIds: targetCohortIds,
           runStatus,
           startDate,
           endDate,
           pacingModel,
           timeBoundConfig: timeConfig,
-          pacingScheduleBreakdown:
-            runData.pacingScheduleBreakdown ||
-            containerData.checkpointMetadata?.pacingScheduleBreakdown ||
-            [],
+          generatedSchedule: safeArray(runData.generatedSchedule),
+          pacingScheduleBreakdown: safeArray(
+            runData.pacingScheduleBreakdown,
+            safeArray(
+              containerData.checkpointMetadata?.pacingScheduleBreakdown,
+            ),
+          ),
           applicationStartDate,
           applicationEndDate,
           openingDateLabel: openingDateLabel || "01 Oct 2026",
@@ -390,40 +464,14 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
             runData.isCertificateAwarded ??
             containerData.isCertificateAwarded ??
             true,
-          instructors: runData.instructors ||
-            containerData.instructors ||
-            containerData.checkpointMetadata?.instructors || [
-              {
-                name: "mLab Facilitator",
-                role: "Lead Facilitator",
-                avatarUrl: "",
-              },
-            ],
-          attachments:
-            runData.attachments ||
-            containerData.attachments ||
-            containerData.checkpointMetadata?.attachments ||
-            [],
-          whatYouWillLearn:
-            runData.learningOutcomes ||
-            containerData.learningOutcomes ||
-            containerData.checkpointMetadata?.learningOutcomes ||
-            [],
-          prerequisites:
-            runData.prerequisites ||
-            containerData.prerequisites ||
-            containerData.checkpointMetadata?.prerequisites ||
-            [],
-          requirements:
-            runData.prerequisites ||
-            containerData.prerequisites ||
-            containerData.checkpointMetadata?.prerequisites ||
-            [],
-          targetAudience:
-            runData.targetAudience ||
-            containerData.targetAudience ||
-            containerData.checkpointMetadata?.targetAudience ||
-            [],
+          instructors: resolvedInstructors,
+          attachments: resolvedAttachments,
+          whatYouWillLearn: resolvedOutcomes,
+          prerequisites: resolvedPrerequisites,
+          requirements: resolvedPrerequisites,
+          targetAudience: resolvedAudience,
+          contentVersion:
+            runData.contentVersion || containerData.currentVersion || undefined,
         } as unknown as CoursePackage;
       });
 
@@ -452,7 +500,7 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
       },
     );
 
-    // 2. Subscribe to Cohort Runs (exclude paused/draft/archived runs from learner view)
+    // 2. Subscribe to Cohort Runs (must match firestore.rules `not-in` constraint)
     const unsubRuns = onSnapshot(
       query(
         collection(db, "cohort_runs"),
@@ -465,8 +513,10 @@ export const useCourseStore = create<CourseStoreState>((set, get) => ({
             ...docSnap.data(),
           }))
           .filter((r: any) => {
-            const st = String(r.status || r.runStatus || "").toLowerCase();
-            return !["paused", "draft", "archived", "cancelled"].includes(st);
+            const st = String(r.status || r.runStatus || "")
+              .toLowerCase()
+              .trim();
+            return !EXCLUDED_RUN_STATUSES.has(st);
           });
         set({ cohortRuns: runs });
         get().recomputeCourses();

@@ -1,7 +1,17 @@
 // src/pages/KioskPage/KioskPage.tsx
 
 import React, { useEffect, useRef, useState } from 'react';
-import { collection, query, where, getDocs, doc, getDoc, onSnapshot } from 'firebase/firestore';
+import {
+    collection,
+    query,
+    where,
+    getDocs,
+    doc,
+    getDoc,
+    onSnapshot,
+    addDoc,
+    serverTimestamp
+} from 'firebase/firestore';
 import { QRCodeSVG } from 'qrcode.react';
 import { db } from '../../lib/firebase';
 import { ShieldAlert, Home, Coffee, Info, Loader2, Calendar, CheckCircle } from 'lucide-react';
@@ -19,6 +29,7 @@ interface KioskSession {
     pin: string;
     facilitatorId: string;
     date: string;
+    isBootcamp?: boolean;
 }
 
 // ─── Animations Injection ────────────────────────────────────────────────────
@@ -131,7 +142,6 @@ function GatekeeperView({ onSuccess, bypassClosure, holidays }: { onSuccess: (se
         setLoading(true);
         setError(null);
         try {
-            // Fetch the session strictly by PIN and Active Status
             const q = query(
                 collection(db, 'kiosk_sessions'),
                 where('pin', '==', pin),
@@ -149,6 +159,13 @@ function GatekeeperView({ onSuccess, bypassClosure, holidays }: { onSuccess: (se
                 const cohortSnap = await getDoc(doc(db, 'cohorts', sessionData.cohortId));
                 const cohortData = cohortSnap.exists() ? cohortSnap.data() : {};
 
+                const isBootcamp = Boolean(
+                    sessionData.isBootcamp ||
+                    cohortData.isBootcamp ||
+                    cohortData.cohortType === 'bootcamp' ||
+                    cohortData.type === 'bootcamp'
+                );
+
                 // Verify Cohort-Specific Recess
                 const recess = (cohortData.recessPeriods || []).find((p: any) => moment().isBetween(p.start, p.end, 'day', '[]'));
 
@@ -158,10 +175,11 @@ function GatekeeperView({ onSuccess, bypassClosure, holidays }: { onSuccess: (se
                     onSuccess({
                         id: snap.docs[0].id,
                         cohortId: sessionData.cohortId,
-                        cohortName: sessionData.cohortName || 'CodeTribe Class',
+                        cohortName: cohortData.name || sessionData.cohortName || 'CodeTribe Class',
                         pin: sessionData.pin,
                         facilitatorId: sessionData.facilitatorId,
-                        date: sessionDateAssigned
+                        date: sessionDateAssigned,
+                        isBootcamp
                     });
                 }
             }
@@ -217,23 +235,23 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
     const [qrData, setQrData] = useState('');
     const [timer, setTimer] = useState(15);
     const [liveScans, setLiveScans] = useState<any[]>([]);
-
-    // 🚀 NEW: Track dropped learners securely
     const [droppedIds, setDroppedIds] = useState<Set<string>>(new Set());
+
+    const [resolvedIsBootcamp, setResolvedIsBootcamp] = useState<boolean>(Boolean(session.isBootcamp));
+    const [resolvedCohortName, setResolvedCohortName] = useState<string>(session.cohortName);
 
     const [isSessionClosed, setIsSessionClosed] = useState(false);
     const [verifyingStatus, setVerifyingStatus] = useState(true);
 
     const displayDate = moment(session.date).format("dddd, D MMMM YYYY");
 
-    // 1. THE KILL SWITCH: Monitor Session Status in Real-Time
+    // 1. THE KILL SWITCH & SESSION HYDRATION: Monitor Session Status in Real-Time
     useEffect(() => {
         let unsubscribe: () => void;
 
         const handleClosure = () => {
             setIsSessionClosed(true);
             setVerifyingStatus(false);
-            // STRIP URL PARAMS SO A REFRESH DOESN'T AUTO-LOGIN
             if (window.history.replaceState) {
                 const cleanUrl = window.location.protocol + "//" + window.location.host + window.location.pathname;
                 window.history.replaceState({ path: cleanUrl }, '', cleanUrl);
@@ -244,6 +262,8 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
             return onSnapshot(doc(db, 'kiosk_sessions', docId), (snap) => {
                 if (snap.exists()) {
                     const data = snap.data();
+                    if (typeof data.isBootcamp === 'boolean') setResolvedIsBootcamp(data.isBootcamp);
+                    if (data.cohortName) setResolvedCohortName(data.cohortName);
                     if (data.status === 'completed') {
                         handleClosure();
                     } else {
@@ -254,50 +274,77 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
             });
         };
 
-        if (session.id && session.id !== 'auto') {
-            unsubscribe = monitorStatus(session.id);
-        } else {
-            // Logic for 'auto' sessions (URL bypass)
+        const initSession = async () => {
+            const cohortSnap = await getDoc(doc(db, 'cohorts', session.cohortId));
+            const cohortData = cohortSnap.exists() ? cohortSnap.data() : {};
+            const isBc = Boolean(
+                session.isBootcamp ||
+                cohortData.isBootcamp ||
+                cohortData.cohortType === 'bootcamp' ||
+                cohortData.type === 'bootcamp'
+            );
+            const cName = cohortData.name || session.cohortName || 'CodeTribe Class';
+            setResolvedIsBootcamp(isBc);
+            setResolvedCohortName(cName);
+
+            if (session.id && session.id !== 'auto') {
+                unsubscribe = monitorStatus(session.id);
+                return;
+            }
+
+            // Direct launch (?auth=...): find or create today's kiosk_session so autoFinalizeAttendance closes it at 23:59
             const q = query(
                 collection(db, 'kiosk_sessions'),
                 where('cohortId', '==', session.cohortId),
                 where('date', '==', session.date)
             );
+            const snap = await getDocs(q);
 
-            getDocs(q).then(snap => {
-                if (!snap.empty) {
-                    const docId = snap.docs[0].id;
-                    const status = snap.docs[0].data().status;
-                    if (status === 'completed') {
-                        handleClosure();
-                    } else {
-                        unsubscribe = monitorStatus(docId);
-                    }
+            if (!snap.empty) {
+                const docId = snap.docs[0].id;
+                if (snap.docs[0].data().status === 'completed') {
+                    handleClosure();
                 } else {
-                    setVerifyingStatus(false);
+                    unsubscribe = monitorStatus(docId);
                 }
-            });
-        }
+            } else {
+                const newRef = await addDoc(collection(db, 'kiosk_sessions'), {
+                    pin: Math.floor(100000 + Math.random() * 900000).toString(),
+                    cohortId: session.cohortId,
+                    cohortName: cName,
+                    facilitatorId: session.facilitatorId,
+                    date: session.date,
+                    isBootcamp: isBc,
+                    status: 'active',
+                    createdAt: serverTimestamp()
+                });
+                unsubscribe = monitorStatus(newRef.id);
+            }
+        };
+
+        initSession().catch(() => setVerifyingStatus(false));
 
         return () => { if (unsubscribe) unsubscribe(); };
     }, [session]);
 
-    // 2. 🚀 DROPOUT LISTENER: Instantly fetch and monitor dropouts
+    // 2. DROPOUT LISTENER: Instantly fetch and monitor dropouts
     useEffect(() => {
         if (verifyingStatus || isSessionClosed) return;
 
-        // Monitor Enrollments
         const unsubEnrollments = onSnapshot(
             query(collection(db, 'enrollments'), where('cohortId', '==', session.cohortId)),
             snap => {
                 setDroppedIds(prev => {
                     const next = new Set(prev);
-                    snap.docs.forEach(doc => {
-                        const data = doc.data();
-                        if (data.status === 'dropped' && data.learnerId) {
-                            next.add(data.learnerId);
-                        } else if (data.learnerId) {
-                            next.delete(data.learnerId);
+                    snap.docs.forEach(docSnap => {
+                        const data = docSnap.data();
+                        const st = String(data.status || '').toLowerCase();
+                        if (st === 'dropped' || st === 'withdrawn') {
+                            if (data.learnerId) next.add(data.learnerId);
+                            if (data.idNumber) next.add(data.idNumber);
+                        } else {
+                            if (data.learnerId) next.delete(data.learnerId);
+                            if (data.idNumber) next.delete(data.idNumber);
                         }
                     });
                     return next;
@@ -305,19 +352,20 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
             }
         );
 
-        // Monitor Base Learners (Fallback Safety)
         const unsubLearners = onSnapshot(
             query(collection(db, 'learners'), where('cohortId', '==', session.cohortId)),
             snap => {
                 setDroppedIds(prev => {
                     const next = new Set(prev);
-                    snap.docs.forEach(doc => {
-                        const data = doc.data();
-                        if (data.status === 'dropped') {
-                            next.add(doc.id);
-                            if (data.idNumber) next.add(data.idNumber); // Catch ID Numbers too
+                    snap.docs.forEach(docSnap => {
+                        const data = docSnap.data();
+                        const st = String(data.status || '').toLowerCase();
+                        if (st === 'dropped' || st === 'withdrawn') {
+                            next.add(docSnap.id);
+                            if (data.idNumber) next.add(data.idNumber);
                         } else {
-                            next.delete(doc.id);
+                            next.delete(docSnap.id);
+                            if (data.idNumber) next.delete(data.idNumber);
                         }
                     });
                     return next;
@@ -331,7 +379,7 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
         };
     }, [session.cohortId, verifyingStatus, isSessionClosed]);
 
-    // 3. 🕒 QR GENERATOR: Only refreshes if status is verified as OPEN
+    // 3. QR GENERATOR: Only refreshes if status is verified as OPEN
     useEffect(() => {
         if (verifyingStatus || isSessionClosed) return;
 
@@ -339,6 +387,7 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
             const params = new URLSearchParams({
                 c: session.cohortId,
                 f: session.facilitatorId,
+                m: resolvedIsBootcamp ? 'bootcamp' : 'qcto',
                 t: Date.now().toString()
             });
             const APP_URL = 'https://mlabassessmentcenter.web.app';
@@ -352,9 +401,9 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
         }, 1000);
 
         return () => clearInterval(iv);
-    }, [session, isSessionClosed, verifyingStatus]);
+    }, [session, isSessionClosed, verifyingStatus, resolvedIsBootcamp]);
 
-    // 4. 👥 LIVE BOARD: Stream incoming scans
+    // 4. LIVE BOARD: Stream incoming scans
     useEffect(() => {
         if (verifyingStatus || isSessionClosed) return;
 
@@ -380,10 +429,9 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
         });
     }, [session, verifyingStatus, isSessionClosed]);
 
-    // 🚀 FILTER SCANS: Ensure dropped learners never appear on the board
     const activeScans = liveScans.filter(s => !droppedIds.has(s.learnerId));
 
-    // ─── RENDER A: INITIAL STATUS VERIFICATION (The "Stall") ───
+    // ─── RENDER A: INITIAL STATUS VERIFICATION ───
     if (verifyingStatus) {
         return (
             <div style={{ flex: 1, display: 'flex', position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, background: MIDNIGHT, minHeight: '100vh', alignItems: 'center', justifyContent: 'center' }}>
@@ -392,7 +440,7 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
         );
     }
 
-    // ─── RENDER B: SESSION CONCLUDED STATE (Terminal State) ───
+    // ─── RENDER B: SESSION CONCLUDED STATE ───
     if (isSessionClosed) {
         return (
             <div style={{
@@ -430,7 +478,10 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
                     <img src={mLogo} alt="Logo" height={40} />
                     <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 4 }}>
                         <div style={{ fontSize: 11, fontWeight: 500, color: '#fff', letterSpacing: '0.15em', textTransform: 'uppercase' }}>
-                            {session.cohortName}
+                            {resolvedCohortName}
+                        </div>
+                        <div style={{ fontSize: 10, fontWeight: 700, color: resolvedIsBootcamp ? '#38bdf8' : GREEN, background: 'rgba(255,255,255,0.08)', padding: '2px 8px', borderRadius: 4, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+                            {resolvedIsBootcamp ? 'Bootcamp' : 'QCTO'}
                         </div>
                         <div style={{ fontSize: 10, fontWeight: 400, color: 'rgba(255,255,255,0.4)', background: 'rgba(255,255,255,0.1)', padding: '2px 8px', borderRadius: 4 }}>
                             {displayDate}
@@ -466,14 +517,12 @@ function ActiveKioskView({ session }: { session: KioskSession }) {
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.4)" strokeWidth="1.8" strokeLinecap="round"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75" /></svg>
                         <span style={{ fontFamily: 'system-ui', fontSize: 11, fontWeight: 600, color: 'rgba(255,255,255,0.45)', letterSpacing: '0.16em', textTransform: 'uppercase', flex: 1 }}>Live Timesheet Board</span>
 
-                        {/* 🚀 Updated counter to use activeScans */}
                         <span style={{ fontFamily: 'system-ui', fontSize: 12, fontWeight: 700, color: GREEN, background: 'rgba(148,199,61,0.14)', border: '1px solid rgba(148,199,61,0.25)', borderRadius: 10, padding: '2px 10px' }}>
                             {activeScans.length} Check-ins
                         </span>
                     </div>
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, overflowY: 'auto', flex: 1, paddingRight: 4 }}>
-                        {/* 🚀 Updated list to use activeScans */}
                         {activeScans.length === 0 ? (
                             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', flex: 1, opacity: .3, gap: 10 }}>
                                 <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="1.4" strokeLinecap="round"><rect x="2" y="3" width="20" height="14" rx="3" /><path d="M8 21h8M12 17v4" /></svg>
@@ -530,7 +579,9 @@ export const KioskPage: React.FC = () => {
                         facilitatorId: decoded.fid,
                         date: moment().format('YYYY-MM-DD')
                     });
-                } catch (e) { console.error("Auth error"); }
+                } catch (e) {
+                    console.error("Auth error");
+                }
             }
 
             const currentYear = new Date().getFullYear();

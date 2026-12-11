@@ -1,7 +1,11 @@
 // src/pages/AdminDashboard/ContentAuthoring/LessonAnalytics/LessonAnalyticsView.tsx
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
-import { ArrowLeft, ChevronLeft, ChevronRight, MailCheck, Search, X, AlertTriangle, Clock, MessageSquare, HelpCircle, Award, CheckCircle2 } from 'lucide-react';
+import {
+    ArrowLeft, ChevronLeft, ChevronRight, MailCheck, Search, X,
+    MessageSquare, Award, PlayCircle, Tv, Users, Layers, Clock
+} from 'lucide-react';
 import { db } from '../../../../lib/firebase';
 import { useToast } from '../../../../components/common/Toast/Toast';
 import { useStore } from '../../../../store/useStore';
@@ -15,7 +19,7 @@ import { assessRisk, attemptNeedsReview, buildSteps, checkTypeLabel, inScope, is
 import { DiscussionPanel } from './DiscussionPanel';
 import { LearnerDrawer } from './LearnerDrawer';
 
-import './LessonAnalytics.css';
+import '../ContentAuthoring.css';
 import type { QuizAttemptDoc } from '../../../LearnerPortal/LearnerContentHub/types';
 
 type Unit = LearningUnit | ExtendedLearningUnit;
@@ -85,6 +89,38 @@ const getAssessmentMeta = (u?: Unit | null) => {
     return { title: 'Formal Assessment', badge: 'Official' };
 };
 
+/* ── Exact Stat Card matching ContentAuthoring.tsx ── */
+const Skel: React.FC<{ w?: number | string; h?: number | string; style?: React.CSSProperties }> = ({ w = '100%', h = 12, style }) => (
+    <div className="skeleton-box" style={{ width: w, height: h, ...style }} />
+);
+
+const Stat: React.FC<{
+    icon: React.ReactNode;
+    label: string;
+    value: React.ReactNode;
+    hint: string;
+    loading?: boolean;
+    active?: boolean;
+    onClick?: () => void;
+}> = ({ icon, label, value, hint, loading, active, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`ca-stat ${onClick ? 'is-link' : ''} ${active ? 'is-active' : ''}`}
+            aria-pressed={onClick ? !!active : undefined}
+        >
+            <span className="ca-stat__icon">{icon}</span>
+            <span className="ca-stat__body">
+                <span className="ca-stat__label">{label}</span>
+                {loading ? <Skel w={52} h={24} style={{ margin: '4px 0' }} /> : <span className="ca-stat__value">{value}</span>}
+                <span className="ca-stat__hint">{hint}</span>
+            </span>
+        </Tag>
+    );
+};
+
 export const LessonAnalyticsView: React.FC<Props> = ({
     containerId, unit, allUnits, onSelectUnit, cohorts, initialCohortId, onBack
 }) => {
@@ -124,7 +160,10 @@ export const LessonAnalyticsView: React.FC<Props> = ({
     }, [unit.id]);
 
     useEffect(() => {
-        if (!containerId) return;
+        if (!containerId || containerId === 'all') {
+            setAvailableRuns([]);
+            return;
+        }
         const q = query(collection(db, 'cohort_runs'), where('containerId', '==', containerId));
         const unsub = onSnapshot(q, snap =>
             setAvailableRuns(snap.docs.map(d => ({ id: d.id, ...d.data() }) as CohortRun))
@@ -137,30 +176,35 @@ export const LessonAnalyticsView: React.FC<Props> = ({
         () => [...allUnits].sort((a, b) => (Number(a.orderIndex) || 0) - (Number(b.orderIndex) || 0)),
         [allUnits]
     );
-    const unitIds = useMemo(() => sortedUnits.map(u => u.id), [sortedUnits]);
+    const activeUnitKey = useMemo(() => (unit.id ? [unit.id] : []), [unit.id]);
     const unitIdx = sortedUnits.findIndex(u => u.id === unit.id);
 
-    const linkedAssessmentIds = useMemo(() => {
-        const ids = new Set<string>();
-        sortedUnits.forEach(u => {
-            const aid = getUnitLinkedAssessmentId(u);
-            if (aid) ids.add(aid);
-        });
-        return Array.from(ids);
-    }, [sortedUnits]);
+    const activeLinkedAssessmentIds = useMemo(() => {
+        const aid = getUnitLinkedAssessmentId(unit);
+        return aid ? [aid] : [];
+    }, [unit]);
 
     const targetKeys = useMemo(() => {
         if (selectedRunId !== 'all') return [selectedRunId];
-        return Array.from(new Set([containerId, ...availableRuns.map(r => r.id)]));
+        return Array.from(new Set([containerId, ...availableRuns.map(r => r.id)].filter(k => k && k !== 'all')));
     }, [selectedRunId, availableRuns, containerId]);
 
-    // ── Data Subscriptions ──────────────────────────────────────────────────
-    const { data: progressDocs, loading: progLoading } = useChunkedQuery<ProgressDoc>('learner_content_progress', 'containerId', targetKeys);
+    // ── Scoped Data Subscriptions (active lesson + active container only) ───
+    const { data: unitProgressDocs, loading: progLoading } = useChunkedQuery<ProgressDoc>('learner_content_progress', 'unitId', activeUnitKey);
     const { data: enrollments, loading: enrLoading } = useChunkedQuery<EnrollmentDoc>('enrollments', 'containerId', targetKeys);
-    const { data: rawAttempts } = useChunkedQuery<QuizAttemptDoc>('learner_quiz_attempts', 'unitId', unitIds);
-    const { data: rawSubmissions } = useChunkedQuery<any>('learner_submissions', 'assessmentId', linkedAssessmentIds);
-    const { data: rawComments } = useChunkedQuery<LessonComment>('lessonComments', 'unitId', unitIds);
-    const { data: rawQuestions } = useChunkedQuery<LessonQuestion>('lessonQuestions', 'unitId', unitIds);
+    const { data: rawAttempts } = useChunkedQuery<QuizAttemptDoc>('learner_quiz_attempts', 'unitId', activeUnitKey);
+    const { data: rawSubmissions } = useChunkedQuery<any>('learner_submissions', 'assessmentId', activeLinkedAssessmentIds);
+    const { data: rawComments } = useChunkedQuery<LessonComment>('lessonComments', 'unitId', activeUnitKey);
+    const { data: rawQuestions } = useChunkedQuery<LessonQuestion>('lessonQuestions', 'unitId', activeUnitKey);
+
+    // Full-package progress is fetched ONLY when a learner drawer is opened
+    const drawerTargetKeys = useMemo(() => (drawerId ? targetKeys : []), [drawerId, targetKeys]);
+    const { data: drawerProgressDocs } = useChunkedQuery<ProgressDoc>('learner_content_progress', 'containerId', drawerTargetKeys);
+
+    const progressDocs = useMemo(
+        () => unitProgressDocs.filter(p => !p.containerId || targetKeys.includes(p.containerId)),
+        [unitProgressDocs, targetKeys]
+    );
 
     const attempts = useMemo(
         () => rawAttempts.filter(a => !a.containerId || targetKeys.includes(a.containerId)),
@@ -202,18 +246,15 @@ export const LessonAnalyticsView: React.FC<Props> = ({
             const userProgDocs = progressDocs.filter(p => isMine(p.userId) && p.unitId === unit.id);
             const best = mergeProgress(userProgDocs);
 
-            // 1. Quiz attempts for this unit
             const quizHistory = attempts
                 .filter(a => isMine(a.userId) && a.unitId === unit.id)
                 .sort((a, b) => (a.attemptNumber || 0) - (b.attemptNumber || 0));
 
-            // 2. Exam submissions for this unit
             const examSubmissions = submissions.filter(s =>
                 isMine(s.authUid || s.userId) &&
                 (s.unitId === unit.id || (activeLinkedAssessmentId && s.assessmentId === activeLinkedAssessmentId))
             );
 
-            // Map exam submissions
             const examAttemptsMapped: QuizAttemptDoc[] = examSubmissions.map(s => {
                 const status = String(s.status || '').toLowerCase();
                 const comp = String(s.competency || '').toLowerCase();
@@ -238,13 +279,11 @@ export const LessonAnalyticsView: React.FC<Props> = ({
                 } as any;
             });
 
-            // Extract exact exam meta for the table row
             const latestExamSub = examSubmissions.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())[0];
             const examStatus = latestExamSub ? String(latestExamSub.status || 'draft').toLowerCase() : null;
             const examCompetency = latestExamSub ? String(latestExamSub.competency || '').toUpperCase() : null;
             const examSubmissionId = latestExamSub ? latestExamSub.id : null;
 
-            // Individual Task Pass/Awaiting States
             const quizPassed = !hasQuiz || quizHistory.some(a => a.passed === true) || Boolean(best?.passed);
             const examPassed = !hasExam || examAttemptsMapped.some(a => a.passed === true);
 
@@ -254,7 +293,6 @@ export const LessonAnalyticsView: React.FC<Props> = ({
             const passed = (quizPassed && examPassed) && (hasQuiz || hasExam ? (quizHistory.length > 0 || examAttemptsMapped.length > 0) : true);
             const awaitingReview = quizAwaiting || examAwaiting;
 
-            // Combined attempt history
             const history = [...quizHistory, ...examAttemptsMapped].sort((a, b) => {
                 const timeA = toDate(a.attemptedAt)?.getTime() || 0;
                 const timeB = toDate(b.attemptedAt)?.getTime() || 0;
@@ -315,7 +353,7 @@ export const LessonAnalyticsView: React.FC<Props> = ({
                 lastActivity: lastTimes.length ? new Date(Math.max(...lastTimes.map(d => d.getTime()))) : null
             };
         });
-    }, [enrollments, progressDocs, attempts, submissions, comments, questions, learners, cohorts, unit, activeLinkedAssessmentId, hasQuiz, hasExam, targetKeys]);
+    }, [enrollments, progressDocs, attempts, submissions, comments, questions, learners, cohorts, unit, activeLinkedAssessmentId, hasQuiz, hasExam]);
 
     const rows = useMemo(
         () => baseRows.map(r => (r.learnerId in blockedOverride ? { ...r, isBlockedFromForum: blockedOverride[r.learnerId] } : r)),
@@ -329,13 +367,11 @@ export const LessonAnalyticsView: React.FC<Props> = ({
         const stopped = rows.filter(r => r.started && !r.completed).length;
         const avgWatch = rows.length ? Math.round(rows.reduce((s, r) => s + r.watchPct, 0) / rows.length) : 0;
 
-        // Quiz Metrics
         const quizAttempted = rows.filter(r => r.quizAttempted).length;
         const quizPassed = rows.filter(r => r.quizPassed).length;
         const quizAwaiting = rows.filter(r => r.quizAwaiting).length;
         const quizFailing = rows.filter(r => r.quizAttempted && !r.quizPassed && !r.quizAwaiting).length;
 
-        // Exam Metrics
         const examSubmitted = rows.filter(r => r.examSubmitted).length;
         const examCompetent = rows.filter(r => r.examPassed).length;
         const examAwaiting = rows.filter(r => r.examAwaiting).length;
@@ -353,7 +389,8 @@ export const LessonAnalyticsView: React.FC<Props> = ({
     const counts = useMemo(() => ({
         high: rows.filter(r => r.risk === 'high_risk').length,
         moderate: rows.filter(r => r.risk === 'moderate_risk').length,
-        onTrack: rows.filter(r => r.risk === 'on_track').length
+        onTrack: rows.filter(r => r.risk === 'on_track').length,
+        awaiting: rows.filter(r => r.awaitingReview).length
     }), [rows]);
 
     // ── Filter + sort ───────────────────────────────────────────────────────
@@ -481,14 +518,15 @@ export const LessonAnalyticsView: React.FC<Props> = ({
                 : stage === 'quiz' ? 'Showing learners who have attempted the quiz.'
                     : '';
 
+    const isLoading = progLoading || enrLoading;
     const isWatchActive = stage === 'watch';
     const isQuizActive = stage === 'quiz' && activeTaskId === 'quiz';
     const isExamActive = stage === 'quiz' && activeTaskId === 'exam';
     const isDiscActive = stage === 'discussion';
 
     return (
-        <div className="la-view">
-            {statusModal.isOpen && (
+        <div className="ca-page mlab-staff">
+            {statusModal.isOpen && createPortal(
                 <StatusModal
                     type={statusModal.type}
                     title={statusModal.title}
@@ -500,480 +538,340 @@ export const LessonAnalyticsView: React.FC<Props> = ({
                         else setStatusModal(prev => ({ ...prev, isOpen: false }));
                     }}
                     onCancel={() => setStatusModal(prev => ({ ...prev, isOpen: false }))}
-                />
+                />,
+                document.body
             )}
 
-            {/* HEADER: breadcrumb + lesson stepper + primary action */}
-            <header className="la-header">
-                <nav className="la-crumbs" aria-label="Breadcrumb">
-                    <button type="button" className="la-link" onClick={onBack}><ArrowLeft size={14} /> Package overview</button>
-                    <ChevronRight size={14} className="la-crumbs__sep" />
-                    <select className="la-select" aria-label="Delivery intake" value={selectedRunId} onChange={e => setSelectedRunId(e.target.value)}>
-                        <option value="all">All intakes</option>
-                        {availableRuns.map(run => (
-                            <option key={run.id} value={run.id}>{run.cohortName || run.name || run.id}</option>
-                        ))}
-                    </select>
-                    <ChevronRight size={14} className="la-crumbs__sep" />
-                    <button type="button" className="la-icon-btn" disabled={unitIdx <= 0} onClick={() => onSelectUnit(sortedUnits[unitIdx - 1])} aria-label="Previous lesson">
-                        <ChevronLeft size={16} />
-                    </button>
-                    <select className="la-select la-select--lesson" aria-label="Lesson" value={unit.id} onChange={e => onSelectUnit(sortedUnits.find(u => u.id === e.target.value) ?? null)}>
-                        {sortedUnits.map((u, i) => (
-                            <option key={u.id} value={u.id}>{i + 1}. {u.title || 'Untitled lesson'}</option>
-                        ))}
-                    </select>
-                    <button type="button" className="la-icon-btn" disabled={unitIdx < 0 || unitIdx >= sortedUnits.length - 1} onClick={() => onSelectUnit(sortedUnits[unitIdx + 1])} aria-label="Next lesson">
-                        <ChevronRight size={16} />
-                    </button>
-                </nav>
-
-                <button type="button" className="la-btn la-btn--primary" onClick={handleNudge} disabled={isNudging || nudgeTargets.length === 0}>
-                    <MailCheck size={14} />
-                    {isNudging ? 'Sending…' : selectedIds.size > 0 ? `Nudge ${nudgeTargets.length} selected` : `Nudge ${nudgeTargets.length} at risk`}
-                </button>
-            </header>
-
-            <div className="la-titleblock">
-                <h1 className="la-title">{unit.title || 'Untitled lesson'}</h1>
-                <p className="la-meta">
-                    {rows.length} {rows.length === 1 ? 'learner' : 'learners'} in {intakeLabel}. {unit.estimatedMinutes || 15} minute lesson. Check: {checkLabel}.
-                </p>
-            </div>
-
-            {/* FLOW STRIP: Accommodates both Quiz & Formal Exam Tasks dynamically */}
-            <section aria-label="Lesson flow" style={{ display: 'flex', gap: '16px', alignItems: 'stretch', marginBottom: '24px', overflowX: 'auto' }}>
-
-                {/* 1. WATCH STAGE */}
-                <button
-                    type="button"
-                    onClick={() => toggleStage('watch')}
-                    aria-pressed={isWatchActive}
-                    style={{
-                        flex: 1,
-                        minWidth: '220px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        textAlign: 'left',
-                        background: 'var(--mlab-white, #ffffff)',
-                        border: isWatchActive ? '2px solid var(--mlab-green, #94c73d)' : '2px solid var(--mlab-blue, #073f4e)',
-                        padding: 0,
-                        cursor: 'pointer',
-                        outline: 'none',
-                        transition: 'transform 0.15s ease, box-shadow 0.15s ease',
-                        borderRadius: '0px'
-                    }}
-                    onMouseEnter={(e) => {
-                        e.currentTarget.style.transform = 'translateY(-2px)';
-                        e.currentTarget.style.boxShadow = '0 6px 12px rgba(0,0,0,0.08)';
-                    }}
-                    onMouseLeave={(e) => {
-                        e.currentTarget.style.transform = 'translateY(0)';
-                        e.currentTarget.style.boxShadow = 'none';
-                    }}
-                >
-                    <div style={{
-                        width: '100%',
-                        background: isWatchActive ? 'var(--mlab-green, #94c73d)' : 'var(--mlab-blue, #073f4e)',
-                        borderBottom: isWatchActive ? '3px solid #7aaa2e' : '3px solid var(--mlab-green, #94c73d)',
-                        padding: '10px 14px',
-                        minHeight: '42px',
-                        display: 'flex',
-                        alignItems: 'center'
-                    }}>
-                        <span style={{
-                            fontSize: '0.8rem',
-                            fontWeight: 700,
-                            color: isWatchActive ? 'var(--mlab-blue, #073f4e)' : 'var(--mlab-white, #ffffff)',
-                            fontFamily: 'var(--font-heading, "Oswald", sans-serif)',
-                            textTransform: 'uppercase',
-                            letterSpacing: '0.05em'
-                        }}>
-                            1. Watch Phase
-                        </span>
-                    </div>
-
-                    <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, width: '100%' }}>
-                        <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                            <span style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--mlab-blue, #073f4e)', fontFamily: 'var(--font-heading, "Oswald", sans-serif)', lineHeight: 1 }}>{metrics.finished}</span>
-                            <span style={{ fontSize: '0.75rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 600, textTransform: 'uppercase' }}>of {rows.length} finished</span>
-                        </div>
-                        <div style={{ width: '100%', marginTop: '4px' }}>
-                            <div style={{ height: '6px', background: 'var(--mlab-border, #dde4e8)', width: '100%', overflow: 'hidden' }}>
-                                <div style={{ width: `${metrics.avgWatch}%`, height: '100%', background: isWatchActive ? 'var(--mlab-green, #94c73d)' : 'var(--mlab-blue, #073f4e)' }} />
-                            </div>
+            {/* ── LAYER 1 · HERO (matching ContentAuthoring.tsx) ── */}
+            <header className="ca-hero">
+                <div className="ca-hero__top">
+                    <div className="ca-hero__left">
+                        <div className="ca-hero__icon"><PlayCircle size={28} /></div>
+                        <div>
+                            <span className="ca-hero__eyebrow">
+                                Lesson Analytics · Unit #{unit.orderIndex || (unitIdx + 1)} of {sortedUnits.length}
+                            </span>
+                            <h1 className="ca-hero__title">{unit.title || 'Untitled lesson'}</h1>
+                            <p className="ca-hero__sub">
+                                {rows.length} {rows.length === 1 ? 'learner' : 'learners'} in {intakeLabel} • {unit.estimatedMinutes || 15} min lesson • Verification: {checkLabel}
+                            </p>
                         </div>
                     </div>
 
-                    <div style={{
-                        width: '100%',
-                        background: isWatchActive ? '#f0fdf4' : 'var(--mlab-bg, #f0f4f6)',
-                        borderTop: isWatchActive ? '2px solid #bbf7d0' : '2px solid var(--mlab-border, #dde4e8)',
-                        padding: '12px 16px',
-                        marginTop: 'auto',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '6px'
-                    }}>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 600 }}>
-                            {metrics.started} started, {metrics.avgWatch}% watched
-                        </div>
-                        {metrics.stopped > 0 && (
-                            <div style={{ fontSize: '0.7rem', color: 'var(--mlab-red, #ef4444)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                <AlertTriangle size={12} /> {metrics.stopped} stopped partway
-                            </div>
-                        )}
-                    </div>
-                </button>
-
-                {/* TASK 2A: INTERACTIVE QUIZ CARD (IF PRESENT) */}
-                {hasQuiz && (
-                    <>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <ChevronRight size={20} style={{ color: 'var(--mlab-grey-lt, #9b9b9b)' }} aria-hidden />
-                        </div>
-
+                    <div className="ca-hero__actions">
+                        <button type="button" className="lfm-btn ca-btn-glass" onClick={onBack}>
+                            <ArrowLeft size={14} /> Package Overview
+                        </button>
                         <button
                             type="button"
-                            onClick={() => toggleStage('quiz', 'quiz')}
-                            aria-pressed={isQuizActive}
-                            style={{
-                                flex: 1,
-                                minWidth: '220px',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                textAlign: 'left',
-                                background: 'var(--mlab-white, #ffffff)',
-                                border: isQuizActive ? '2px solid var(--mlab-green, #94c73d)' : '2px solid var(--mlab-blue, #073f4e)',
-                                padding: 0,
-                                cursor: 'pointer',
-                                outline: 'none',
-                                transition: 'transform 0.15s ease, box-shadow 0.15s ease',
-                                borderRadius: '0px'
-                            }}
-                            onMouseEnter={(e) => {
-                                e.currentTarget.style.transform = 'translateY(-2px)';
-                                e.currentTarget.style.boxShadow = '0 6px 12px rgba(0,0,0,0.08)';
-                            }}
-                            onMouseLeave={(e) => {
-                                e.currentTarget.style.transform = 'translateY(0)';
-                                e.currentTarget.style.boxShadow = 'none';
-                            }}
+                            className="lfm-btn lfm-btn--green"
+                            onClick={handleNudge}
+                            disabled={isNudging || nudgeTargets.length === 0}
                         >
-                            <div style={{
-                                width: '100%',
-                                background: isQuizActive ? 'var(--mlab-green, #94c73d)' : 'var(--mlab-blue, #073f4e)',
-                                borderBottom: isQuizActive ? '3px solid #7aaa2e' : '3px solid var(--mlab-green, #94c73d)',
-                                padding: '10px 14px',
-                                minHeight: '42px',
-                                display: 'flex',
-                                alignItems: 'center'
-                            }}>
-                                <span style={{
-                                    fontSize: '0.8rem',
-                                    fontWeight: 700,
-                                    color: isQuizActive ? 'var(--mlab-blue, #073f4e)' : 'var(--mlab-white, #ffffff)',
-                                    fontFamily: 'var(--font-heading, "Oswald", sans-serif)',
-                                    textTransform: 'uppercase',
-                                    letterSpacing: '0.05em'
-                                }}>
-                                    2a. Quiz Gate
-                                </span>
-                            </div>
-
-                            <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, width: '100%' }}>
-                                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                                    <span style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--mlab-blue, #073f4e)', fontFamily: 'var(--font-heading, "Oswald", sans-serif)', lineHeight: 1 }}>{metrics.quiz.passed}</span>
-                                    <span style={{ fontSize: '0.75rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 600, textTransform: 'uppercase' }}>of {metrics.quiz.attempted} passed</span>
-                                </div>
-                                <div style={{ width: '100%', marginTop: '4px' }}>
-                                    <div style={{ height: '6px', background: 'var(--mlab-border, #dde4e8)', width: '100%', overflow: 'hidden' }}>
-                                        <div style={{ width: `${metrics.quiz.attempted ? Math.round((metrics.quiz.passed / metrics.quiz.attempted) * 100) : 0}%`, height: '100%', background: isQuizActive ? 'var(--mlab-green, #94c73d)' : 'var(--mlab-blue, #073f4e)' }} />
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div style={{
-                                width: '100%',
-                                background: isQuizActive ? '#f0fdf4' : 'var(--mlab-bg, #f0f4f6)',
-                                borderTop: isQuizActive ? '2px solid #bbf7d0' : '2px solid var(--mlab-border, #dde4e8)',
-                                padding: '12px 16px',
-                                marginTop: 'auto',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '6px'
-                            }}>
-                                <div style={{ fontSize: '0.75rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 600 }}>
-                                    {checkTypeLabel(String(unit.interactiveCheck?.checkType))}
-                                </div>
-                                {metrics.quiz.awaiting > 0 && (
-                                    <div style={{ fontSize: '0.7rem', color: 'var(--mlab-orange, #f59e0b)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                        <Clock size={12} /> {metrics.quiz.awaiting} awaiting grading
-                                    </div>
-                                )}
-                                {metrics.quiz.failing > 0 && (
-                                    <div style={{ fontSize: '0.7rem', color: 'var(--mlab-red, #ef4444)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                        <AlertTriangle size={12} /> {metrics.quiz.failing} not passing
-                                    </div>
-                                )}
-                            </div>
+                            <MailCheck size={14} />
+                            {isNudging
+                                ? 'Sending…'
+                                : selectedIds.size > 0
+                                    ? `Nudge ${nudgeTargets.length} Selected`
+                                    : `Nudge ${nudgeTargets.length} At Risk`}
                         </button>
-                    </>
-                )}
-
-                {/* TASK 2B: FORMAL ACCREDITED / INTERNAL ASSESSMENT CARD (DYNAMICALLY LABELED) */}
-                {hasExam && (
-                    <>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <ChevronRight size={20} style={{ color: '#c084fc' }} aria-hidden />
-                        </div>
-
-                        <button
-                            type="button"
-                            onClick={() => toggleStage('quiz', 'exam')}
-                            aria-pressed={isExamActive}
-                            style={{
-                                flex: 1,
-                                minWidth: '240px',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                textAlign: 'left',
-                                background: '#ffffff',
-                                border: isExamActive ? '2px solid #9333ea' : '2px solid #7c3aed',
-                                padding: 0,
-                                cursor: 'pointer',
-                                outline: 'none',
-                                transition: 'transform 0.15s ease, box-shadow 0.15s ease',
-                                borderRadius: '0px',
-                                boxShadow: '0 4px 12px rgba(124, 58, 237, 0.08)'
-                            }}
-                            onMouseEnter={(e) => {
-                                e.currentTarget.style.transform = 'translateY(-2px)';
-                                e.currentTarget.style.boxShadow = '0 8px 16px rgba(124, 58, 237, 0.16)';
-                            }}
-                            onMouseLeave={(e) => {
-                                e.currentTarget.style.transform = 'translateY(0)';
-                                e.currentTarget.style.boxShadow = '0 4px 12px rgba(124, 58, 237, 0.08)';
-                            }}
-                        >
-                            <div style={{
-                                width: '100%',
-                                background: '#7c3aed',
-                                borderBottom: '3px solid #6d28d9',
-                                padding: '10px 14px',
-                                minHeight: '42px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between'
-                            }}>
-                                <span style={{
-                                    fontSize: '0.8rem',
-                                    fontWeight: 700,
-                                    color: '#ffffff',
-                                    fontFamily: 'var(--font-heading, "Oswald", sans-serif)',
-                                    textTransform: 'uppercase',
-                                    letterSpacing: '0.05em',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '6px'
-                                }}>
-                                    <Award size={15} color="#e9d5ff" /> 2b. {examMeta.title}
-                                </span>
-                                <span style={{ background: '#f3e8ff', color: '#6b21a8', fontSize: '0.6rem', padding: '1px 6px', fontWeight: 800, textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                    {examMeta.badge}
-                                </span>
-                            </div>
-
-                            <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, width: '100%' }}>
-                                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                                    <span style={{ fontSize: '2rem', fontWeight: 800, color: '#6b21a8', fontFamily: 'var(--font-heading, "Oswald", sans-serif)', lineHeight: 1 }}>{metrics.exam.competent}</span>
-                                    <span style={{ fontSize: '0.75rem', color: '#6b21a8', fontWeight: 800, textTransform: 'uppercase' }}>Competent (C)</span>
-                                </div>
-                                <div style={{ width: '100%', marginTop: '4px' }}>
-                                    <div style={{ height: '6px', background: '#f3e8ff', width: '100%', overflow: 'hidden' }}>
-                                        <div style={{ width: `${metrics.exam.submitted ? Math.round((metrics.exam.competent / metrics.exam.submitted) * 100) : 0}%`, height: '100%', background: '#7c3aed' }} />
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div style={{
-                                width: '100%',
-                                background: isExamActive ? '#f3e8ff' : '#faf5ff',
-                                borderTop: '2px solid #e9d5ff',
-                                padding: '12px 16px',
-                                marginTop: 'auto',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '6px'
-                            }}>
-                                <div style={{ fontSize: '0.75rem', color: '#581c87', fontWeight: 700 }}>
-                                    {metrics.exam.submitted} official submissions recorded
-                                </div>
-                                {metrics.exam.awaiting > 0 && (
-                                    <div style={{ fontSize: '0.7rem', color: '#c026d3', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                        <Clock size={12} /> {metrics.exam.awaiting} awaiting assessor marking
-                                    </div>
-                                )}
-                                {metrics.exam.nyc > 0 && (
-                                    <div style={{ fontSize: '0.7rem', color: '#991b1b', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                        <AlertTriangle size={12} /> {metrics.exam.nyc} Not Yet Competent (NYC)
-                                    </div>
-                                )}
-                            </div>
-                        </button>
-                    </>
-                )}
-
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <ChevronRight size={20} style={{ color: 'var(--mlab-grey-lt, #9b9b9b)' }} aria-hidden />
+                    </div>
                 </div>
 
-                {/* 3. DISCUSSION & Q&A STAGE */}
-                <button
-                    type="button"
-                    onClick={() => toggleStage('discussion')}
-                    aria-pressed={isDiscActive}
-                    style={{
-                        flex: 1,
-                        minWidth: '240px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        textAlign: 'left',
-                        background: 'var(--mlab-white, #ffffff)',
-                        border: isDiscActive ? '2px solid var(--mlab-green, #94c73d)' : '2px solid var(--mlab-blue, #073f4e)',
-                        padding: 0,
-                        cursor: 'pointer',
-                        outline: 'none',
-                        transition: 'transform 0.15s ease, box-shadow 0.15s ease',
-                        borderRadius: '0px'
-                    }}
-                    onMouseEnter={(e) => {
-                        e.currentTarget.style.transform = 'translateY(-2px)';
-                        e.currentTarget.style.boxShadow = '0 6px 12px rgba(0,0,0,0.08)';
-                    }}
-                    onMouseLeave={(e) => {
-                        e.currentTarget.style.transform = 'translateY(0)';
-                        e.currentTarget.style.boxShadow = 'none';
-                    }}
-                >
-                    <div style={{
-                        width: '100%',
-                        background: isDiscActive ? 'var(--mlab-green, #94c73d)' : 'var(--mlab-blue, #073f4e)',
-                        borderBottom: isDiscActive ? '3px solid #7aaa2e' : '3px solid var(--mlab-green, #94c73d)',
-                        padding: '10px 14px',
-                        minHeight: '42px',
-                        display: 'flex',
-                        alignItems: 'center'
-                    }}>
-                        <span style={{
-                            fontSize: '0.8rem',
-                            fontWeight: 700,
-                            color: isDiscActive ? 'var(--mlab-blue, #073f4e)' : 'var(--mlab-white, #ffffff)',
-                            fontFamily: 'var(--font-heading, "Oswald", sans-serif)',
-                            textTransform: 'uppercase',
-                            letterSpacing: '0.05em'
-                        }}>
-                            3. Discussion &amp; Q&amp;A
-                        </span>
-                    </div>
+                {/* Stage Tabs & Lesson Stepper inside ca-hero__nav */}
+                <div className="ca-hero__nav">
+                    <div className="ca-tabs" role="tablist" aria-label="Lesson analytics stages">
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={stage === 'all'}
+                            className={`ca-tab ${stage === 'all' ? 'is-active' : ''}`}
+                            onClick={() => { setStage('all'); setActiveTaskId(null); }}
+                        >
+                            <Users size={13} /> All Learners <span className="ca-tab__count">{isLoading ? '–' : rows.length}</span>
+                        </button>
 
-                    <div style={{ padding: '16px', display: 'flex', gap: '16px', alignItems: 'center', flex: 1, width: '100%' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
-                            <div style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--mlab-blue, #073f4e)', fontFamily: 'var(--font-heading, "Oswald", sans-serif)', lineHeight: 1 }}>
-                                {unitComments.length}
-                            </div>
-                            <div style={{ fontSize: '0.7rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 700, textTransform: 'uppercase', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                <MessageSquare size={12} /> Comments
-                            </div>
-                        </div>
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={isWatchActive}
+                            className={`ca-tab ${isWatchActive ? 'is-active' : ''}`}
+                            onClick={() => toggleStage('watch')}
+                        >
+                            <Tv size={13} /> Watch Progress <span className="ca-tab__count">{isLoading ? '–' : `${metrics.finished}/${rows.length}`}</span>
+                        </button>
 
-                        <div style={{ width: '1px', height: '36px', background: 'var(--mlab-border, #dde4e8)' }} />
-
-                        <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
-                            <div style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--mlab-blue, #073f4e)', fontFamily: 'var(--font-heading, "Oswald", sans-serif)', lineHeight: 1 }}>
-                                {unitQuestions.length}
-                            </div>
-                            <div style={{ fontSize: '0.7rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 700, textTransform: 'uppercase', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                <HelpCircle size={12} /> Q&amp;A Threads
-                            </div>
-                        </div>
-                    </div>
-
-                    <div style={{
-                        width: '100%',
-                        background: isDiscActive ? '#f0fdf4' : 'var(--mlab-bg, #f0f4f6)',
-                        borderTop: isDiscActive ? '2px solid #bbf7d0' : '2px solid var(--mlab-border, #dde4e8)',
-                        padding: '12px 16px',
-                        marginTop: 'auto',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '6px'
-                    }}>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 600 }}>
-                            {unitComments.length + unitQuestions.length} total discussion items
-                        </div>
-                        {metrics.unanswered > 0 ? (
-                            <div style={{ fontSize: '0.7rem', color: 'var(--mlab-orange, #f59e0b)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                <HelpCircle size={12} /> {metrics.unanswered} unanswered question{metrics.unanswered === 1 ? '' : 's'}
-                            </div>
-                        ) : (
-                            <div style={{ fontSize: '0.7rem', color: '#16a34a', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                <CheckCircle2 size={12} /> All Q&amp;A answered
-                            </div>
+                        {hasQuiz && (
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={isQuizActive}
+                                className={`ca-tab ${isQuizActive ? 'is-active' : ''}`}
+                                onClick={() => toggleStage('quiz', 'quiz')}
+                            >
+                                <Award size={13} /> Quiz Gate <span className="ca-tab__count">{isLoading ? '–' : `${metrics.quiz.passed}/${metrics.quiz.attempted}`}</span>
+                            </button>
                         )}
+
+                        {hasExam && (
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={isExamActive}
+                                className={`ca-tab ${isExamActive ? 'is-active' : ''}`}
+                                onClick={() => toggleStage('quiz', 'exam')}
+                            >
+                                <Award size={13} /> {examMeta.badge} Exam <span className="ca-tab__count">{isLoading ? '–' : `${metrics.exam.competent}/${metrics.exam.submitted}`}</span>
+                            </button>
+                        )}
+
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={isDiscActive}
+                            className={`ca-tab ${isDiscActive ? 'is-active' : ''}`}
+                            onClick={() => toggleStage('discussion')}
+                        >
+                            <MessageSquare size={13} /> Discussion & Q&A <span className="ca-tab__count">{unitComments.length + unitQuestions.length}</span>
+                        </button>
                     </div>
-                </button>
+
+                    {/* Lesson Prev / Next Stepper */}
+                    {(() => {
+                        const isFirstUnit = unitIdx <= 0;
+                        const isLastUnit = unitIdx < 0 || unitIdx >= sortedUnits.length - 1;
+                        return (
+                            <div className="ca-fw" role="group" aria-label="Lesson navigation">
+                                <button
+                                    type="button"
+                                    className={`ca-fw__btn ${isFirstUnit ? 'is-disabled' : ''}`}
+                                    disabled={isFirstUnit}
+                                    aria-disabled={isFirstUnit}
+                                    onClick={() => !isFirstUnit && onSelectUnit(sortedUnits[unitIdx - 1])}
+                                    title={isFirstUnit ? 'Already at the first lesson' : 'Previous lesson'}
+                                >
+                                    <ChevronLeft size={14} /> Prev
+                                </button>
+                                <button
+                                    type="button"
+                                    className={`ca-fw__btn ${isLastUnit ? 'is-disabled' : ''}`}
+                                    disabled={isLastUnit}
+                                    aria-disabled={isLastUnit}
+                                    onClick={() => !isLastUnit && onSelectUnit(sortedUnits[unitIdx + 1])}
+                                    title={isLastUnit ? 'Already at the last lesson' : 'Next lesson'}
+                                >
+                                    Next <ChevronRight size={14} />
+                                </button>
+                            </div>
+                        );
+                    })()}
+                </div>
+            </header>
+
+            {/* ── LAYER 2 · STAT BAND (overlapping KPI cards matching ContentAuthoring.tsx) ── */}
+            <section className="ca-stats" aria-label="Lesson performance overview">
+                <Stat
+                    icon={<Tv size={19} />}
+                    label="Watch Completion"
+                    value={`${metrics.finished} / ${rows.length}`}
+                    hint={`${metrics.avgWatch}% avg watch • ${metrics.stopped} in progress`}
+                    loading={isLoading}
+                    active={isWatchActive}
+                    onClick={() => toggleStage('watch')}
+                />
+
+                {hasQuiz && (
+                    <Stat
+                        icon={<Award size={19} />}
+                        label="Quiz Gate Passed"
+                        value={`${metrics.quiz.passed} / ${metrics.quiz.attempted}`}
+                        hint={metrics.quiz.awaiting > 0 ? `${metrics.quiz.awaiting} awaiting grading` : checkTypeLabel(String(unit.interactiveCheck?.checkType))}
+                        loading={isLoading}
+                        active={isQuizActive}
+                        onClick={() => toggleStage('quiz', 'quiz')}
+                    />
+                )}
+
+                {hasExam && (
+                    <Stat
+                        icon={<Award size={19} />}
+                        label={`${examMeta.badge} Exam`}
+                        value={`${metrics.exam.competent} / ${metrics.exam.submitted}`}
+                        hint={metrics.exam.awaiting > 0 ? `${metrics.exam.awaiting} awaiting marking` : `${metrics.exam.nyc} NYC`}
+                        loading={isLoading}
+                        active={isExamActive}
+                        onClick={() => toggleStage('quiz', 'exam')}
+                    />
+                )}
+
+                <Stat
+                    icon={<Clock size={19} />}
+                    label="Awaiting Review"
+                    value={counts.awaiting}
+                    hint={`${counts.high} high risk • ${counts.onTrack} on track`}
+                    loading={isLoading}
+                    active={statusFilter === 'awaiting'}
+                    onClick={() => setStatusFilter(prev => (prev === 'awaiting' ? 'all' : 'awaiting'))}
+                />
+
+                <Stat
+                    icon={<MessageSquare size={19} />}
+                    label="Discussion & Q&A"
+                    value={unitComments.length + unitQuestions.length}
+                    hint={metrics.unanswered > 0 ? `${metrics.unanswered} unanswered Q&A` : 'All Q&A answered'}
+                    loading={isLoading}
+                    active={isDiscActive}
+                    onClick={() => toggleStage('discussion')}
+                />
             </section>
 
-            {/* MAIN PANEL */}
-            {stage === 'discussion' ? (
-                <DiscussionPanel
-                    unitId={unit.id}
-                    postContainerId={selectedRunId !== 'all' ? selectedRunId : containerId}
-                    courseId={containerId}
-                    comments={unitComments}
-                    questions={unitQuestions}
-                    focusQuestionId={focusQuestionId}
-                    onFocusHandled={() => setFocusQuestionId(null)}
-                />
-            ) : (
-                <section className="la-panel">
-                    <div className="la-toolbar">
-                        <label className="la-search">
-                            <Search size={14} />
-                            <input type="text" placeholder="Search by name or email" value={search} onChange={e => setSearch(e.target.value)} aria-label="Search learners" />
-                        </label>
-                        <select className="la-select" aria-label="Filter by status" value={statusFilter} onChange={e => setStatusFilter(e.target.value as StatusFilter)}>
-                            <option value="all">Everyone ({rows.length})</option>
-                            <option value="high_risk">High risk ({counts.high})</option>
-                            <option value="moderate_risk">Needs attention ({counts.moderate})</option>
-                            <option value="on_track">On track ({counts.onTrack})</option>
-                            <option value="awaiting">Awaiting your grade ({rows.filter(r => r.awaitingReview).length})</option>
+            {/* ── LAYER 3 · MAIN CARD (filters → stage banner → results bar → table / discussion) ── */}
+            <section className="ca-card">
+                <div className="ca-card__filters">
+                    <div className="ca-field">
+                        <label htmlFor="la-intake-select">Delivery Intake</label>
+                        <select
+                            id="la-intake-select"
+                            className="lfm-input lfm-select ca-select"
+                            value={selectedRunId}
+                            onChange={e => setSelectedRunId(e.target.value)}
+                        >
+                            <option value="all">All Cohort Intakes ({availableRuns.length})</option>
+                            {availableRuns.map(run => (
+                                <option key={run.id} value={run.id}>
+                                    {run.cohortName || run.name || run.id}
+                                </option>
+                            ))}
                         </select>
-                        <span className="la-toolbar__hint">Select a learner to see their full history</span>
                     </div>
 
-                    {stageNote && (
-                        <div className="la-note">
-                            {stageNote}
-                            <button type="button" className="la-link" onClick={() => { setStage('all'); setActiveTaskId(null); }}><X size={12} /> Clear</button>
-                        </div>
-                    )}
+                    <div className="ca-field">
+                        <label htmlFor="la-lesson-select">Active Lesson</label>
+                        <select
+                            id="la-lesson-select"
+                            className="lfm-input lfm-select ca-select"
+                            value={unit.id}
+                            onChange={e => onSelectUnit(sortedUnits.find(u => u.id === e.target.value) ?? null)}
+                        >
+                            {sortedUnits.map((u, i) => (
+                                <option key={u.id} value={u.id}>
+                                    #{u.orderIndex || (i + 1)} • {u.title || 'Untitled lesson'}
+                                </option>
+                            ))}
+                        </select>
+                    </div>
 
-                    <LearnerTable
-                        rows={visibleRows as any}
-                        loading={progLoading || enrLoading}
-                        showCohort={selectedRunId === 'all'}
-                        selectedIds={selectedIds}
-                        activeId={drawerId}
-                        sort={sort}
-                        onSort={onSort}
-                        onToggleSelect={toggleSelect}
-                        onToggleAll={toggleAll}
-                        onOpen={setDrawerId}
-                    />
-                </section>
-            )}
+                    {stage !== 'discussion' && (
+                        <>
+                            <div className="ca-field">
+                                <label htmlFor="la-status-select">Risk & Status</label>
+                                <select
+                                    id="la-status-select"
+                                    className="lfm-input lfm-select ca-select"
+                                    value={statusFilter}
+                                    onChange={e => setStatusFilter(e.target.value as StatusFilter)}
+                                >
+                                    <option value="all">Everyone ({rows.length})</option>
+                                    <option value="high_risk">High Risk ({counts.high})</option>
+                                    <option value="moderate_risk">Needs Attention ({counts.moderate})</option>
+                                    <option value="on_track">On Track ({counts.onTrack})</option>
+                                    <option value="awaiting">Awaiting Grading ({counts.awaiting})</option>
+                                </select>
+                            </div>
+
+                            <div className="ca-field" style={{ flex: 1, minWidth: 240 }}>
+                                <label htmlFor="la-search">Search learners</label>
+                                <div className="ca-search">
+                                    <Search size={15} className="ca-search__icon" />
+                                    <input
+                                        id="la-search"
+                                        type="text"
+                                        className="lfm-input"
+                                        placeholder="Search learner by name or email…"
+                                        value={search}
+                                        onChange={e => setSearch(e.target.value)}
+                                    />
+                                    {search && (
+                                        <button type="button" className="ca-search__clear" onClick={() => setSearch('')} aria-label="Clear search">
+                                            <X size={14} />
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        </>
+                    )}
+                </div>
+
+                {stageNote && (
+                    <div className="ca-banner" role="status">
+                        <span><strong>Stage filter active:</strong> {stageNote}</span>
+                        <button
+                            type="button"
+                            className="lfm-btn lfm-btn--ghost"
+                            onClick={() => { setStage('all'); setActiveTaskId(null); }}
+                        >
+                            <X size={13} /> Clear Filter
+                        </button>
+                    </div>
+                )}
+
+                {stage === 'discussion' ? (
+                    <div style={{ padding: '1.25rem 1.5rem' }}>
+                        <DiscussionPanel
+                            unitId={unit.id}
+                            postContainerId={selectedRunId !== 'all' ? selectedRunId : containerId}
+                            courseId={containerId}
+                            comments={unitComments}
+                            questions={unitQuestions}
+                            focusQuestionId={focusQuestionId}
+                            onFocusHandled={() => setFocusQuestionId(null)}
+                        />
+                    </div>
+                ) : (
+                    <>
+                        <div className="ca-resultsbar">
+                            <h2>
+                                <Layers size={15} /> Learner Roster & Progress · {intakeLabel.toUpperCase()}
+                            </h2>
+                            <div className="ca-resultsbar__tools">
+                                <span style={{ fontSize: '0.78rem', color: 'var(--mlab-grey, #6b6b6b)', fontWeight: 600 }}>
+                                    Click any learner row to inspect full history
+                                </span>
+                                <span className="ca-chip ca-chip--blue">
+                                    {isLoading ? '…' : visibleRows.length} learners
+                                </span>
+                            </div>
+                        </div>
+
+                        <div className="ca-table-wrap">
+                            {!isLoading && rows.length === 0 ? (
+                                <div className="ca-empty">
+                                    <div className="ca-empty__icon"><Users size={32} /></div>
+                                    <h3>No learner activity recorded yet</h3>
+                                    <p>
+                                        {availableRuns.length === 0
+                                            ? 'No cohort intakes have been launched for this package yet.'
+                                            : `No learners are enrolled or have started "${unit.title || 'this lesson'}" in ${intakeLabel}.`}
+                                    </p>
+                                </div>
+                            ) : (
+                                <LearnerTable
+                                    rows={visibleRows as any}
+                                    loading={isLoading}
+                                    showCohort={selectedRunId === 'all'}
+                                    selectedIds={selectedIds}
+                                    activeId={drawerId}
+                                    sort={sort}
+                                    onSort={onSort}
+                                    onToggleSelect={toggleSelect}
+                                    onToggleAll={toggleAll}
+                                    onOpen={setDrawerId}
+                                />
+                            )}
+                        </div>
+                    </>
+                )}
+            </section>
 
             {drawerRow && (
                 <LearnerDrawer
@@ -981,7 +879,7 @@ export const LessonAnalyticsView: React.FC<Props> = ({
                     learner={drawerRow as any}
                     units={sortedUnits}
                     currentUnitId={unit.id}
-                    progressDocs={progressDocs}
+                    progressDocs={drawerProgressDocs.length > 0 ? drawerProgressDocs : progressDocs}
                     attempts={attempts}
                     comments={comments}
                     questions={questions}

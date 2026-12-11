@@ -9,7 +9,7 @@ import {
     Share2, GraduationCap, Users, History,
     ShieldCheck, X, AlertCircle, CheckCircle,
     Loader2, MapPin, Award, FileSpreadsheet, FileText, Layers, Filter, CheckSquare,
-    UserCheck, MonitorOff, UserMinus, ChevronLeft, ChevronRight
+    UserCheck, MonitorOff, UserMinus, ChevronLeft, ChevronRight, CheckCircle2
 } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { doc, deleteDoc, writeBatch, collection, deleteField } from 'firebase/firestore';
@@ -18,7 +18,7 @@ import type { DashboardLearner, Cohort } from '../../../types';
 import { useStore } from '../../../store/useStore';
 import { StatusModal } from '../../common/StatusModal/StatusModal';
 import { BulkResultsImportModal } from '../../admin/BulkResultsImportModal/BulkResultsImportModal';
-import '../../admin/WorkplacesManager/WorkplacesManager.css';
+import '../../../components/views/DashboardOverview/DashboardOverview.css';
 import './LearnersView.css';
 
 interface LearnersViewProps {
@@ -40,7 +40,66 @@ interface LearnersViewProps {
     onBulkDiscard?: (learners: DashboardLearner[]) => void;
 }
 
-const ITEMS_PER_PAGE = 15;
+const PAGE_SIZE_OPTIONS = [15, 25, 50, 100] as const;
+const DEFAULT_PAGE_SIZE = 15;
+
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const EnrollmentStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+    onClick?: () => void;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    const numericVal = typeof value === 'number' ? value : pct;
+
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`do-card do-t-${tone} ${onClick ? 'is-link' : ''}`}
+            style={{ ['--i' as any]: index }}
+        >
+            <span className="do-card__top">
+                <span className="do-card__icon">{icon}</span>
+                <span className="do-card__label">{label}</span>
+                <span className="do-status">{status}</span>
+            </span>
+
+            <span className="do-card__figure">
+                <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+                {ofText && <span className="do-card__of">{ofText}</span>}
+            </span>
+
+            <SegmentedMeter pct={pct} value={numericVal} />
+
+            <span className="do-card__foot">
+                <span>{hint}</span>
+            </span>
+        </Tag>
+    );
+};
 
 export const LearnersView: React.FC<LearnersViewProps> = ({
     learners,
@@ -85,7 +144,12 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
     const selectedCampus = searchParams.get('campus') || 'all';
     const showArchived = searchParams.get('archived') === 'true';
     const web3Status = (searchParams.get('web3') as 'all' | 'minted' | 'pending') || 'all';
-    const currentPage = parseInt(searchParams.get('page') || '1', 10);
+
+    const rawLimit = parseInt(searchParams.get('limit') || String(DEFAULT_PAGE_SIZE), 10);
+    const itemsPerPage = PAGE_SIZE_OPTIONS.includes(rawLimit as any) ? rawLimit : DEFAULT_PAGE_SIZE;
+
+    const rawPage = parseInt(searchParams.get('page') || '1', 10);
+    const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
 
     const [localSearch, setLocalSearch] = useState(urlSearchTerm);
 
@@ -110,7 +174,8 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
         const nextParams = new URLSearchParams(searchParams);
 
         const currentVal = nextParams.get(key);
-        const newVal = (!value || value === 'all' || value === 'false') ? null : String(value);
+        const isDefaultLimit = key === 'limit' && Number(value) === DEFAULT_PAGE_SIZE;
+        const newVal = (!value || value === 'all' || value === 'false' || isDefaultLimit) ? null : String(value);
         if (currentVal === newVal || (!currentVal && !newVal)) return;
 
         if (!newVal) {
@@ -171,7 +236,6 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
     const [approvalMode, setApprovalMode] = useState<'standard' | 'shadow' | 'offline'>('standard');
     const [showBulkResultsImporter, setShowBulkResultsImporter] = useState(false);
 
-    // 🚀 UNIFIED STATUS MODAL STATE FOR ALERTS & CONFIRMATIONS
     const [statusModal, setStatusModal] = useState<{
         isOpen: boolean;
         type: 'info' | 'success' | 'error' | 'warning';
@@ -267,11 +331,23 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
         });
     }, [learners, stagingLearners, viewMode, urlSearchTerm, filterStatus, selectedYear, selectedQualification, selectedCampus, showArchived, web3Status, hiddenDraftIds, cohortDict, progDict]);
 
-    const totalPages = Math.ceil(filteredLearners.length / ITEMS_PER_PAGE);
+    // ─── PAGINATION ───
+    const totalPages = Math.max(1, Math.ceil(filteredLearners.length / itemsPerPage));
+    const safePage = Math.min(currentPage, totalPages);
+
+    useEffect(() => {
+        if (currentPage > totalPages && filteredLearners.length > 0) {
+            updateUrlParam('page', totalPages);
+        }
+    }, [currentPage, totalPages, filteredLearners.length]);
+
     const paginatedLearners = useMemo(() => {
-        const startIdx = (currentPage - 1) * ITEMS_PER_PAGE;
-        return filteredLearners.slice(startIdx, startIdx + ITEMS_PER_PAGE);
-    }, [filteredLearners, currentPage]);
+        const startIdx = (safePage - 1) * itemsPerPage;
+        return filteredLearners.slice(startIdx, startIdx + itemsPerPage);
+    }, [filteredLearners, safePage, itemsPerPage]);
+
+    const rangeStart = filteredLearners.length === 0 ? 0 : (safePage - 1) * itemsPerPage + 1;
+    const rangeEnd = Math.min(safePage * itemsPerPage, filteredLearners.length);
 
     const availableYears = useMemo(() => {
         const years = new Set<string>();
@@ -298,6 +374,7 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
     const bootcampCount = learners.filter(l => !l.isArchived && l.isBootcamp).length;
     const offlineCount = learners.filter(l => !l.isArchived && l.isOffline && !l.isBootcamp).length;
     const stagingCount = stagingLearners.filter(l => !hiddenDraftIds.has(l.id)).length;
+    const totalPipeline = activeCount + bootcampCount + offlineCount + stagingCount;
 
     const archivedCount = viewMode === 'offline'
         ? learners.filter(l => l.isArchived && l.isOffline && !l.isBootcamp).length
@@ -695,416 +772,714 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
         }
     };
 
-    return (
-        <div className="wm-root animate-fade-in mlab-learners">
+    const dateLabel = useMemo(
+        () => new Date().toLocaleDateString('en-ZA', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }),
+        []
+    );
 
-            {/* ── PAGE HEADER ── */}
-            <div className="wm-page-header" style={{ marginBottom: 0 }}>
-                <div className="wm-page-header__left">
-                    <div className="wm-page-header__icon"><GraduationCap size={22} /></div>
+    const selectableOnPage = paginatedLearners.filter(l =>
+        viewMode !== 'staging' || (l.idNumber && l.idNumber.trim() !== "" && !/E\+/i.test(l.idNumber))
+    );
+
+    return (
+        <div className="do-page do-dir-page" style={{ padding: 0 }}>
+
+            {/* ── LAYER 1 · HERO (Matches DashboardOverview) ── */}
+            <header className="do-hero">
+                <div className="do-hero__left">
+                    <div className="do-hero__icon"><GraduationCap size={28} /></div>
                     <div>
-                        <h1 className="wm-page-header__title">Learner Enrollments</h1>
-                        <p className="wm-page-header__desc">Manage active students, staging drafts, and offline RPL records.</p>
+                        <span className="do-hero__eyebrow">People & Cohorts · Enrolments</span>
+                        <h1 className="do-hero__title">Learner Enrollments</h1>
+                        <p className="do-hero__sub">
+                            Manage active QCTO & Bootcamp students, staging import drafts, and offline RPL credentials.
+                        </p>
+                    </div>
+                </div>
+
+                <div className="do-hero__right">
+                    <span className="do-hero__date">{dateLabel}</span>
+                    <span className={`do-pill ${stagingCount > 0 ? 'is-warn' : 'is-ok'}`}>
+                        {stagingCount > 0
+                            ? <><AlertTriangle size={13} /> {stagingCount} draft{stagingCount !== 1 ? 's' : ''} in staging</>
+                            : <><CheckCircle2 size={13} /> {activeCount + bootcampCount} active enrolments</>}
+                    </span>
+                </div>
+            </header>
+
+            {/* ── LAYER 2 · FLOATING KPI CARDS (Overlapping Hero Edge) ── */}
+            <section className="do-actions" aria-label="Enrollment Metrics">
+                <EnrollmentStatCard
+                    index={0}
+                    tone="ok"
+                    icon={<GraduationCap size={18} />}
+                    label="Active Enrollments"
+                    status="QCTO / Full"
+                    value={activeCount}
+                    pct={totalPipeline > 0 ? Math.round((activeCount / totalPipeline) * 100) : 0}
+                    ofText={`of ${totalPipeline} pipeline`}
+                    hint="Active qualification enrolments"
+                    onClick={() => handleViewModeChange('active')}
+                />
+                <EnrollmentStatCard
+                    index={1}
+                    tone="info"
+                    icon={<Users size={18} />}
+                    label="Bootcamp Cohort"
+                    status="Pre-selection"
+                    value={bootcampCount}
+                    pct={totalPipeline > 0 ? Math.round((bootcampCount / totalPipeline) * 100) : 0}
+                    ofText="bootcamp learners"
+                    hint="Active pre-selection & bootcamp applicants"
+                    onClick={() => handleViewModeChange('bootcamp')}
+                />
+                <EnrollmentStatCard
+                    index={2}
+                    tone={stagingCount > 0 ? 'warn' : 'violet'}
+                    icon={<Layers size={18} />}
+                    label={stagingCount > 0 ? 'Staging Queue' : 'Offline / RPL'}
+                    status={stagingCount > 0 ? 'Needs review' : 'Legacy ledger'}
+                    value={stagingCount > 0 ? stagingCount : offlineCount}
+                    pct={totalPipeline > 0 ? Math.round(((stagingCount > 0 ? stagingCount : offlineCount) / totalPipeline) * 100) : 0}
+                    ofText={stagingCount > 0 ? 'staged drafts' : `${offlineCount} offline records`}
+                    hint={stagingCount > 0 ? `${offlineCount} offline RPL · ${stagingCount} pending approval` : 'Imported Statement of Results records'}
+                    onClick={() => handleViewModeChange(stagingCount > 0 ? 'staging' : 'offline')}
+                />
+            </section>
+
+            {/* ── NAVIGATION TABS ── */}
+            <div className="do-att-tabs" role="tablist">
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'active'}
+                    className={`do-att-tab ${viewMode === 'active' ? 'is-active' : ''}`}
+                    onClick={() => handleViewModeChange('active')}
+                >
+                    Enrollments (Active) <span className="do-chip">{activeCount}</span>
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'bootcamp'}
+                    className={`do-att-tab ${viewMode === 'bootcamp' ? 'is-active' : ''}`}
+                    onClick={() => handleViewModeChange('bootcamp')}
+                >
+                    Bootcamp / Pre-selection <span className="do-chip">{bootcampCount}</span>
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'offline'}
+                    className={`do-att-tab ${viewMode === 'offline' ? 'is-active' : ''}`}
+                    onClick={() => handleViewModeChange('offline')}
+                >
+                    Offline / RPL <span className="do-chip">{offlineCount}</span>
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'staging'}
+                    className={`do-att-tab ${viewMode === 'staging' ? 'is-active' : ''}`}
+                    onClick={() => handleViewModeChange('staging')}
+                >
+                    Staging Area {stagingCount > 0 && <span className="do-att-badge">{stagingCount}</span>}
+                </button>
+            </div>
+
+            {/* ── FILTER TOOLBAR ── */}
+            <div className="do-toolbar">
+                <div className="do-toolbar__left" style={{ flex: 1 }}>
+                    <div className="do-field" style={{ flex: '1 1 220px', maxWidth: 320 }}>
+                        <Search size={14} />
+                        <input
+                            type="text"
+                            placeholder="Search by name, ID or email…"
+                            value={localSearch}
+                            onChange={e => setLocalSearch(e.target.value)}
+                            style={{ width: '100%' }}
+                        />
+                        {localSearch && (
+                            <button
+                                type="button"
+                                onClick={() => updateUrlParam('q', '')}
+                                aria-label="Clear search"
+                                style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
+                            >
+                                <X size={13} color="var(--do-muted)" />
+                            </button>
+                        )}
+                    </div>
+
+                    <div className="do-field">
+                        <GraduationCap size={13} />
+                        <select value={selectedQualification} onChange={e => updateUrlParam('qual', e.target.value)}>
+                            <option value="all">All Qualifications</option>
+                            {availableQualifications.map(qual => <option key={qual} value={qual}>{qual}</option>)}
+                        </select>
+                    </div>
+
+                    <div className="do-field">
+                        <MapPin size={13} />
+                        <select value={selectedCampus} onChange={e => updateUrlParam('campus', e.target.value)}>
+                            <option value="all">All Locations</option>
+                            {settings?.campuses?.map(campus => <option key={campus.id} value={campus.id}>{campus.name}</option>)}
+                        </select>
+                    </div>
+
+                    {(viewMode === 'active' || viewMode === 'offline') && (
+                        <>
+                            <div className="do-field">
+                                <Calendar size={13} />
+                                <select value={selectedYear} onChange={e => updateUrlParam('year', e.target.value)}>
+                                    <option value="all">All Years</option>
+                                    {availableYears.map(year => <option key={year} value={year}>{year} Cohort</option>)}
+                                </select>
+                            </div>
+
+                            <div className="do-field">
+                                <ShieldCheck size={13} />
+                                <select value={web3Status} onChange={e => updateUrlParam('web3', e.target.value)}>
+                                    <option value="all">All Web3 Status</option>
+                                    <option value="minted">Minted (Secured)</option>
+                                    <option value="pending">Pending Issuance</option>
+                                </select>
+                            </div>
+
+                            {viewMode === 'active' && (
+                                <div className="do-field">
+                                    <Filter size={13} />
+                                    <select value={filterStatus} onChange={e => updateUrlParam('status', e.target.value)}>
+                                        <option value="all">All Account Statuses</option>
+                                        <option value="active">Active (Registered)</option>
+                                        <option value="pending_setup">Pending Setup</option>
+                                        <option value="dropped">Dropped / Withdrawn</option>
+                                    </select>
+                                </div>
+                            )}
+
+                            <label className="do-field" style={{ cursor: 'pointer', background: showArchived ? '#fffbeb' : 'var(--do-canvas)', borderColor: showArchived ? '#fde68a' : 'var(--do-line)' }}>
+                                <input
+                                    type="checkbox"
+                                    checked={showArchived}
+                                    onChange={e => updateUrlParam('archived', e.target.checked)}
+                                    style={{ margin: 0 }}
+                                />
+                                <span>Archived ({archivedCount})</span>
+                            </label>
+                        </>
+                    )}
+                </div>
+
+                <div className="do-toolbar__right">
+                    {hasActiveFilters && (
+                        <button type="button" className="do-btn do-btn--crit" onClick={handleClearFilters}>
+                            <X size={13} /> Clear Filters
+                        </button>
+                    )}
+
+                    <div className="do-field">
+                        <span>Rows:</span>
+                        <select
+                            value={itemsPerPage}
+                            onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                            aria-label="Rows per page"
+                        >
+                            {PAGE_SIZE_OPTIONS.map(opt => (
+                                <option key={opt} value={opt}>{opt} / page</option>
+                            ))}
+                        </select>
                     </div>
                 </div>
             </div>
 
-            {/* ── TABS ── */}
-            <div className="mlab-tab-bar" style={{ borderTop: 'none', background: 'white', marginTop: 16 }}>
-                <button type="button" className={`mlab-tab ${viewMode === 'active' ? 'mlab-tab--active' : 'mlab-tab--inactive'}`} onClick={() => handleViewModeChange('active')}>
-                    Enrollments (Active) <span className="mlab-tab__count">{activeCount}</span>
-                </button>
-                <button type="button" className={`mlab-tab ${viewMode === 'bootcamp' ? 'mlab-tab--active' : 'mlab-tab--inactive'}`} onClick={() => handleViewModeChange('bootcamp')}>
-                    Bootcamp / Pre-selection <span className={`mlab-tab__count ${viewMode === 'bootcamp' ? 'mlab-tab__count--alt' : ''}`}>{bootcampCount}</span>
-                </button>
-                <button type="button" className={`mlab-tab ${viewMode === 'offline' ? 'mlab-tab--active' : 'mlab-tab--inactive'}`} onClick={() => handleViewModeChange('offline')}>
-                    Offline / RPL <span className={`mlab-tab__count ${viewMode === 'offline' ? 'mlab-tab__count--alt' : ''}`}>{offlineCount}</span>
-                </button>
-                <button type="button" className={`mlab-tab ${viewMode === 'staging' ? 'mlab-tab--staging-active' : 'mlab-tab--inactive'}`} onClick={() => handleViewModeChange('staging')}>
-                    Staging Area {stagingCount > 0 && <span className="mlab-tab__badge">{stagingCount}</span>}
-                </button>
-            </div>
-
-            {/* ── TOOLBAR ── */}
-            <div className="wm-toolbar" style={{ flexWrap: 'wrap', marginTop: '1rem', alignItems: 'center' }}>
-                <div className="wm-search" style={{ flex: '1 1 200px' }}>
-                    <Search size={15} className="wm-search__icon" />
-                    <input
-                        type="text"
-                        className="wm-search__input"
-                        placeholder="Search by name, ID or email…"
-                        value={localSearch}
-                        onChange={e => setLocalSearch(e.target.value)}
-                    />
-                    {localSearch && (
-                        <button type="button" className="wm-search__clear" onClick={() => updateUrlParam('q', '')}><X size={13} /></button>
-                    )}
-                </div>
-
-                <div className="wm-search" style={{ flex: 'none' }}>
-                    <GraduationCap size={15} className="wm-search__icon" />
-                    <select className="wm-search__input" value={selectedQualification} onChange={e => updateUrlParam('qual', e.target.value)} style={{ cursor: 'pointer' }}>
-                        <option value="all">All Qualifications</option>
-                        {availableQualifications.map(qual => <option key={qual} value={qual}>{qual}</option>)}
-                    </select>
-                </div>
-
-                <div className="wm-search" style={{ flex: 'none' }}>
-                    <MapPin size={15} className="wm-search__icon" />
-                    <select className="wm-search__input" value={selectedCampus} onChange={e => updateUrlParam('campus', e.target.value)} style={{ cursor: 'pointer' }}>
-                        <option value="all">All Locations</option>
-                        {settings?.campuses?.map(campus => <option key={campus.id} value={campus.id}>{campus.name}</option>)}
-                    </select>
-                </div>
-
-                {(viewMode === 'active' || viewMode === 'offline') && (
-                    <>
-                        <div className="wm-search" style={{ flex: 'none' }}>
-                            <Calendar size={15} className="wm-search__icon" />
-                            <select className="wm-search__input" value={selectedYear} onChange={e => updateUrlParam('year', e.target.value)} style={{ cursor: 'pointer' }}>
-                                <option value="all">All Years</option>
-                                {availableYears.map(year => <option key={year} value={year}>{year} Cohort</option>)}
-                            </select>
-                        </div>
-
-                        <div className="wm-search" style={{ flex: 'none' }}>
-                            <ShieldCheck size={15} className="wm-search__icon" />
-                            <select className="wm-search__input" value={web3Status} onChange={e => updateUrlParam('web3', e.target.value)} style={{ cursor: 'pointer' }}>
-                                <option value="all">All Web3 Status</option>
-                                <option value="minted">✅ Minted (Secured)</option>
-                                <option value="pending">⏳ Pending Issuance</option>
-                            </select>
-                        </div>
-
-                        <div className="wm-search" style={{ flex: 'none' }}>
-                            <Filter size={15} className="wm-search__icon" />
-                            <select className="wm-search__input" value={filterStatus} onChange={e => updateUrlParam('status', e.target.value)} style={{ cursor: 'pointer' }}>
-                                <option value="all">All Account Statuses</option>
-                                <option value="active">Active (Fully Registered)</option>
-                                <option value="pending_setup">Pending Setup (Needs to Register)</option>
-                                <option value="dropped">Dropped / Withdrawn</option>
-                            </select>
-                        </div>
-
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', fontWeight: 600, color: showArchived ? 'var(--mlab-amber)' : 'var(--mlab-grey)', cursor: 'pointer', padding: '0.55rem 0.9rem', background: showArchived ? '#fffbeb' : 'white', border: `1px solid ${showArchived ? '#fcd34d' : 'var(--mlab-border)'}`, borderRadius: '4px' }}>
-                            <input type="checkbox" checked={showArchived} onChange={e => updateUrlParam('archived', e.target.checked)} style={{ margin: 0 }} />
-                            Show Archived ({archivedCount})
-                        </label>
-                    </>
-                )}
-
-                {hasActiveFilters && (
-                    <button
-                        type="button"
-                        className="mlab-btn mlab-btn--ghost"
-                        onClick={handleClearFilters}
-                        title="Clear all filters"
-                        style={{ padding: '0.4rem 0.75rem', background: '#fef2f2', color: '#ef4444', border: '1px solid #fecaca', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.75rem', fontWeight: 600 }}
-                    >
-                        <X size={14} /> Clear
-                    </button>
-                )}
-            </div>
-
-            {/* ── ACTION BAR ── */}
+            {/* ── ACTION / BULK RIBBON ── */}
             {selectedIds.size > 0 ? (
-                <div className="mlab-action-bar">
-                    <span className="mlab-action-bar__label">{selectedIds.size} Enrollments Selected</span>
-                    <div className="mlab-bulk-actions">
+                <div className="do-toolbar" style={{ background: 'var(--do-ink)', color: 'var(--do-surface)', borderTopColor: 'var(--do-accent)' }}>
+                    <div className="do-toolbar__left">
+                        <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.78rem', fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase' }}>
+                            {selectedIds.size} Enrollment{selectedIds.size !== 1 ? 's' : ''} Selected
+                        </span>
+                    </div>
+                    <div className="do-toolbar__right">
                         {viewMode === 'staging' && (
                             <>
-                                <button type="button" className="wm-btn wm-btn--primary" style={{ background: 'var(--mlab-green)', borderColor: 'var(--mlab-green-dark)' }} onClick={() => executeBulkAction('approve')}><ClipboardCheck size={14} /> Approve</button>
-                                <button type="button" className="wm-btn wm-btn--ghost" style={{ color: 'var(--mlab-red)', borderColor: 'var(--mlab-red)' }} onClick={() => executeBulkAction('discard')}><Trash2 size={14} /> Discard Drafts</button>
+                                <button type="button" className="do-btn do-btn--accent" onClick={() => executeBulkAction('approve')}>
+                                    <ClipboardCheck size={14} /> Approve Selected
+                                </button>
+                                <button type="button" className="do-btn do-btn--crit" onClick={() => executeBulkAction('discard')}>
+                                    <Trash2 size={14} /> Discard Drafts
+                                </button>
                             </>
                         )}
                         {viewMode === 'bootcamp' && !showArchived && (
-                            <button type="button" className="wm-btn wm-btn--primary" style={{ background: 'var(--mlab-green)', borderColor: 'var(--mlab-green-dark)' }} onClick={() => executeBulkAction('promote')}>
+                            <button type="button" className="do-btn do-btn--accent" onClick={() => executeBulkAction('promote')}>
                                 <UserCheck size={14} /> Promote to Active
                             </button>
                         )}
                         {viewMode !== 'staging' && (
                             showArchived ? (
-                                <button type="button" className="wm-btn wm-btn--ghost" style={{ color: 'var(--mlab-green)', borderColor: 'var(--mlab-green)' }} onClick={() => executeBulkAction('restore')}><RotateCcw size={14} /> Restore</button>
+                                <button type="button" className="do-btn do-btn--accent" onClick={() => executeBulkAction('restore')}>
+                                    <RotateCcw size={14} /> Restore
+                                </button>
                             ) : (
-                                <button type="button" className="wm-btn wm-btn--ghost" style={{ color: 'var(--mlab-amber)', borderColor: 'var(--mlab-amber)' }} onClick={() => executeBulkAction('archive')}><ArchiveIcon size={14} /> Archive</button>
+                                <button type="button" className="do-btn do-btn--warn" onClick={() => executeBulkAction('archive')}>
+                                    <ArchiveIcon size={14} /> Archive
+                                </button>
                             )
                         )}
                     </div>
                 </div>
             ) : (
-                <div className="mlab-standard-actions" style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center', marginBottom: '1.5rem' }}>
-                    {viewMode !== 'active' && viewMode !== 'bootcamp' && (
-                        <>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.35rem 0.5rem', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px' }}>
-                                <span style={{ fontSize: '0.65rem', fontWeight: 800, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.5px', paddingRight: '4px', borderRight: '1px solid #cbd5e1' }}>Profiles</span>
-                                <div style={{ display: 'flex', gap: '2px' }}>
-                                    <button type="button" className="wm-btn wm-btn--ghost" style={{ padding: '0.35rem 0.5rem', fontSize: '0.75rem', border: 'none', background: 'transparent' }} onClick={() => handleDownloadTemplate('enrollment', 'xlsx')} title="Download Excel Profile Template"><FileSpreadsheet size={13} color="#0ea5e9" /> .XLSX</button>
-                                    <button type="button" className="wm-btn wm-btn--ghost" style={{ padding: '0.35rem 0.5rem', fontSize: '0.75rem', border: 'none', background: 'transparent' }} onClick={() => handleDownloadTemplate('enrollment', 'csv')} title="Download CSV Profile Template"><FileText size={13} color="#0ea5e9" /> .CSV</button>
+                <div className="do-toolbar" style={{ borderTop: '1px solid var(--do-line)' }}>
+                    <div className="do-toolbar__left">
+                        {viewMode !== 'active' && viewMode !== 'bootcamp' && (
+                            <>
+                                <div className="do-field">
+                                    <span>Profiles:</span>
+                                    <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => handleDownloadTemplate('enrollment', 'xlsx')} title="Download Excel Profile Template">
+                                        <FileSpreadsheet size={12} /> .XLSX
+                                    </button>
+                                    <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => handleDownloadTemplate('enrollment', 'csv')} title="Download CSV Profile Template">
+                                        <FileText size={12} /> .CSV
+                                    </button>
+                                    <button type="button" className="do-btn do-btn--ink do-btn--xs" onClick={onUpload}>
+                                        <Upload size={12} /> Import
+                                    </button>
+                                    <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={handleExport}>
+                                        <Download size={12} /> Export
+                                    </button>
                                 </div>
-                                <button type="button" className="wm-btn wm-btn--primary" onClick={onUpload} style={{ background: '#0ea5e9', borderColor: '#0ea5e9', padding: '0.35rem 0.75rem', fontSize: '0.75rem' }} title="Import New Learner Profiles"><Upload size={13} /> Import</button>
-                                <button type="button" className="wm-btn wm-btn--ghost" onClick={handleExport} style={{ padding: '0.35rem 0.75rem', fontSize: '0.75rem', background: 'white' }}><Download size={13} /> Export</button>
+
+                                <div className="do-field">
+                                    <span>Results:</span>
+                                    <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => handleDownloadTemplate('results', 'xlsx')}>
+                                        <FileSpreadsheet size={12} /> Template
+                                    </button>
+                                    <button type="button" className="do-btn do-btn--accent do-btn--xs" onClick={() => setShowBulkResultsImporter(true)}>
+                                        <Layers size={12} /> Bulk Import Results
+                                    </button>
+                                </div>
+                            </>
+                        )}
+
+                        {viewMode === 'bootcamp' && (
+                            <div className="do-field">
+                                <span>Bootcamp:</span>
+                                <button type="button" className="do-btn do-btn--ink do-btn--xs" onClick={onUpload}>
+                                    <Upload size={12} /> Import Applicants
+                                </button>
+                                <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={handleExport}>
+                                    <Download size={12} /> Export List
+                                </button>
                             </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.35rem 0.5rem', background: '#f0fdf4', border: '1px solid #86efac', borderRadius: '6px' }}>
-                                <span style={{ fontSize: '0.65rem', fontWeight: 800, color: '#166534', textTransform: 'uppercase', letterSpacing: '0.5px', paddingRight: '4px', borderRight: '1px solid #86efac' }}>Results</span>
-                                <button type="button" className="wm-btn wm-btn--ghost" style={{ padding: '0.35rem 0.5rem', fontSize: '0.75rem', color: '#15803d', border: 'none', background: 'transparent' }} onClick={() => handleDownloadTemplate('results', 'xlsx')} title="Download Results Template"><FileSpreadsheet size={13} color="#10b981" /> Template</button>
-                                <button type="button" className="wm-btn wm-btn--primary" onClick={() => setShowBulkResultsImporter(true)} style={{ background: '#16a34a', borderColor: '#16a34a', padding: '0.35rem 0.75rem', fontSize: '0.75rem' }} title="Import Competency Results"><Layers size={13} /> Bulk Import Results</button>
-                            </div>
-                        </>
-                    )}
-                    {viewMode === 'bootcamp' && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.35rem 0.5rem', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px' }}>
-                            <button type="button" className="wm-btn wm-btn--primary" onClick={onUpload} style={{ background: '#0ea5e9', borderColor: '#0ea5e9', padding: '0.35rem 0.75rem', fontSize: '0.75rem' }} title="Import Bootcamp Applicants"><Upload size={13} /> Import Applicants</button>
-                            <button type="button" className="wm-btn wm-btn--ghost" onClick={handleExport} style={{ padding: '0.35rem 0.75rem', fontSize: '0.75rem', background: 'white' }}><Download size={13} /> Export List</button>
-                        </div>
-                    )}
-                    <button type="button" className="wm-btn wm-btn--primary" onClick={onAdd} style={{ padding: '0.45rem 1rem', marginLeft: 'auto' }}><Plus size={14} /> Add Single</button>
+                        )}
+                    </div>
+
+                    <div className="do-toolbar__right">
+                        <button type="button" className="do-btn do-btn--ink" onClick={onAdd}>
+                            <Plus size={14} /> Add Single
+                        </button>
+                    </div>
                 </div>
             )}
 
-            {/* ── TABLE ── */}
-            <div className="mlab-table-wrap">
-                <table className="mlab-table">
-                    <thead>
-                        <tr>
-                            <th style={{ width: '40px', textAlign: 'center' }}>
-                                <input type="checkbox" onChange={handleSelectAll} checked={paginatedLearners.length > 0 && selectedIds.size === paginatedLearners.filter(l => viewMode !== 'staging' || (l.idNumber && l.idNumber.trim() !== "" && !/E\+/i.test(l.idNumber))).length} />
-                            </th>
-                            <th>Learner</th>
-                            <th>Location / Cohort</th>
-                            <th>Qualification</th>
-                            <th>Status</th>
-                            <th>Web3 Status</th>
-                            <th style={{ textAlign: 'right' }}>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {paginatedLearners.map(learner => {
-                            const isSelected = selectedIds.has(learner.id);
+            {/* ── ENROLLMENTS LEDGER PANEL ── */}
+            <div className="do-panel">
+                <div className="do-panel__head">
+                    <h3>
+                        <GraduationCap size={16} />
+                        {viewMode === 'active'
+                            ? 'Active Enrollments Ledger'
+                            : viewMode === 'bootcamp'
+                                ? 'Bootcamp & Pre-selection Ledger'
+                                : viewMode === 'offline'
+                                    ? 'Offline / RPL Records'
+                                    : 'Staging Import Queue'}
+                    </h3>
+                    <span className="do-chip">
+                        Showing {rangeStart}–{rangeEnd} of {filteredLearners.length.toLocaleString()}
+                    </span>
+                </div>
 
-                            const isStagingBroken = viewMode === 'staging' && (!learner.idNumber || learner.idNumber.trim() === "" || /E\+/i.test(learner.idNumber));
-                            const rowClass = [
-                                learner.isArchived ? 'mlab-tr--archived' : '',
-                                isSelected ? 'mlab-tr--selected' : '',
-                                isStagingBroken ? 'mlab-tr--broken-staging' : ''
-                            ].filter(Boolean).join(' ');
+                <div className="mlab-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+                    <table className="mlab-table">
+                        <thead>
+                            <tr>
+                                <th style={{ width: '40px', textAlign: 'center' }}>
+                                    <input
+                                        type="checkbox"
+                                        onChange={handleSelectAll}
+                                        checked={selectableOnPage.length > 0 && selectedIds.size === selectableOnPage.length}
+                                    />
+                                </th>
+                                <th>Learner</th>
+                                <th>Location / Cohort</th>
+                                <th>Qualification</th>
+                                <th>Status</th>
+                                <th>Web3 Status</th>
+                                <th style={{ textAlign: 'right' }}>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {paginatedLearners.map(learner => {
+                                const isSelected = selectedIds.has(learner.id);
+                                const isStagingBroken = viewMode === 'staging' && (!learner.idNumber || learner.idNumber.trim() === "" || /E\+/i.test(learner.idNumber));
 
-                            const isDormant = !learner.enrollmentId;
+                                const isDormant = !learner.enrollmentId;
+                                const cohortObj = isDormant ? null : cohortDict[learner.cohortId || ''];
+                                const cohortName = cohortObj ? cohortObj.name : 'Unassigned';
 
-                            const cohortObj = isDormant ? null : cohortDict[learner.cohortId || ''];
-                            const cohortName = cohortObj ? cohortObj.name : 'Unassigned';
+                                const activeCampusId = isDormant ? null : (learner.campusId || cohortObj?.campusId);
+                                const campusName = activeCampusId && campusDict[activeCampusId] ? campusDict[activeCampusId].name : 'Location Pending';
 
-                            const activeCampusId = isDormant ? null : (learner.campusId || cohortObj?.campusId);
-                            const campusName = activeCampusId && campusDict[activeCampusId] ? campusDict[activeCampusId].name : 'Location Pending';
+                                const activeProgId = isDormant ? null : ((learner as any).programmeId || (learner as any).qualificationId || cohortDict[learner.cohortId || '']?.programmeId || cohortDict[learner.cohortId || '']?.qualificationId);
+                                const progObj = activeProgId ? progDict[activeProgId] : null;
 
-                            const activeProgId = isDormant ? null : ((learner as any).programmeId || (learner as any).qualificationId || cohortDict[learner.cohortId || '']?.programmeId || cohortDict[learner.cohortId || '']?.qualificationId);
-                            const progObj = activeProgId ? progDict[activeProgId] : null;
+                                const qualName = progObj ? progObj.name : (learner.qualification?.name || 'No Qualification');
+                                const saqaId = progObj ? progObj.saqaId : (learner.qualification?.saqaId || '');
 
-                            const qualName = progObj ? progObj.name : (learner.qualification?.name || 'No Qualification');
-                            const saqaId = progObj ? progObj.saqaId : (learner.qualification?.saqaId || '');
+                                const isPendingSetup = !learner.profileCompleted && !learner.isOffline && !learner.isBootcamp && viewMode !== 'staging';
 
-                            const isPendingSetup = !learner.profileCompleted && !learner.isOffline && !learner.isBootcamp && viewMode !== 'staging';
+                                const otherEnrollments = learner.idNumber ? learners.filter(l => l.idNumber === learner.idNumber && l.id !== learner.id) : [];
+                                const isReturning = otherEnrollments.length > 0;
+                                const multiCohortNames = otherEnrollments.map(l => {
+                                    const c = cohortDict[l.cohortId || ''];
+                                    return c ? c.name : (l.isBootcamp ? 'Bootcamp' : 'Unassigned Record');
+                                }).filter(Boolean).join(' | ');
 
-                            const otherEnrollments = learner.idNumber ? learners.filter(l => l.idNumber === learner.idNumber && l.id !== learner.id) : [];
-                            const isReturning = otherEnrollments.length > 0;
-                            const multiCohortNames = otherEnrollments.map(l => {
-                                const c = cohortDict[l.cohortId || ''];
-                                return c ? c.name : (l.isBootcamp ? 'Bootcamp' : 'Unassigned Record');
-                            }).filter(Boolean).join(' | ');
+                                const rowTone = isStagingBroken
+                                    ? 'do-t-crit'
+                                    : learner.isArchived || learner.status === 'dropped'
+                                        ? 'do-t-neutral'
+                                        : isPendingSetup || viewMode === 'staging'
+                                            ? 'do-t-warn'
+                                            : 'do-t-ok';
 
-                            return (
-                                <tr key={learner.id} className={rowClass} style={isStagingBroken ? { background: '#fff1f2', borderLeft: '4px solid var(--mlab-red)' } : {}}>
-                                    <td style={{ textAlign: 'center' }}>
-                                        <input type="checkbox" checked={isSelected} onChange={() => handleSelectOne(learner)} disabled={isStagingBroken} />
-                                    </td>
-                                    <td>
-                                        <div className="mlab-cell-content">
-                                            <div className="mlab-cell-header">
-                                                <span className="mlab-cell-name">{learner.fullName}</span>
-                                                {learner.isArchived && <span className="mlab-mini-badge mlab-mini-badge--archived">Archived</span>}
+                                return (
+                                    <tr
+                                        key={learner.id}
+                                        className={`do-reg-row ${rowTone}`}
+                                        style={isStagingBroken ? { background: '#fef2f2' } : isSelected ? { background: 'var(--do-tint)' } : undefined}
+                                    >
+                                        <td style={{ textAlign: 'center' }}>
+                                            <input type="checkbox" checked={isSelected} onChange={() => handleSelectOne(learner)} disabled={isStagingBroken} />
+                                        </td>
 
-                                                {isReturning && (
-                                                    <span className="mlab-mini-badge mlab-mini-badge--multi" title={`Also enrolled in: ${multiCohortNames}`}>
-                                                        <History size={10} /> Multi-Course ({otherEnrollments.length + 1})
+                                        <td>
+                                            <div className="do-reg-learner">
+                                                <span className="do-reg-avatar">
+                                                    {(learner.fullName || '?').charAt(0)}
+                                                </span>
+                                                <div className="do-reg-learner__meta">
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                                        <strong>{learner.fullName}</strong>
+                                                        {learner.isArchived && <span className="do-status do-t-neutral">Archived</span>}
+                                                        {isReturning && (
+                                                            <span className="do-status do-t-info" title={`Also enrolled in: ${multiCohortNames}`}>
+                                                                <History size={10} /> Multi-Course ({otherEnrollments.length + 1})
+                                                            </span>
+                                                        )}
+                                                        {viewMode === 'staging' && (learner as any).isExistingUser && (
+                                                            <span className="do-status do-t-info">
+                                                                <UserCheck size={10} /> Existing Profile
+                                                            </span>
+                                                        )}
+                                                    </div>
+
+                                                    <span>
+                                                        {isStagingBroken ? (
+                                                            /E\+/i.test(learner.idNumber || "") ? (
+                                                                <strong style={{ color: '#b91c1c', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                                    <AlertTriangle size={11} /> Corrupted Key: Scientific Notation Truncation Error
+                                                                </strong>
+                                                            ) : (
+                                                                <strong style={{ color: '#b91c1c', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                                    <AlertTriangle size={11} /> Missing ID Anchor — Cannot Import
+                                                                </strong>
+                                                            )
+                                                        ) : (
+                                                            `${learner.idNumber} · ${learner.trainingStartDate?.substring(0, 4) || 'No Year'}`
+                                                        )}
                                                     </span>
-                                                )}
-                                            </div>
-
-                                            <div className="mlab-cell-sub">
-                                                {isStagingBroken ? (
-                                                    /E\+/i.test(learner.idNumber || "") ? (
-                                                        <span style={{ color: 'var(--mlab-red)', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }} title="Excel stripped the trailing digits of this profile upon export. Wont pass DB security checks.">
-                                                            <AlertTriangle size={12} /> Corrupted Key: Scientific Notation Truncation Error
-                                                        </span>
-                                                    ) : (
-                                                        <span style={{ color: 'var(--mlab-red)', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                                            <AlertTriangle size={12} /> Missing ID Anchor — Cannot Import
-                                                        </span>
-                                                    )
-                                                ) : (
-                                                    `${learner.idNumber} • ${learner.trainingStartDate?.substring(0, 4) || "No Year"}`
-                                                )}
-                                            </div>
-
-                                            {viewMode === 'staging' && (learner as any).isExistingUser && (
-                                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginTop: '4px', padding: '2px 6px', background: '#e0f2fe', color: '#0369a1', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase' }}>
-                                                    <UserCheck size={10} /> Existing Profile
                                                 </div>
-                                            )}
-                                        </div>
-                                    </td>
-                                    <td>
-                                        <div className="mlab-cell-cohort">
-                                            <MapPin size={13} className="cohort-icon" style={{ color: isDormant ? 'var(--mlab-grey)' : 'var(--mlab-green)' }} />
-                                            <span style={{ fontSize: '0.8rem', fontWeight: 600, color: isDormant ? 'var(--mlab-grey)' : 'var(--mlab-blue)' }}>{campusName}</span>
-                                        </div>
-                                        <div className="mlab-cell-cohort" style={{ marginTop: '2px' }}>
-                                            <Users size={12} className="cohort-icon" style={{ color: isDormant ? 'var(--mlab-grey)' : '' }} />
-                                            <span className={`mlab-cell-sub ${isDormant ? 'text-red' : ''}`}>{cohortName}</span>
-                                        </div>
-                                    </td>
-                                    <td>
-                                        <div className="mlab-cell-qual" title={qualName}>{qualName}</div>
-                                        <div className="mlab-cell-sub">{saqaId}</div>
-                                    </td>
-                                    <td>
-                                        {learner.isArchived ? <span className="mlab-badge mlab-badge--archived">Archived</span>
-                                            : viewMode === 'staging' ? (
-                                                isStagingBroken ? <span className="mlab-badge" style={{ background: '#fecdd3', color: '#9f1239', border: '1px solid #fda4af' }}>Corrupted</span>
-                                                    : <span className="mlab-badge mlab-badge--draft">Draft</span>
-                                            )
-                                                : learner.isBootcamp ? <span className="mlab-badge" style={{ background: '#f0fdf4', color: '#166534', border: '1px solid #bbf7d0' }}>Applicant</span>
-                                                    : learner.isOffline ? <span className="mlab-badge mlab-badge--offline">Offline / RPL</span>
-                                                        : isPendingSetup ? <span className="mlab-badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a' }}>Pending Setup</span>
-                                                            : learner.status === 'dropped' ? <span className="mlab-badge mlab-badge--archived">Dropped</span>
-                                                                : isDormant ? <span className="mlab-badge" style={{ background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' }}>Unassigned</span>
-                                                                    : <span className="mlab-badge mlab-badge--active">Active</span>
-                                        }
-                                    </td>
-                                    <td>
-                                        {viewMode === 'staging' ? <span className="web3-status pending">Awaiting Approval</span>
-                                            : learner.isBlockchainVerified ? <div className="web3-status secured"><div className="status-dot green"></div> Secured</div>
-                                                : <div className="web3-status pending"><div className="status-dot amber"></div> Pending Mint</div>
-                                        }
-                                    </td>
-                                    <td style={{ textAlign: 'right' }}>
-                                        <div className="mlab-icon-btn-group" style={{ justifyContent: 'flex-end' }}>
-                                            {viewMode === 'staging' && (
-                                                <button
-                                                    type="button"
-                                                    className="mlab-icon-btn mlab-icon-btn--green"
-                                                    style={isStagingBroken ? { opacity: 0.4, cursor: 'not-allowed', background: '#cbd5e1', color: '#94a3b8', border: 'none' } : {}}
-                                                    onClick={() => { if (!isStagingBroken) { setApprovalMode('standard'); setApprovingLearners([learner]); } }}
-                                                    disabled={isStagingBroken}
-                                                    title={isStagingBroken ? "Approval Blocked: Structural validation failed" : "Approve & Import"}
-                                                >
-                                                    <ClipboardCheck size={14} />
-                                                </button>
-                                            )}
-                                            {viewMode === 'bootcamp' && !learner.isArchived && (
-                                                <button type="button" className="mlab-icon-btn mlab-icon-btn--green" onClick={() => setPromotingLearners([learner])} title="Promote to Active Enrollment">
-                                                    <UserCheck size={14} />
-                                                </button>
-                                            )}
-                                            <button type="button" className="mlab-icon-btn mlab-icon-btn--blue" onClick={() => onEdit(learner)} title="Edit Details"><Edit size={14} /></button>
-                                            {viewMode !== 'staging' && !learner.isArchived && !showArchived && (
-                                                <>
+                                            </div>
+                                        </td>
+
+                                        <td>
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem', fontWeight: 700, color: isDormant ? 'var(--do-muted)' : 'var(--do-ink)' }}>
+                                                    <MapPin size={12} color={isDormant ? 'var(--do-muted)' : 'var(--do-accent-deep)'} />
+                                                    {campusName}
+                                                </span>
+                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.75rem', color: isDormant ? '#dc2626' : 'var(--do-muted)' }}>
+                                                    <Users size={11} />
+                                                    {cohortName}
+                                                </span>
+                                            </div>
+                                        </td>
+
+                                        <td>
+                                            <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--do-ink)' }} title={qualName}>{qualName}</div>
+                                            <div style={{ fontSize: '0.72rem', fontFamily: 'monospace', color: 'var(--do-muted)' }}>{saqaId}</div>
+                                        </td>
+
+                                        <td>
+                                            {learner.isArchived ? <span className="do-status do-t-neutral">Archived</span>
+                                                : viewMode === 'staging' ? (
+                                                    isStagingBroken
+                                                        ? <span className="do-status do-t-crit">Corrupted</span>
+                                                        : <span className="do-status do-t-warn">Draft</span>
+                                                )
+                                                    : learner.isBootcamp ? <span className="do-status do-t-ok">Applicant</span>
+                                                        : learner.isOffline ? <span className="do-status do-t-violet">Offline / RPL</span>
+                                                            : isPendingSetup ? <span className="do-status do-t-warn">Pending Setup</span>
+                                                                : learner.status === 'dropped' ? <span className="do-status do-t-crit">Dropped</span>
+                                                                    : isDormant ? <span className="do-status do-t-neutral">Unassigned</span>
+                                                                        : <span className="do-status do-t-ok">Active</span>
+                                            }
+                                        </td>
+
+                                        <td>
+                                            {viewMode === 'staging'
+                                                ? <span className="do-status do-t-neutral">Awaiting Approval</span>
+                                                : learner.isBlockchainVerified
+                                                    ? <span className="do-status do-t-ok"><i className="do-dot" /> Secured</span>
+                                                    : <span className="do-status do-t-warn">Pending Mint</span>
+                                            }
+                                        </td>
+
+                                        <td style={{ textAlign: 'right' }}>
+                                            <div className="mlab-icon-btn-group" style={{ justifyContent: 'flex-end' }}>
+                                                {viewMode === 'staging' && (
                                                     <button
                                                         type="button"
-                                                        className="mlab-icon-btn mlab-icon-btn--emerald"
-                                                        onClick={(e) => {
-                                                            e.preventDefault();
-                                                            e.stopPropagation();
-                                                            navigate('/admin?tab=studio', { state: { learner } });
-                                                        }}
-                                                        title="Issue Certificate in Studio"
+                                                        className="mlab-icon-btn mlab-icon-btn--green"
+                                                        style={isStagingBroken ? { opacity: 0.4, cursor: 'not-allowed', background: '#cbd5e1', color: '#94a3b8', border: 'none' } : {}}
+                                                        onClick={() => { if (!isStagingBroken) { setApprovalMode('standard'); setApprovingLearners([learner]); } }}
+                                                        disabled={isStagingBroken}
+                                                        title={isStagingBroken ? "Approval Blocked: Structural validation failed" : "Approve & Import"}
                                                     >
-                                                        <Award size={14} />
+                                                        <ClipboardCheck size={14} />
                                                     </button>
-                                                    <button type="button" className="mlab-icon-btn mlab-icon-btn--blue" onClick={() => navigate(`/sor/${learner.id}`)} title="View Results"><Eye size={14} /></button>
-                                                    <button type="button" className="mlab-icon-btn mlab-icon-btn--blue" style={{ color: copiedId === learner.idNumber ? 'var(--mlab-emerald)' : '' }} onClick={() => handleCopyLink(learner.id, learner.idNumber)} title="Copy Public Verifier Link">{copiedId === learner.idNumber ? <ClipboardCheck size={14} /> : <Share2 size={14} />}</button>
-                                                    {viewMode === 'active' && isPendingSetup && <button type="button" className="mlab-icon-btn" style={{ color: '#d97706', background: '#fef3c7', border: '1px solid #fde68a' }} onClick={() => handleForceActive(learner)} title="Force Active Status"><CheckSquare size={14} /></button>}
-                                                    {viewMode === 'active' && <button type="button" className={`mlab-icon-btn ${learner.profileCompleted ? '' : 'mlab-icon-btn--green'}`} style={learner.profileCompleted ? { background: '#f8fafc', color: '#cbd5e1', cursor: 'not-allowed', border: '1px solid #e2e8f0' } : {}} onClick={() => !learner.profileCompleted && onInvite(learner)} disabled={learner.profileCompleted} title={learner.profileCompleted ? 'Learner registered' : 'Send Invite'}>{learner.profileCompleted ? <UserCheck size={14} /> : <Mail size={14} />}</button>}
-                                                    <button type="button" className="mlab-icon-btn mlab-icon-btn--amber" onClick={() => onArchive(learner)} title="Archive Record"><ArchiveIcon size={14} /></button>
-                                                </>
-                                            )}
-                                            {(viewMode === 'offline' || viewMode === 'bootcamp' || learner.isArchived) && <button type="button" className="mlab-icon-btn mlab-icon-btn--red" onClick={() => setDeletingLearner(learner)} title="Delete Permanently"><Trash2 size={14} /></button>}
-                                            {viewMode !== 'staging' && learner.isArchived && <button type="button" className="mlab-icon-btn mlab-icon-btn--emerald" onClick={() => onRestore(learner)} title="Restore"><RotateCcw size={14} /></button>}
-                                            {viewMode === 'staging' && <button type="button" className="mlab-icon-btn mlab-icon-btn--red" onClick={() => setDiscardingLearner(learner)} title="Discard Draft"><X size={14} /></button>}
-                                        </div>
-                                    </td>
-                                </tr>
-                            );
-                        })}
-                    </tbody>
-                </table>
+                                                )}
+                                                {viewMode === 'bootcamp' && !learner.isArchived && (
+                                                    <button type="button" className="mlab-icon-btn mlab-icon-btn--green" onClick={() => setPromotingLearners([learner])} title="Promote to Active Enrollment">
+                                                        <UserCheck size={14} />
+                                                    </button>
+                                                )}
+                                                <button type="button" className="mlab-icon-btn mlab-icon-btn--blue" onClick={() => onEdit(learner)} title="Edit Details"><Edit size={14} /></button>
+                                                {viewMode !== 'staging' && !learner.isArchived && !showArchived && (
+                                                    <>
+                                                        <button
+                                                            type="button"
+                                                            className="mlab-icon-btn mlab-icon-btn--emerald"
+                                                            onClick={(e) => {
+                                                                e.preventDefault();
+                                                                e.stopPropagation();
+                                                                navigate('/admin?tab=studio', { state: { learner } });
+                                                            }}
+                                                            title="Issue Certificate in Studio"
+                                                        >
+                                                            <Award size={14} />
+                                                        </button>
+                                                        <button type="button" className="mlab-icon-btn mlab-icon-btn--blue" onClick={() => navigate(`/sor/${learner.id}`)} title="View Results"><Eye size={14} /></button>
+                                                        <button type="button" className="mlab-icon-btn mlab-icon-btn--blue" style={{ color: copiedId === learner.idNumber ? 'var(--mlab-emerald)' : '' }} onClick={() => handleCopyLink(learner.id, learner.idNumber)} title="Copy Public Verifier Link">{copiedId === learner.idNumber ? <ClipboardCheck size={14} /> : <Share2 size={14} />}</button>
+                                                        {viewMode === 'active' && isPendingSetup && <button type="button" className="mlab-icon-btn" style={{ color: '#d97706', background: '#fef3c7', border: '1px solid #fde68a' }} onClick={() => handleForceActive(learner)} title="Force Active Status"><CheckSquare size={14} /></button>}
+                                                        {viewMode === 'active' && <button type="button" className={`mlab-icon-btn ${learner.profileCompleted ? '' : 'mlab-icon-btn--green'}`} style={learner.profileCompleted ? { background: '#f8fafc', color: '#cbd5e1', cursor: 'not-allowed', border: '1px solid #e2e8f0' } : {}} onClick={() => !learner.profileCompleted && onInvite(learner)} disabled={learner.profileCompleted} title={learner.profileCompleted ? 'Learner registered' : 'Send Invite'}>{learner.profileCompleted ? <UserCheck size={14} /> : <Mail size={14} />}</button>}
+                                                        <button type="button" className="mlab-icon-btn mlab-icon-btn--amber" onClick={() => onArchive(learner)} title="Archive Record"><ArchiveIcon size={14} /></button>
+                                                    </>
+                                                )}
+                                                {(viewMode === 'offline' || viewMode === 'bootcamp' || learner.isArchived) && <button type="button" className="mlab-icon-btn mlab-icon-btn--red" onClick={() => setDeletingLearner(learner)} title="Delete Permanently"><Trash2 size={14} /></button>}
+                                                {viewMode !== 'staging' && learner.isArchived && <button type="button" className="mlab-icon-btn mlab-icon-btn--emerald" onClick={() => onRestore(learner)} title="Restore"><RotateCcw size={14} /></button>}
+                                                {viewMode === 'staging' && <button type="button" className="mlab-icon-btn mlab-icon-btn--red" onClick={() => setDiscardingLearner(learner)} title="Discard Draft"><X size={14} /></button>}
+                                            </div>
+                                        </td>
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                    </table>
 
-                {/* ── EMPTY STATE ── */}
-                {filteredLearners.length === 0 && (
-                    <div className="wm-empty" style={{ margin: '3rem auto', maxWidth: '600px', border: 'none', background: 'transparent' }}>
-                        <div className="wm-empty__icon"><AlertTriangle size={36} color="var(--mlab-amber)" /></div>
-                        <p className="wm-empty__title">No Enrollments Found</p>
-                        <p className="wm-empty__desc">
-                            {viewMode === 'active' ? (showArchived ? "No archived records found." : "No active learners found matching your criteria.") : viewMode === 'bootcamp' ? (showArchived ? "No archived bootcamp records found." : "No bootcamp applicants found.") : viewMode === 'offline' ? (showArchived ? "No archived offline records found." : "No offline learners found. Upload an SoR CSV to import one.") : "Staging area is empty. Import a CSV to get started."}
-                        </p>
+                    {/* ── EMPTY STATE ── */}
+                    {filteredLearners.length === 0 && (
+                        <div className="do-empty">
+                            {viewMode === 'active'
+                                ? (showArchived ? "No archived records found." : "No active learners found matching your criteria.")
+                                : viewMode === 'bootcamp'
+                                    ? (showArchived ? "No archived bootcamp records found." : "No bootcamp applicants found.")
+                                    : viewMode === 'offline'
+                                        ? (showArchived ? "No archived offline records found." : "No offline learners found. Upload an SoR CSV to import one.")
+                                        : "Staging area is empty. Import a CSV to get started."}
+                        </div>
+                    )}
+                </div>
+
+                {/* ── PAGINATION PANEL CONTROLS ── */}
+                {filteredLearners.length > 0 && (
+                    <div className="do-pagination">
+                        <span>
+                            Showing <strong>{rangeStart}</strong>–<strong>{rangeEnd}</strong> of <strong>{filteredLearners.length.toLocaleString()}</strong> records
+                        </span>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <div className="do-field" style={{ height: 32 }}>
+                                <span>Per page:</span>
+                                <select
+                                    value={itemsPerPage}
+                                    onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                                    aria-label="Select items per page"
+                                >
+                                    {PAGE_SIZE_OPTIONS.map(opt => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <button
+                                type="button"
+                                className="do-btn do-btn--outline"
+                                onClick={() => updateUrlParam('page', safePage - 1)}
+                                disabled={safePage <= 1}
+                            >
+                                <ChevronLeft size={14} /> Prev
+                            </button>
+
+                            <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.78rem', fontWeight: 700, padding: '0 6px', color: 'var(--do-ink)' }}>
+                                Page {safePage} of {totalPages}
+                            </span>
+
+                            <button
+                                type="button"
+                                className="do-btn do-btn--outline"
+                                onClick={() => updateUrlParam('page', safePage + 1)}
+                                disabled={safePage >= totalPages}
+                            >
+                                Next <ChevronRight size={14} />
+                            </button>
+                        </div>
                     </div>
                 )}
             </div>
 
-            {/* ── PAGINATION PANEL CONTROLS ── */}
-            {totalPages > 1 && (
-                <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.5rem', padding: '1.5rem', borderTop: '1px solid var(--mlab-border)', background: 'white' }}>
-                    <button type="button" className="mlab-btn mlab-btn--ghost mlab-btn--sm" onClick={() => updateUrlParam('page', currentPage - 1)} disabled={currentPage === 1}>
-                        <ChevronLeft size={16} /> Prev
-                    </button>
-                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.85rem', color: 'var(--mlab-blue)', fontWeight: 600 }}>
-                        Page {currentPage} of {totalPages} (Total: {filteredLearners.length})
-                    </span>
-                    <button type="button" className="mlab-btn mlab-btn--ghost mlab-btn--sm" onClick={() => updateUrlParam('page', currentPage + 1)} disabled={currentPage === totalPages}>
-                        Next <ChevronRight size={16} />
-                    </button>
-                </div>
+            {showBulkResultsImporter && createPortal(
+                <BulkResultsImportModal
+                    existingLearners={learners}
+                    cohorts={activeCohorts || []}
+                    programmes={programmes || []}
+                    onClose={() => setShowBulkResultsImporter(false)}
+                    onSaveAll={handleSaveBulkResults}
+                />,
+                document.body
             )}
 
-            {showBulkResultsImporter && createPortal(<BulkResultsImportModal existingLearners={learners} cohorts={activeCohorts || []} programmes={programmes || []} onClose={() => setShowBulkResultsImporter(false)} onSaveAll={handleSaveBulkResults} />, document.body)}
-
+            {/* APPROVE MODAL */}
             {approvingLearners && approvingLearners.length > 0 && createPortal(
-                <div className="wm-overlay animate-fade-in" onClick={() => setApprovingLearners(null)} style={{ zIndex: 99999 }}>
-                    <div className="wm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px' }}>
-                        <div className="wm-modal__header" style={{ borderBottom: '1px solid var(--mlab-border)', paddingBottom: '1rem' }}>
-                            <div className="wm-modal__header-icon" style={{ background: '#e0f2fe', color: '#0ea5e9' }}><CheckSquare size={20} /></div>
-                            <div>
-                                <h2 className="wm-modal__title">Approve {approvingLearners.length} Enrollment{approvingLearners.length > 1 ? 's' : ''}</h2>
-                                <p className="wm-modal__subtitle">Select how these profiles should be activated in the system.</p>
+                <div className="do-page do-modal-overlay" onClick={() => setApprovingLearners(null)}>
+                    <div className="do-modal do-t-info" onClick={e => e.stopPropagation()} style={{ maxWidth: 580 }}>
+                        <div className="do-modal__head">
+                            <div className="do-card__icon"><CheckSquare size={18} /></div>
+                            <div className="do-modal__titles">
+                                <h2>Approve {approvingLearners.length} Enrollment{approvingLearners.length > 1 ? 's' : ''}</h2>
+                                <p>Select how these profiles should be activated in the system.</p>
                             </div>
-                            <button type="button" className="wm-modal__close" onClick={() => setApprovingLearners(null)} disabled={isApproving}><X size={18} /></button>
+                            <button type="button" className="do-modal__close" onClick={() => setApprovingLearners(null)} disabled={isApproving}>
+                                <X size={16} />
+                            </button>
                         </div>
-                        <div className="wm-modal__body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', padding: '16px', background: approvalMode === 'standard' ? '#f0fdf4' : '#f8fafc', border: `2px solid ${approvalMode === 'standard' ? '#22c55e' : '#cbd5e1'}`, borderRadius: '8px', cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <input type="radio" name="approval_mode" value="standard" checked={approvalMode === 'standard'} onChange={() => setApprovalMode('standard')} style={{ marginTop: '4px', width: '18px', height: '18px', accentColor: '#22c55e' }} />
-                                <div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--mlab-midnight)', fontWeight: 700, fontSize: '1rem', marginBottom: '4px' }}><Mail size={16} color={approvalMode === 'standard' ? '#16a34a' : 'var(--mlab-grey)'} /> Standard Activation</div>
-                                    <p style={{ margin: 0, fontSize: '0.85rem', color: '#475569', lineHeight: 1.4 }}>Creates live Firebase Auth accounts. Learners will receive an email invitation to set up their password and access the platform.</p>
+
+                        <div className="do-modal__body">
+                            <label
+                                className="do-modal__subject"
+                                style={{
+                                    cursor: 'pointer',
+                                    borderLeftColor: approvalMode === 'standard' ? 'var(--do-accent-deep)' : 'var(--do-line)',
+                                    background: approvalMode === 'standard' ? 'var(--do-accent-bg)' : 'var(--do-canvas)'
+                                }}
+                            >
+                                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                                    <input
+                                        type="radio"
+                                        name="approval_mode"
+                                        value="standard"
+                                        checked={approvalMode === 'standard'}
+                                        onChange={() => setApprovalMode('standard')}
+                                        style={{ marginTop: 3 }}
+                                    />
+                                    <div>
+                                        <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                            <Mail size={14} /> Standard Activation
+                                        </strong>
+                                        <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--do-muted)', lineHeight: 1.45 }}>
+                                            Creates live Firebase Auth accounts. Learners receive an email invitation to set up their password and access the platform.
+                                        </p>
+                                    </div>
                                 </div>
                             </label>
-                            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', padding: '16px', background: approvalMode === 'shadow' ? '#eff6ff' : '#f8fafc', border: `2px solid ${approvalMode === 'shadow' ? '#3b82f6' : '#cbd5e1'}`, borderRadius: '8px', cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <input type="radio" name="approval_mode" value="shadow" checked={approvalMode === 'shadow'} onChange={() => setApprovalMode('shadow')} style={{ marginTop: '4px', width: '18px', height: '18px', accentColor: '#3b82f6' }} />
-                                <div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--mlab-midnight)', fontWeight: 700, fontSize: '1rem', marginBottom: '4px' }}><MonitorOff size={16} color={approvalMode === 'shadow' ? '#2563eb' : 'var(--mlab-grey)'} /> Shadow Profiles (Bootcamp)</div>
-                                    <p style={{ margin: 0, fontSize: '0.85rem', color: '#475569', lineHeight: 1.4 }}>Enrolls them in the active cohort for attendance tracking <strong>without</strong> creating a login account or sending emails.</p>
+
+                            <label
+                                className="do-modal__subject"
+                                style={{
+                                    cursor: 'pointer',
+                                    borderLeftColor: approvalMode === 'shadow' ? '#0284c7' : 'var(--do-line)',
+                                    background: approvalMode === 'shadow' ? '#f0f9ff' : 'var(--do-canvas)'
+                                }}
+                            >
+                                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                                    <input
+                                        type="radio"
+                                        name="approval_mode"
+                                        value="shadow"
+                                        checked={approvalMode === 'shadow'}
+                                        onChange={() => setApprovalMode('shadow')}
+                                        style={{ marginTop: 3 }}
+                                    />
+                                    <div>
+                                        <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                            <MonitorOff size={14} /> Shadow Profiles (Bootcamp)
+                                        </strong>
+                                        <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--do-muted)', lineHeight: 1.45 }}>
+                                            Enrolls them in the active cohort for attendance tracking <strong>without</strong> creating a login account or sending emails.
+                                        </p>
+                                    </div>
                                 </div>
                             </label>
-                            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', padding: '16px', background: approvalMode === 'offline' ? '#fdf4ff' : '#f8fafc', border: `2px solid ${approvalMode === 'offline' ? '#d946ef' : '#cbd5e1'}`, borderRadius: '8px', cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <input type="radio" name="approval_mode" value="offline" checked={approvalMode === 'offline'} onChange={() => setApprovalMode('offline')} style={{ marginTop: '4px', width: '18px', height: '18px', accentColor: '#d946ef' }} />
-                                <div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--mlab-midnight)', fontWeight: 700, fontSize: '1rem', marginBottom: '4px' }}><UserMinus size={16} color={approvalMode === 'offline' ? '#c026d3' : 'var(--mlab-grey)'} /> Offline / RPL</div>
-                                    <p style={{ margin: 0, fontSize: '0.85rem', color: '#475569', lineHeight: 1.4 }}>Flags records as purely offline. Skips authentication completely and maps them to the legacy Offline/RPL ledger view.</p>
+
+                            <label
+                                className="do-modal__subject"
+                                style={{
+                                    cursor: 'pointer',
+                                    borderLeftColor: approvalMode === 'offline' ? '#7c3aed' : 'var(--do-line)',
+                                    background: approvalMode === 'offline' ? '#f5f3ff' : 'var(--do-canvas)'
+                                }}
+                            >
+                                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                                    <input
+                                        type="radio"
+                                        name="approval_mode"
+                                        value="offline"
+                                        checked={approvalMode === 'offline'}
+                                        onChange={() => setApprovalMode('offline')}
+                                        style={{ marginTop: 3 }}
+                                    />
+                                    <div>
+                                        <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                            <UserMinus size={14} /> Offline / RPL
+                                        </strong>
+                                        <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--do-muted)', lineHeight: 1.45 }}>
+                                            Flags records as purely offline. Skips authentication completely and maps them to the Offline / RPL ledger view.
+                                        </p>
+                                    </div>
                                 </div>
                             </label>
                         </div>
-                        <div className="wm-modal__footer">
-                            <button type="button" className="wm-btn wm-btn--ghost" onClick={() => setApprovingLearners(null)} disabled={isApproving}>Cancel</button>
-                            <button type="button" className="wm-btn wm-btn--primary" onClick={handleConfirmApprove} disabled={isApproving}>
-                                {isApproving ? <><Loader2 className="spin" size={16} /> Processing...</> : <><CheckCircle size={16} /> Confirm Import</>}
+
+                        <div className="do-modal__foot">
+                            <button type="button" className="do-btn do-btn--outline" onClick={() => setApprovingLearners(null)} disabled={isApproving}>
+                                Cancel
+                            </button>
+                            <button type="button" className="do-btn do-btn--accent" onClick={handleConfirmApprove} disabled={isApproving}>
+                                {isApproving ? <><Loader2 className="spin" size={14} /> Processing…</> : <><CheckCircle size={14} /> Confirm Import</>}
                             </button>
                         </div>
                     </div>
@@ -1112,26 +1487,61 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
                 document.body
             )}
 
-            {discardingLearner && createPortal(<StatusModal type="error" title="Discard Staged Record" message={`Are you sure you want to discard the draft for ${discardingLearner.fullName}? This action will permanently remove them from the Staging Area.`} confirmText={isDiscarding ? "Discarding..." : "Yes, Discard It"} onClose={handleConfirmDiscard} onCancel={() => setDiscardingLearner(null)} />, document.body)}
+            {discardingLearner && createPortal(
+                <StatusModal
+                    type="error"
+                    title="Discard Staged Record"
+                    message={`Are you sure you want to discard the draft for ${discardingLearner.fullName}? This action will permanently remove them from the Staging Area.`}
+                    confirmText={isDiscarding ? "Discarding..." : "Yes, Discard It"}
+                    onClose={handleConfirmDiscard}
+                    onCancel={() => setDiscardingLearner(null)}
+                />,
+                document.body
+            )}
 
+            {/* PERMANENT DELETION MODAL */}
             {deletingLearner && createPortal(
-                <div className="mlab-modal-overlay" style={{ zIndex: 99999 }}>
-                    <div className="mlab-modal mlab-modal--sm">
-                        <div className="mlab-modal__header">
-                            <div className="mlab-modal__title-group"><AlertCircle size={20} color="var(--mlab-red)" /><h2>Permanent Deletion</h2></div>
-                            <button type="button" className="mlab-modal__close" onClick={() => setDeletingLearner(null)}><X size={20} /></button>
-                        </div>
-                        <div className="mlab-modal__body">
-                            <p className="mlab-modal__warning">You are about to permanently delete <strong>{deletingLearner.fullName}</strong>. This action is recorded in the audit logs and cannot be undone.</p>
-                            <div className="mlab-form-group">
-                                <label>Reason for Deletion <span className="text-red">*</span></label>
-                                <textarea className="mlab-input" placeholder="e.g., Duplicate entry, incorrect SAQA mapping, learner withdrew..." value={deleteReason} onChange={e => setDeleteReason(e.target.value)} rows={3} />
+                <div className="do-page do-modal-overlay" onClick={() => setDeletingLearner(null)}>
+                    <div className="do-modal do-t-crit" onClick={e => e.stopPropagation()} style={{ maxWidth: 480 }}>
+                        <div className="do-modal__head">
+                            <div className="do-card__icon"><AlertCircle size={18} /></div>
+                            <div className="do-modal__titles">
+                                <h2>Permanent Deletion</h2>
+                                <p>Audit-logged irreversible action.</p>
                             </div>
-                            <div className="mlab-modal__audit-log"><strong>Logged Action:</strong> Admin {currentUser?.fullName || 'User'} is performing this delete.</div>
+                            <button type="button" className="do-modal__close" onClick={() => setDeletingLearner(null)}>
+                                <X size={16} />
+                            </button>
                         </div>
-                        <div className="mlab-modal__footer">
-                            <button type="button" className="wm-btn wm-btn--ghost" onClick={() => setDeletingLearner(null)}>Cancel</button>
-                            <button type="button" className="mlab-btn mlab-btn--red" disabled={!deleteReason.trim() || isDeleting} onClick={handleConfirmDelete}>{isDeleting ? <Loader2 className="spin" size={16} /> : "Confirm Delete"}</button>
+
+                        <div className="do-modal__body">
+                            <div className="do-modal__subject" style={{ borderLeftColor: '#dc2626', background: '#fef2f2' }}>
+                                <span style={{ color: '#b91c1c' }}>Target Profile</span>
+                                <strong>{deletingLearner.fullName}</strong>
+                            </div>
+
+                            <div className="do-modal__field">
+                                <label>Reason for Deletion <em>*</em></label>
+                                <textarea
+                                    placeholder="e.g., Duplicate entry, incorrect SAQA mapping, learner withdrew..."
+                                    value={deleteReason}
+                                    onChange={e => setDeleteReason(e.target.value)}
+                                    rows={3}
+                                />
+                            </div>
+
+                            <span className="do-modal__hint">
+                                Logged Action: Admin <strong>{currentUser?.fullName || 'User'}</strong> is performing this delete.
+                            </span>
+                        </div>
+
+                        <div className="do-modal__foot">
+                            <button type="button" className="do-btn do-btn--outline" onClick={() => setDeletingLearner(null)}>
+                                Cancel
+                            </button>
+                            <button type="button" className="do-btn do-btn--crit" disabled={!deleteReason.trim() || isDeleting} onClick={handleConfirmDelete}>
+                                {isDeleting ? <Loader2 className="spin" size={14} /> : 'Confirm Delete'}
+                            </button>
                         </div>
                     </div>
                 </div>,
@@ -1140,31 +1550,32 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
 
             {/* PROMOTION MODAL */}
             {promotingLearners && promotingLearners.length > 0 && createPortal(
-                <div className="wm-overlay animate-fade-in" onClick={() => setPromotingLearners(null)} style={{ zIndex: 99999 }}>
-                    <div className="wm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '500px' }}>
-                        <div className="wm-modal__header" style={{ borderBottom: '1px solid var(--mlab-border)', paddingBottom: '1rem' }}>
-                            <div className="wm-modal__header-icon" style={{ background: '#dcfce7', color: '#16a34a' }}><UserCheck size={20} /></div>
-                            <div>
-                                <h2 className="wm-modal__title">Promote {promotingLearners.length} Applicant{promotingLearners.length > 1 ? 's' : ''}</h2>
-                                <p className="wm-modal__subtitle">Move selected bootcamp learners into an active class.</p>
+                <div className="do-page do-modal-overlay" onClick={() => setPromotingLearners(null)}>
+                    <div className="do-modal do-t-ok" onClick={e => e.stopPropagation()} style={{ maxWidth: 500 }}>
+                        <div className="do-modal__head">
+                            <div className="do-card__icon"><UserCheck size={18} /></div>
+                            <div className="do-modal__titles">
+                                <h2>Promote {promotingLearners.length} Applicant{promotingLearners.length > 1 ? 's' : ''}</h2>
+                                <p>Move selected bootcamp learners into an active class.</p>
                             </div>
-                            <button type="button" className="wm-modal__close" onClick={() => setPromotingLearners(null)} disabled={isPromoting}><X size={18} /></button>
+                            <button type="button" className="do-modal__close" onClick={() => setPromotingLearners(null)} disabled={isPromoting}>
+                                <X size={16} />
+                            </button>
                         </div>
-                        <div className="wm-modal__body" style={{ display: 'flex', flexDirection: 'column', gap: '16px', padding: '1.5rem' }}>
 
-                            <div style={{ background: '#e0f2fe', padding: '12px', borderRadius: '0', border: '1px solid #bae6fd', fontSize: '0.85rem', color: '#0369a1', fontWeight: 500 }}>
-                                These learners will be officially enrolled into the Active pipeline. <strong>Their historical data and attendance will remain permanently visible in the Bootcamp roster for your records.</strong> In the main system, they will be marked as <strong>Pending Setup</strong> so you can manually send them email invitations when ready.
+                        <div className="do-modal__body">
+                            <div className="do-modal__subject" style={{ borderLeftColor: '#0284c7', background: '#f0f9ff' }}>
+                                <span style={{ color: '#0369a1' }}>Historical Preservation</span>
+                                <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: '#0369a1', lineHeight: 1.45 }}>
+                                    These learners will be enrolled into the Active pipeline while keeping their Bootcamp roster and attendance permanently intact. They will be marked as <strong>Pending Setup</strong> for manual email invites.
+                                </p>
                             </div>
 
-                            <div className="mlab-form-group">
-                                <label style={{ fontWeight: 700, color: 'var(--mlab-midnight)', fontSize: '0.85rem', marginBottom: '8px', display: 'block', textTransform: 'uppercase' }}>
-                                    Assign to Class / Cohort (Optional)
-                                </label>
+                            <div className="do-modal__field">
+                                <label>Assign to Class / Cohort (Optional)</label>
                                 <select
-                                    className="mlab-input lfm-select"
                                     value={promoteCohortId}
                                     onChange={e => setPromoteCohortId(e.target.value)}
-                                    style={{ width: '100%', padding: '10px', borderRadius: '0', border: '1px solid var(--mlab-border)', outline: 'none' }}
                                     disabled={isPromoting}
                                 >
                                     <option value="">-- General Pool (Unassigned) --</option>
@@ -1174,10 +1585,13 @@ export const LearnersView: React.FC<LearnersViewProps> = ({
                                 </select>
                             </div>
                         </div>
-                        <div className="wm-modal__footer">
-                            <button type="button" className="wm-btn wm-btn--ghost" onClick={() => setPromotingLearners(null)} disabled={isPromoting}>Cancel</button>
-                            <button type="button" className="wm-btn wm-btn--primary" style={{ background: 'var(--mlab-green)', borderColor: 'var(--mlab-green-dark)' }} onClick={handleConfirmPromote} disabled={isPromoting}>
-                                {isPromoting ? <><Loader2 className="spin" size={16} /> Promoting...</> : <><UserCheck size={16} /> Confirm Promotion</>}
+
+                        <div className="do-modal__foot">
+                            <button type="button" className="do-btn do-btn--outline" onClick={() => setPromotingLearners(null)} disabled={isPromoting}>
+                                Cancel
+                            </button>
+                            <button type="button" className="do-btn do-btn--accent" onClick={handleConfirmPromote} disabled={isPromoting}>
+                                {isPromoting ? <><Loader2 className="spin" size={14} /> Promoting…</> : <><UserCheck size={14} /> Confirm Promotion</>}
                             </button>
                         </div>
                     </div>

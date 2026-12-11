@@ -283,22 +283,36 @@ export const AssessmentPlayer: React.FC = () => {
     const instanceIdParam = searchParams.get('instanceId');
 
     const safeNavigateBack = useCallback(() => {
-        if (location.key !== 'default') {
+        if (location.key !== 'default' || window.history.length > 1) {
             navigate(-1);
             return;
         }
 
-        if (courseIdParam && unitIdParam) {
-            let courseUrl = `/learner/content-hub?courseId=${courseIdParam}&unitId=${unitIdParam}&hubView=player`;
-            if (instanceIdParam) {
-                courseUrl += `&instanceId=${instanceIdParam}`;
-            }
-            navigate(courseUrl);
+        if (window.opener && !window.opener.closed) {
+            window.close();
             return;
         }
 
-        navigate(user?.role === 'learner' ? '/learner/dashboard' : '/');
-    }, [location.key, navigate, user?.role, courseIdParam, unitIdParam, instanceIdParam]);
+        navigate(user?.role === 'learner' ? '/portal' : '/');
+    }, [location.key, navigate, user?.role]);
+
+    // const safeNavigateBack = useCallback(() => {
+    //     if (location.key !== 'default') {
+    //         navigate(-1);
+    //         return;
+    //     }
+
+    //     if (courseIdParam && unitIdParam) {
+    //         let courseUrl = `/learner/content-hub?courseId=${courseIdParam}&unitId=${unitIdParam}&hubView=player`;
+    //         if (instanceIdParam) {
+    //             courseUrl += `&instanceId=${instanceIdParam}`;
+    //         }
+    //         navigate(courseUrl);
+    //         return;
+    //     }
+
+    //     navigate(user?.role === 'learner' ? '/learner/dashboard' : '/');
+    // }, [location.key, navigate, user?.role, courseIdParam, unitIdParam, instanceIdParam]);
 
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -632,26 +646,19 @@ export const AssessmentPlayer: React.FC = () => {
     useEffect(() => {
         const fetchOffset = async () => {
             try {
-                const res = await fetch(`https://timeapi.io/api/Time/current/zone?timeZone=UTC&nocache=${Date.now()}`, {
-                    cache: 'no-store',
-                    headers: {
-                        'Cache-Control': 'no-cache, no-store, must-revalidate',
-                        'Pragma': 'no-cache'
-                    }
-                });
+                const reqStart = Date.now();
+                const getServerTime = httpsCallable(getFunctions(undefined, 'us-central1'), 'getServerTime');
+                const res = await getServerTime();
+                const serverMs = Number((res.data as { serverTimeMs?: number })?.serverTimeMs);
 
-                if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
-                const data = await res.json();
-
-                const secureUTCTime = new Date(data.dateTime + 'Z').getTime();
-                const localTime = Date.now();
-                const calculatedOffset = secureUTCTime - localTime;
-
-                if (Math.abs(calculatedOffset) > 5 * 60 * 1000) {
+                if (!Number.isFinite(serverMs)) {
                     setTimeOffset(0);
-                } else {
-                    setTimeOffset(calculatedOffset);
+                    return;
                 }
+
+                const roundTripHalf = Math.round((Date.now() - reqStart) / 2);
+                const calculatedOffset = (serverMs + roundTripHalf) - Date.now();
+                setTimeOffset(calculatedOffset);
             } catch {
                 setTimeOffset(0);
             }
@@ -659,6 +666,38 @@ export const AssessmentPlayer: React.FC = () => {
 
         fetchOffset();
     }, []);
+
+
+    // useEffect(() => {
+    //     const fetchOffset = async () => {
+    //         try {
+    //             const res = await fetch(`https://timeapi.io/api/Time/current/zone?timeZone=UTC&nocache=${Date.now()}`, {
+    //                 cache: 'no-store',
+    //                 headers: {
+    //                     'Cache-Control': 'no-cache, no-store, must-revalidate',
+    //                     'Pragma': 'no-cache'
+    //                 }
+    //             });
+
+    //             if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
+    //             const data = await res.json();
+
+    //             const secureUTCTime = new Date(data.dateTime + 'Z').getTime();
+    //             const localTime = Date.now();
+    //             const calculatedOffset = secureUTCTime - localTime;
+
+    //             if (Math.abs(calculatedOffset) > 5 * 60 * 1000) {
+    //                 setTimeOffset(0);
+    //             } else {
+    //                 setTimeOffset(calculatedOffset);
+    //             }
+    //         } catch {
+    //             setTimeOffset(0);
+    //         }
+    //     };
+
+    //     fetchOffset();
+    // }, []);
 
     useEffect(() => {
         if (employers.length === 0 && fetchEmployers) fetchEmployers();

@@ -1001,7 +1001,6 @@ button.ccv-stat:hover {
   display: flex;
   flex-direction: column;
   gap: 24px;
-  padding: var(--cov-pad);
   max-width: 1480px;
   margin: 0 auto;
   font-family: var(--font-body);
@@ -3932,4 +3931,35 @@ button.ccv-stat:hover {
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* Global icon centering & square icon-button reset */
+button svg,
+[role="button"] svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.ccv-bookmark,
+.ccv-view button,
+.ccv-stat__icon,
+.ccv-hero__icon,
+.ca-iconact,
+.ca-iconbtn,
+.ca-search__clear,
+.lfm-close-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 0 !important;
+  line-height: 1 !important;
+}
+
+.ccv-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: #ffffff;
+  border-bottom: 1px solid var(--mlab-border, #e2e8f0);
+  box-shadow: 0 4px 12px rgba(7, 63, 78, 0.06);
 }

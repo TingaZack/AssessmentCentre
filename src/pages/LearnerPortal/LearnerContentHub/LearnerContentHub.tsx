@@ -1,6 +1,6 @@
 // src/pages/LearnerPortal/LearnerContentHub/LearnerContentHub.tsx
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState, useCallback } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '../../../lib/firebase';
@@ -74,7 +74,7 @@ export const LearnerContentHub: React.FC = () => {
     }, [initializeCourseSubscriptions]);
 
     // 1B. REAL-TIME FIRESTORE LEARNER PROGRESS LISTENER
-    const [userProgressMap, setUserProgressMap] = useState<Map<string, { isCompleted: boolean; watchPct: number; lastPlayedSeconds: number }>>(new Map());
+    const [userProgressMap, setUserProgressMap] = useState(new Map());
 
     useEffect(() => {
         let unsubscribeProgress: (() => void) | undefined;
@@ -151,23 +151,16 @@ export const LearnerContentHub: React.FC = () => {
 
         const hasUrlParams = Boolean(urlView || courseId || cohortRunId || unitId);
 
-        // 1. Wait if Zustand store is still fetching initial data
         if (loading) return;
-
-        // 2. If URL parameters exist, WAIT until courses array arrives from Firestore
         if (hasUrlParams && courses.length === 0) return;
-
-        // 3. If URL requests 'player' view or a specific 'unitId', WAIT until allUnits arrives
         if ((urlView === 'player' || unitId) && targetCourseUnitsLoading(courses, cohortRunId, courseId, allUnits)) return;
 
-        // 4. If no URL params and courses are empty, default to catalog
         if (!hasUrlParams && courses.length === 0) {
             setView('catalog');
             setHydrated(true);
             return;
         }
 
-        // Resolve requested course
         let targetCourse: CoursePackage | null = null;
         if (cohortRunId || courseId) {
             targetCourse = courses.find(c => {
@@ -203,7 +196,6 @@ export const LearnerContentHub: React.FC = () => {
         setHydrated(true);
     }, [loading, hydrated, courses, allUnits, setSelectedCourse, setSelectedUnit, setView]);
 
-    // Helper to check if unit data for target course is still fetching
     function targetCourseUnitsLoading(courseList: CoursePackage[], cohortRunId: string | null, courseId: string | null, unitsList: LearnerUnitProgress[]): boolean {
         if (unitsList.length > 0) return false;
         const matched = courseList.find(c => getCourseInstanceId(c) === cohortRunId || c.id === courseId);
@@ -243,7 +235,7 @@ export const LearnerContentHub: React.FC = () => {
         return () => window.removeEventListener('popstate', handlePopState);
     }, [courses, allUnits, setSelectedCourse, setSelectedUnit, setView]);
 
-    // 2C. URL SYNC (REPLACE STATE TO PREVENT HISTORY CLOGGING)
+    // 2C. URL SYNC
     useEffect(() => {
         if (!hydrated) return;
 
@@ -299,7 +291,6 @@ export const LearnerContentHub: React.FC = () => {
             const isCompleted = userProg ? userProg.isCompleted : Boolean(unit.isCompleted);
             const watchPct = userProg ? userProg.watchPct : (unit.watchPercentage || unit.progressPercent || 0);
 
-            // MULTI-FIELD LINKED ASSESSMENT RESOLUTION
             const resolvedAssessmentId = unit.linkedAssessmentId ||
                 unit.assessmentId ||
                 unit.formalAssessmentId ||
@@ -327,7 +318,6 @@ export const LearnerContentHub: React.FC = () => {
         });
     }, [selectedCourse, allUnits, userProgressMap]);
 
-    // ALWAYS RESOLVE FRESH ACTIVE UNIT FROM ENRICHED courseUnits
     const activeUnit = useMemo(() => {
         if (!selectedUnit) return null;
         return courseUnits.find(u => u.id === selectedUnit.id) || selectedUnit;
@@ -385,7 +375,6 @@ export const LearnerContentHub: React.FC = () => {
         setView('overview');
     };
 
-    // ACCURATE START / RESUME HANDLER
     const handleStartOrResume = () => {
         if (!selectedCourse || courseUnits.length === 0) return;
 
@@ -430,6 +419,19 @@ export const LearnerContentHub: React.FC = () => {
         setView('player');
     };
 
+    const handleNavigatePortalTab = useCallback((tabKey: string) => {
+        const url = new URL(window.location.href);
+        url.searchParams.set('tab', tabKey);
+        url.searchParams.delete('hubView');
+        url.searchParams.delete('courseId');
+        url.searchParams.delete('cohortRunId');
+        url.searchParams.delete('timelineId');
+        url.searchParams.delete('unitId');
+        url.searchParams.delete('quiz');
+        window.history.pushState({ path: url.toString() }, '', url.toString());
+        window.dispatchEvent(new PopStateEvent('popstate'));
+    }, []);
+
     const resolvedPlayerUnit = (activeUnit || selectedUnit) as LearnerUnitProgress | null;
 
     if (loading || !hydrated) {
@@ -450,6 +452,7 @@ export const LearnerContentHub: React.FC = () => {
                         continueLearningUnit={continueLearningUnit}
                         onSelectCourse={handleSelectCourse}
                         onContinueLearning={handleContinueLearning}
+                        onNavigateTab={handleNavigatePortalTab}
                     />
                 )}
 

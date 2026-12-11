@@ -2,9 +2,10 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-    Plus, Calendar, FileText, Trash2, Edit, PlayCircle, AlertCircle,
+    Plus, Calendar, FileText, Trash2, Edit, AlertCircle,
     Search, Filter, Copy, Clock, Video, GraduationCap, Users, RefreshCw,
-    ArrowUpDown, X, ShieldAlert
+    ArrowUpDown, X, ShieldAlert, ChevronLeft, ChevronRight, CheckCircle2, Layers,
+    ChevronDown, ChevronUp, FolderKanban
 } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { createPortal } from 'react-dom';
@@ -12,13 +13,75 @@ import { useStore } from '../../../store/useStore';
 import { ToastContainer, useToast } from '../../../components/common/Toast/Toast';
 import { StatusModal } from '../../../components/common/StatusModal/StatusModal';
 import Loader from '../../../components/common/Loader/Loader';
-import '../../../components/views/LearnersView/LearnersView.css';
+import { useStickyDockOffset } from '../../../hooks/useStickyDockOffset';
+// import '../../../components/views/DashboardOverview/DashboardOverview.css';
+
+const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
+const DEFAULT_PAGE_SIZE = 25;
+
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const AssessmentStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+    onClick?: () => void;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    const numericVal = typeof value === 'number' ? value : pct;
+
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`do-card do-t-${tone} ${onClick ? 'is-link' : ''}`}
+            style={{ ['--i' as any]: index }}
+        >
+            <span className="do-card__top">
+                <span className="do-card__icon">{icon}</span>
+                <span className="do-card__label">{label}</span>
+                <span className="do-status">{status}</span>
+            </span>
+
+            <span className="do-card__figure">
+                <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+                {ofText && <span className="do-card__of">{ofText}</span>}
+            </span>
+
+            <SegmentedMeter pct={pct} value={numericVal} />
+
+            <span className="do-card__foot">
+                <span>{hint}</span>
+            </span>
+        </Tag>
+    );
+};
 
 export const AssessmentManager: React.FC = () => {
-
     const {
         user,
         assessments,
+        cohorts = [],
         isFetchingAssessments,
         fetchAssessments,
         duplicateAssessment,
@@ -28,35 +91,82 @@ export const AssessmentManager: React.FC = () => {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const toast = useToast();
+    const { dockRef } = useStickyDockOffset();
 
-    // ─── URL-BOUND FILTER & SORT STATES ───
-    const searchTerm = searchParams.get('q') || '';
+    // ─── URL-BOUND FILTER, GROUP, SORT & PAGINATION STATES ───
+    const urlSearch = searchParams.get('q') || '';
     const filterType = searchParams.get('type') || 'all';
     const filterStatus = searchParams.get('status') || 'all';
     const filterProgramme = searchParams.get('prog') || 'all';
+    const filterCohort = searchParams.get('cohort') || 'all';
+    const groupBy = (searchParams.get('group') as 'none' | 'cohort') || 'none';
     const sortBy = (searchParams.get('sort') as 'date' | 'title' | 'status' | 'type') || 'date';
     const sortOrder = (searchParams.get('order') as 'asc' | 'desc') || 'desc';
 
-    const hasActiveFilters = searchTerm !== '' || filterType !== 'all' || filterStatus !== 'all' || filterProgramme !== 'all' || sortBy !== 'date' || sortOrder !== 'desc';
+    const rawLimit = parseInt(searchParams.get('limit') || String(DEFAULT_PAGE_SIZE), 10);
+    const itemsPerPage = PAGE_SIZE_OPTIONS.includes(rawLimit as any) ? rawLimit : DEFAULT_PAGE_SIZE;
+    const rawPage = parseInt(searchParams.get('page') || '1', 10);
+    const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
 
-    const updateUrlParam = (key: string, value: string) => {
+    const [localSearch, setLocalSearch] = useState(urlSearch);
+    const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+
+    const toggleGroupCollapse = (groupId: string) => {
+        setCollapsedGroups(prev => {
+            const next = new Set(prev);
+            next.has(groupId) ? next.delete(groupId) : next.add(groupId);
+            return next;
+        });
+    };
+
+    const hasActiveFilters =
+        urlSearch !== '' ||
+        filterType !== 'all' ||
+        filterStatus !== 'all' ||
+        filterProgramme !== 'all' ||
+        filterCohort !== 'all' ||
+        groupBy !== 'none' ||
+        sortBy !== 'date' ||
+        sortOrder !== 'desc';
+
+    const updateUrlParam = (key: string, value: string | number | null) => {
         const nextParams = new URLSearchParams(searchParams);
-        if (!value || value === 'all') {
+        const isDefaultLimit = key === 'limit' && Number(value) === DEFAULT_PAGE_SIZE;
+        const isDefaultPage = key === 'page' && Number(value) <= 1;
+        const isDefaultGroup = key === 'group' && value === 'none';
+        const isDefaultSort = (key === 'sort' && value === 'date') || (key === 'order' && value === 'desc');
+
+        if (!value || value === 'all' || isDefaultLimit || isDefaultPage || isDefaultGroup || isDefaultSort) {
             nextParams.delete(key);
         } else {
-            nextParams.set(key, value);
+            nextParams.set(key, String(value));
         }
+
+        if (key !== 'page') {
+            nextParams.delete('page');
+        }
+
         setSearchParams(nextParams, { replace: true });
     };
 
+    useEffect(() => {
+        setLocalSearch(urlSearch);
+    }, [urlSearch]);
+
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            if (localSearch !== urlSearch) {
+                updateUrlParam('q', localSearch || null);
+            }
+        }, 300);
+        return () => clearTimeout(timer);
+    }, [localSearch, urlSearch]);
+
     const handleClearFilters = () => {
         const nextParams = new URLSearchParams(searchParams);
-        nextParams.delete('q');
-        nextParams.delete('type');
-        nextParams.delete('status');
-        nextParams.delete('prog');
-        nextParams.delete('sort');
-        nextParams.delete('order');
+        ['q', 'type', 'status', 'prog', 'cohort', 'group', 'sort', 'order', 'page'].forEach(k => nextParams.delete(k));
+        setLocalSearch('');
+        setCollapsedGroups(new Set());
         setSearchParams(nextParams, { replace: true });
     };
 
@@ -64,12 +174,29 @@ export const AssessmentManager: React.FC = () => {
     const [assessmentToDelete, setAssessmentToDelete] = useState<any | null>(null);
     const [isProcessing, setIsProcessing] = useState(false);
 
-    // Initial load
     useEffect(() => {
         if (user?.uid) {
             fetchAssessments();
         }
     }, [user?.uid, fetchAssessments]);
+
+    // ─── COHORT LOOKUP HELPER (Handles multi-cohort arrays + legacy single cohortId) ───
+    const cohortMap = useMemo(() => {
+        const map = new Map<string, any>();
+        (cohorts || []).forEach((c: any) => map.set(c.id, c));
+        return map;
+    }, [cohorts]);
+
+    const getAssessmentCohortIds = (test: any): string[] => {
+        const ids = new Set<string>();
+        if (Array.isArray(test.cohortIds)) {
+            test.cohortIds.filter(Boolean).forEach((id: string) => ids.add(id));
+        }
+        if (test.cohortId) {
+            ids.add(test.cohortId);
+        }
+        return Array.from(ids);
+    };
 
     // ─── ACTION HANDLERS ───
     const initiateDelete = (assessment: any) => {
@@ -121,20 +248,58 @@ export const AssessmentManager: React.FC = () => {
         return Array.from(progs).sort();
     }, [assessments]);
 
+    const assessmentMetrics = useMemo(() => {
+        const total = assessments.length;
+        let activeCount = 0;
+        let proctoredCount = 0;
+        let pendingMarkingTotal = 0;
+        let draftCount = 0;
+
+        assessments.forEach((a: any) => {
+            if (a.status === 'active') activeCount++;
+            if (a.status === 'draft') draftCount++;
+            if (a.requiresInvigilation || a.isProctored) proctoredCount++;
+            if (typeof a.pendingMarkingCount === 'number' && a.pendingMarkingCount > 0) {
+                pendingMarkingTotal += a.pendingMarkingCount;
+            }
+        });
+
+        return {
+            total,
+            activeCount,
+            draftCount,
+            proctoredCount,
+            pendingMarkingTotal,
+            activePct: total > 0 ? Math.round((activeCount / total) * 100) : 0,
+            proctoredPct: total > 0 ? Math.round((proctoredCount / total) * 100) : 0,
+        };
+    }, [assessments]);
+
     const filteredAssessments = useMemo(() => {
-        let filtered = assessments.filter((test: any) => {
-            const searchLower = searchTerm.toLowerCase();
+        const filtered = assessments.filter((test: any) => {
+            const searchLower = urlSearch.toLowerCase();
+            const assignedIds = getAssessmentCohortIds(test);
+            const assignedCohortNames = assignedIds
+                .map(id => cohortMap.get(id)?.name || '')
+                .join(' ')
+                .toLowerCase();
+
             const matchesSearch =
-                test.title.toLowerCase().includes(searchLower) ||
+                (test.title || '').toLowerCase().includes(searchLower) ||
                 test.moduleInfo?.qualificationTitle?.toLowerCase().includes(searchLower) ||
-                test.moduleInfo?.moduleNumber?.toLowerCase().includes(searchLower);
+                test.moduleInfo?.moduleNumber?.toLowerCase().includes(searchLower) ||
+                assignedCohortNames.includes(searchLower);
 
             const matchesType = filterType === 'all' || test.type === filterType;
             const matchesStatus = filterStatus === 'all' || test.status === filterStatus;
             const testProgramme = test.moduleInfo?.qualificationTitle || 'Unmapped';
             const matchesProgramme = filterProgramme === 'all' || testProgramme === filterProgramme;
 
-            return matchesSearch && matchesType && matchesStatus && matchesProgramme;
+            const matchesCohort =
+                filterCohort === 'all' ||
+                (filterCohort === 'unassigned' ? assignedIds.length === 0 : assignedIds.includes(filterCohort));
+
+            return matchesSearch && matchesType && matchesStatus && matchesProgramme && matchesCohort;
         });
 
         filtered.sort((a: any, b: any) => {
@@ -143,11 +308,12 @@ export const AssessmentManager: React.FC = () => {
                 case 'title':
                     comparison = (a.title || '').localeCompare(b.title || '');
                     break;
-                case 'date':
+                case 'date': {
                     const dateA = new Date(a.lastUpdated || a.createdAt || 0).getTime();
                     const dateB = new Date(b.lastUpdated || b.createdAt || 0).getTime();
                     comparison = dateA - dateB;
                     break;
+                }
                 case 'status':
                     comparison = (a.status || '').localeCompare(b.status || '');
                     break;
@@ -159,7 +325,58 @@ export const AssessmentManager: React.FC = () => {
         });
 
         return filtered;
-    }, [assessments, searchTerm, filterType, filterStatus, filterProgramme, sortBy, sortOrder]);
+    }, [assessments, urlSearch, filterType, filterStatus, filterProgramme, filterCohort, sortBy, sortOrder, cohortMap]);
+
+    // ─── COHORT GROUPING ENGINE (Handles Multi-Cohort Expansion) ───
+    const cohortGroups = useMemo(() => {
+        if (groupBy !== 'cohort') return [];
+
+        const groupMap = new Map<string, { id: string; name: string; isArchived?: boolean; items: any[] }>();
+
+        filteredAssessments.forEach((test: any) => {
+            const cIds = getAssessmentCohortIds(test);
+            if (cIds.length === 0) {
+                if (!groupMap.has('unassigned')) {
+                    groupMap.set('unassigned', { id: 'unassigned', name: 'Unassigned / Template Pool', items: [] });
+                }
+                groupMap.get('unassigned')!.items.push(test);
+            } else {
+                cIds.forEach(cId => {
+                    if (filterCohort !== 'all' && filterCohort !== cId) return;
+                    const cObj = cohortMap.get(cId);
+                    const cName = cObj?.name || `Cohort (${cId.slice(0, 6)}…)`;
+                    if (!groupMap.has(cId)) {
+                        groupMap.set(cId, { id: cId, name: cName, isArchived: cObj?.isArchived, items: [] });
+                    }
+                    groupMap.get(cId)!.items.push(test);
+                });
+            }
+        });
+
+        return Array.from(groupMap.values()).sort((a, b) => {
+            if (a.id === 'unassigned') return 1;
+            if (b.id === 'unassigned') return -1;
+            return a.name.localeCompare(b.name);
+        });
+    }, [filteredAssessments, groupBy, cohortMap, filterCohort]);
+
+    // ─── PAGINATION (Used when Ungrouped) ───
+    const totalPages = Math.max(1, Math.ceil(filteredAssessments.length / itemsPerPage));
+    const safePage = Math.min(currentPage, totalPages);
+
+    useEffect(() => {
+        if (currentPage > totalPages && filteredAssessments.length > 0) {
+            updateUrlParam('page', totalPages);
+        }
+    }, [currentPage, totalPages, filteredAssessments.length]);
+
+    const paginatedAssessments = useMemo(() => {
+        const startIdx = (safePage - 1) * itemsPerPage;
+        return filteredAssessments.slice(startIdx, startIdx + itemsPerPage);
+    }, [filteredAssessments, safePage, itemsPerPage]);
+
+    const rangeStart = filteredAssessments.length === 0 ? 0 : (safePage - 1) * itemsPerPage + 1;
+    const rangeEnd = Math.min(safePage * itemsPerPage, filteredAssessments.length);
 
     if (isFetchingAssessments && assessments.length === 0) return (
         <div className="animate-fade-in" style={{ padding: '4rem 0', display: 'flex', justifyContent: 'center', width: '100%' }}>
@@ -167,297 +384,581 @@ export const AssessmentManager: React.FC = () => {
         </div>
     );
 
+    const isAdminUser = user?.role === 'admin' || (user as any)?.isSuperAdmin === true;
+
+    // ─── REUSABLE ROW RENDERER (Used in both Flat & Cohort-Grouped Views) ───
+    const renderAssessmentRow = (test: any, rowKey: string) => {
+        const lastUpdateStr = test.lastUpdated || test.createdAt;
+        const formattedLastUpdate = lastUpdateStr
+            ? new Date(lastUpdateStr).toLocaleString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+            : '—';
+
+        const isCreator = test.createdBy === user?.uid || test.facilitatorId === user?.uid;
+        const canDelete = isAdminUser || isCreator;
+        const isCollaborator = test.collaboratorIds?.includes(user?.uid || '');
+        const isProctoredAssessment = test.requiresInvigilation || test.isProctored;
+        const assignedIds = getAssessmentCohortIds(test);
+        const primaryCohortName = assignedIds.length > 0 ? (cohortMap.get(assignedIds[0])?.name || 'Assigned Cohort') : null;
+
+        const rowTone =
+            test.status === 'active'
+                ? 'do-t-ok'
+                : test.status === 'draft'
+                    ? 'do-t-neutral'
+                    : test.status === 'upcoming'
+                        ? 'do-t-warn'
+                        : 'do-t-info';
+
+        const subtitleText = `${test.blocks?.length || test.questionCount || 0} Blocks${test.moduleInfo?.qualificationTitle ? ` · ${test.moduleInfo.qualificationTitle}` : ''}`;
+
+        return (
+            <tr key={rowKey} className={`do-reg-row ${rowTone}`}>
+                {/* 1. Title & Assigned Cohorts */}
+                <td>
+                    <div className="do-reg-learner">
+                        <span className="do-reg-avatar">
+                            {(test.title || 'A').charAt(0)}
+                        </span>
+                        <div className="do-reg-learner__meta">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                <strong title={test.title}>{test.title}</strong>
+                                {isCollaborator && !isAdminUser && (
+                                    <span className="do-status do-t-info" style={{ flexShrink: 0 }}>
+                                        <Users size={10} /> Shared
+                                    </span>
+                                )}
+                            </div>
+                            <span title={subtitleText}>{subtitleText}</span>
+                            {assignedIds.length > 0 && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 3 }}>
+                                    <span className="do-chip" style={{ padding: '1px 6px', fontSize: '0.58rem' }}>
+                                        {primaryCohortName}
+                                    </span>
+                                    {assignedIds.length > 1 && (
+                                        <span
+                                            className="do-status do-t-violet"
+                                            style={{ padding: '1px 6px', fontSize: '0.58rem' }}
+                                            title={assignedIds.map(id => cohortMap.get(id)?.name || id).join(', ')}
+                                        >
+                                            +{assignedIds.length - 1} more cohort{assignedIds.length - 1 > 1 ? 's' : ''}
+                                        </span>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </td>
+
+                {/* 2. Type & Proctoring */}
+                <td>
+                    <div className="do-cell-stack" style={{ alignItems: 'flex-start' }}>
+                        <span className={`do-status ${test.type === 'formative' ? 'do-t-info' : 'do-t-ok'}`}>
+                            {test.type}
+                        </span>
+                        {isProctoredAssessment && (
+                            <span className="do-status do-t-warn">
+                                <Video size={10} /> Proctored
+                            </span>
+                        )}
+                    </div>
+                </td>
+
+                {/* 3. Status & Pending Marking */}
+                <td>
+                    <div className="do-cell-stack" style={{ alignItems: 'flex-start' }}>
+                        <span className={`do-status ${rowTone}`}>
+                            {test.status === 'upcoming' ? 'Coming Soon' : test.status}
+                        </span>
+                        {test.pendingMarkingCount !== undefined && test.pendingMarkingCount > 0 && (
+                            <span className="do-status do-t-crit">
+                                <AlertCircle size={10} /> {test.pendingMarkingCount} Awaiting
+                            </span>
+                        )}
+                    </div>
+                </td>
+
+                {/* 4. Schedule & Last Updated */}
+                <td>
+                    <div className="do-cell-stack">
+                        {test.scheduledDate ? (
+                            <span className="do-cell-stack__main">
+                                <Calendar size={11} color="var(--do-accent-deep)" />
+                                {new Date(test.scheduledDate).toLocaleDateString('en-ZA', {
+                                    day: 'numeric', month: 'short', year: 'numeric',
+                                    hour: '2-digit', minute: '2-digit'
+                                })}
+                            </span>
+                        ) : (
+                            <span className="do-cell-stack__sub" style={{ fontStyle: 'italic' }}>Not scheduled</span>
+                        )}
+                        <span className="do-cell-stack__sub">
+                            <Clock size={11} /> Updated {formattedLastUpdate}
+                        </span>
+                    </div>
+                </td>
+
+                {/* 5. Uniform Single-Row Actions */}
+                <td style={{ textAlign: 'right' }}>
+                    <div className="do-act-row">
+                        <button
+                            type="button"
+                            className="do-btn do-btn--ink"
+                            onClick={() => navigate(`/facilitator/assessments/builder/${test.id}`)}
+                            title={isCollaborator && !isCreator ? "Edit Shared Assessment" : "Open in Assessment Builder"}
+                            disabled={isProcessing}
+                        >
+                            <Edit size={12} /> Builder
+                        </button>
+
+                        <button
+                            type="button"
+                            className="do-btn do-btn--outline"
+                            onClick={() => handleDuplicate(test.id)}
+                            title="Duplicate Assessment"
+                            disabled={isProcessing}
+                        >
+                            <Copy size={12} />
+                        </button>
+
+                        {isProctoredAssessment && test.status !== 'draft' && (
+                            <button
+                                type="button"
+                                className="do-btn do-btn--accent"
+                                onClick={() => {
+                                    const path = user?.role === 'admin'
+                                        ? `/admin/invigilate/${test.id}`
+                                        : `/facilitator/assessment/invigilate/${test.id}`;
+                                    navigate(path);
+                                }}
+                                title="Open Live Invigilator Dashboard"
+                                disabled={isProcessing}
+                            >
+                                <ShieldAlert size={12} /> Live
+                            </button>
+                        )}
+
+                        <button
+                            type="button"
+                            className="do-btn do-btn--crit"
+                            onClick={() => initiateDelete(test)}
+                            title={!canDelete ? "Access Denied: Only the creator or an Admin can delete this." : "Delete Assessment"}
+                            disabled={isProcessing || !canDelete}
+                            style={!canDelete ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
+                        >
+                            <Trash2 size={12} />
+                        </button>
+                    </div>
+                </td>
+            </tr>
+        );
+    };
+
     return (
-        <div className="mlab-learners animate-fade-in" style={{ paddingBottom: 16, margin: 0 }}>
+        <div className="do-page do-reg-page" style={{ padding: isAdminUser ? 0 : '1.5rem 2rem 3rem' }}>
             <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
 
-            {/* ── PAGE HEADER ── */}
-            {user?.role === 'admin' && <div className="wm-page-header">
-                <div className="wm-page-header__left">
-                    <div className="wm-page-header__icon"><FileText size={22} /></div>
+            {/* ── LAYER 1 · HERO ── */}
+            <header className="do-hero">
+                <div className="do-hero__left">
+                    <div className="do-hero__icon"><FileText size={28} /></div>
                     <div>
-                        <h1 className="wm-page-header__title">Assessments</h1>
-                        <p className="wm-page-header__desc">Create, distribute, and manage curriculum assessments and tasks.</p>
+                        <span className="do-hero__eyebrow">Curriculum &amp; Grading · Workbooks</span>
+                        <h1 className="do-hero__title">Assessments</h1>
+                        <p className="do-hero__sub">
+                            Create, schedule, and invigilate formative and summative QCTO curriculum assessments.
+                        </p>
                     </div>
                 </div>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                    <button
-                        className="cdp-btn cdp-btn--outline"
-                        style={{ background: 'white' }}
-                        onClick={() => fetchAssessments(true)}
-                        disabled={isFetchingAssessments}
-                        title="Refresh Data"
-                    >
-                        <RefreshCw size={14} className={isFetchingAssessments ? 'spin' : ''} />
-                    </button>
-                    <button
-                        className="wm-btn wm-btn--primary"
-                        onClick={() => navigate('/facilitator/assessments/builder')}
-                        style={{ whiteSpace: 'nowrap' }}
-                    >
-                        <Plus size={14} /> Create Assessment
-                    </button>
+
+                <div className="do-hero__right">
+                    <span className={`do-pill ${assessmentMetrics.pendingMarkingTotal > 0 ? 'is-warn' : 'is-ok'}`}>
+                        {assessmentMetrics.pendingMarkingTotal > 0
+                            ? <><AlertCircle size={12} /> {assessmentMetrics.pendingMarkingTotal} submission{assessmentMetrics.pendingMarkingTotal !== 1 ? 's' : ''} awaiting marking</>
+                            : <><CheckCircle2 size={12} /> {assessmentMetrics.total} Assessment Workbook{assessmentMetrics.total !== 1 ? 's' : ''}</>}
+                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            className="do-btn do-btn--hero-ghost"
+                            onClick={() => fetchAssessments(true)}
+                            disabled={isFetchingAssessments}
+                            title="Refresh Data"
+                        >
+                            <RefreshCw size={14} className={isFetchingAssessments ? 'spin' : ''} /> Refresh
+                        </button>
+                        <button
+                            type="button"
+                            className="do-btn do-btn--accent"
+                            onClick={() => navigate('/facilitator/assessments/builder')}
+                        >
+                            <Plus size={14} /> Create Assessment
+                        </button>
+                    </div>
                 </div>
-            </div>}
+            </header>
 
-            {/* ── TOOLBAR / FILTER SYSTEM ── */}
-            <div className="mlab-toolbar" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-                <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-                    <div className="mlab-search" style={{ borderRadius: 0 }}>
-                        <Search size={18} color="var(--mlab-grey)" />
-                        <input
-                            type="text"
-                            placeholder="Search by title or module..."
-                            value={searchTerm}
-                            onChange={e => updateUrlParam('q', e.target.value)}
-                        />
-                    </div>
+            {/* ── LAYER 2 · FLOATING KPI CARDS ── */}
+            <section className="do-actions" aria-label="Assessment Metrics">
+                <AssessmentStatCard
+                    index={0}
+                    tone="info"
+                    icon={<FileText size={18} />}
+                    label="Total Workbooks"
+                    status={`${assessmentMetrics.draftCount} drafts`}
+                    value={assessmentMetrics.total}
+                    pct={100}
+                    ofText="assessments built"
+                    hint={`Across ${uniqueProgrammes.length} mapped programme${uniqueProgrammes.length !== 1 ? 's' : ''}`}
+                    onClick={() => updateUrlParam('status', 'all')}
+                />
+                <AssessmentStatCard
+                    index={1}
+                    tone="ok"
+                    icon={<CheckCircle2 size={18} />}
+                    label="Active / Live"
+                    status={`${assessmentMetrics.activePct}% published`}
+                    value={assessmentMetrics.activeCount}
+                    pct={assessmentMetrics.activePct}
+                    ofText={`of ${assessmentMetrics.total} workbooks`}
+                    hint="Available to assigned learner cohorts"
+                    onClick={() => updateUrlParam('status', filterStatus === 'active' ? 'all' : 'active')}
+                />
+                <AssessmentStatCard
+                    index={2}
+                    tone={assessmentMetrics.proctoredCount > 0 ? 'warn' : 'neutral'}
+                    icon={<Video size={18} />}
+                    label="Proctored Sessions"
+                    status={`${assessmentMetrics.proctoredPct}% invigilated`}
+                    value={assessmentMetrics.proctoredCount}
+                    pct={assessmentMetrics.proctoredPct}
+                    ofText="monitored exams"
+                    hint={assessmentMetrics.pendingMarkingTotal > 0 ? `${assessmentMetrics.pendingMarkingTotal} submissions pending grading` : 'Live invigilation enabled'}
+                />
+            </section>
 
-                    <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-                        <Filter size={16} color="var(--mlab-grey)" />
-                        <select value={filterType} onChange={e => updateUrlParam('type', e.target.value)}>
-                            <option value="all">All Types</option>
-                            <option value="formative">Formative</option>
-                            <option value="summative">Summative</option>
-                        </select>
-                    </div>
+            {/* ── LAYER 3 · STICKY CONTROL DOCK (Includes Cohort Grouping Toggle) ── */}
+            <div ref={dockRef} className="do-sticky-dock">
+                <div className="do-toolbar">
+                    <div className="do-toolbar__left" style={{ flex: 1 }}>
+                        <div className="do-field" style={{ flex: '1 1 200px', maxWidth: 280 }}>
+                            <Search size={14} />
+                            <input
+                                type="text"
+                                placeholder="Search title, module or cohort…"
+                                value={localSearch}
+                                onChange={e => setLocalSearch(e.target.value)}
+                                style={{ width: '100%' }}
+                            />
+                            {localSearch && (
+                                <button
+                                    type="button"
+                                    onClick={() => updateUrlParam('q', null)}
+                                    aria-label="Clear search"
+                                    style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
+                                >
+                                    <X size={13} color="var(--do-muted)" />
+                                </button>
+                            )}
+                        </div>
 
-                    <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-                        <Filter size={16} color="var(--mlab-grey)" />
-                        <select value={filterStatus} onChange={e => updateUrlParam('status', e.target.value)}>
-                            <option value="all">All Statuses</option>
-                            <option value="draft">Draft</option>
-                            <option value="upcoming">Coming Soon</option>
-                            <option value="scheduled">Scheduled</option>
-                            <option value="active">Active</option>
-                            <option value="completed">Completed</option>
-                        </select>
-                    </div>
-
-                    {uniqueProgrammes.length > 0 && (
-                        <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-                            <GraduationCap size={16} color="var(--mlab-grey)" />
-                            <select value={filterProgramme} onChange={e => updateUrlParam('prog', e.target.value)}>
-                                <option value="all">All Programmes</option>
-                                {uniqueProgrammes.map(prog => (
-                                    <option key={prog} value={prog}>
-                                        {prog.length > 40 ? prog.substring(0, 40) + '...' : prog}
+                        <div className="do-field">
+                            <Users size={13} />
+                            <select value={filterCohort} onChange={e => updateUrlParam('cohort', e.target.value)}>
+                                <option value="all">All Cohorts</option>
+                                {cohorts.map((c: any) => (
+                                    <option key={c.id} value={c.id}>
+                                        {c.name.length > 30 ? c.name.substring(0, 30) + '…' : c.name}
                                     </option>
                                 ))}
+                                <option value="unassigned">Unassigned Only</option>
                             </select>
                         </div>
-                    )}
 
-                    <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-                        <ArrowUpDown size={16} color="var(--mlab-grey)" />
-                        <select value={sortBy} onChange={e => updateUrlParam('sort', e.target.value)}>
-                            <option value="date">Date Updated</option>
-                            <option value="title">Assessment Title</option>
-                            <option value="status">Status</option>
-                            <option value="type">Assessment Type</option>
-                        </select>
+                        <div className="do-field">
+                            <Filter size={13} />
+                            <select value={filterType} onChange={e => updateUrlParam('type', e.target.value)}>
+                                <option value="all">All Types</option>
+                                <option value="formative">Formative</option>
+                                <option value="summative">Summative</option>
+                            </select>
+                        </div>
+
+                        <div className="do-field">
+                            <Filter size={13} />
+                            <select value={filterStatus} onChange={e => updateUrlParam('status', e.target.value)}>
+                                <option value="all">All Statuses</option>
+                                <option value="draft">Draft</option>
+                                <option value="upcoming">Coming Soon</option>
+                                <option value="scheduled">Scheduled</option>
+                                <option value="active">Active</option>
+                                <option value="completed">Completed</option>
+                            </select>
+                        </div>
+
+                        {uniqueProgrammes.length > 0 && (
+                            <div className="do-field">
+                                <GraduationCap size={13} />
+                                <select value={filterProgramme} onChange={e => updateUrlParam('prog', e.target.value)}>
+                                    <option value="all">All Programmes</option>
+                                    {uniqueProgrammes.map(prog => (
+                                        <option key={prog} value={prog}>
+                                            {prog.length > 32 ? prog.substring(0, 32) + '…' : prog}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+
+                        <div className="do-field">
+                            <ArrowUpDown size={13} />
+                            <select value={sortBy} onChange={e => updateUrlParam('sort', e.target.value)}>
+                                <option value="date">Date Updated</option>
+                                <option value="title">Title</option>
+                                <option value="status">Status</option>
+                                <option value="type">Type</option>
+                            </select>
+                            <button
+                                type="button"
+                                className="do-btn do-btn--outline do-btn--xs"
+                                onClick={() => updateUrlParam('order', sortOrder === 'asc' ? 'desc' : 'asc')}
+                                title={sortOrder === 'asc' ? 'Sort Ascending' : 'Sort Descending'}
+                                style={{ marginLeft: 4 }}
+                            >
+                                {sortOrder === 'asc' ? '↑' : '↓'}
+                            </button>
+                        </div>
                     </div>
 
-                    <button
-                        className="mlab-btn mlab-btn--ghost"
-                        onClick={() => updateUrlParam('order', sortOrder === 'asc' ? 'desc' : 'asc')}
-                        title={sortOrder === 'asc' ? 'Sort Ascending' : 'Sort Descending'}
-                        style={{ padding: '0 12px', background: 'white', border: '1px solid var(--mlab-border)', display: 'flex', alignItems: 'center' }}
-                    >
-                        {sortOrder === 'asc' ? '↑ Asc' : '↓ Desc'}
-                    </button>
-
-                    {hasActiveFilters && (
+                    <div className="do-toolbar__right">
+                        {/* GROUP / UNGROUP BY COHORT TOGGLE */}
                         <button
-                            className="mlab-btn mlab-btn--ghost"
-                            onClick={handleClearFilters}
-                            title="Clear all filters and sorting"
-                            style={{ padding: '0 12px', background: '#fef2f2', color: '#ef4444', border: '1px solid #fecaca', display: 'flex', alignItems: 'center', gap: '4px' }}
+                            type="button"
+                            className={`do-btn ${groupBy === 'cohort' ? 'do-btn--ink' : 'do-btn--outline'}`}
+                            onClick={() => updateUrlParam('group', groupBy === 'cohort' ? 'none' : 'cohort')}
+                            title={groupBy === 'cohort' ? 'Switch to ungrouped flat list' : 'Group assessments by assigned cohort'}
                         >
-                            <X size={14} /> Clear
+                            <FolderKanban size={13} />
+                            {groupBy === 'cohort' ? 'Ungroup Cohorts' : 'Group by Cohort'}
                         </button>
-                    )}
+
+                        {hasActiveFilters && (
+                            <button type="button" className="do-btn do-btn--crit" onClick={handleClearFilters}>
+                                <X size={13} /> Clear
+                            </button>
+                        )}
+
+                        {groupBy === 'none' && (
+                            <div className="do-field">
+                                <span>Per page:</span>
+                                <select
+                                    value={itemsPerPage}
+                                    onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                                    aria-label="Assessments per page"
+                                >
+                                    {PAGE_SIZE_OPTIONS.map(opt => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+
+                        <span className="do-chip">
+                            {groupBy === 'cohort'
+                                ? `${cohortGroups.length} Cohort Group${cohortGroups.length !== 1 ? 's' : ''}`
+                                : `${filteredAssessments.length} workbook${filteredAssessments.length !== 1 ? 's' : ''}`}
+                        </span>
+                    </div>
                 </div>
             </div>
 
-            {/* ── TABLE ── */}
-            <div className="mlab-table-wrap">
-                <table className="mlab-table">
-                    <thead>
-                        <tr>
-                            <th>Assessment Title</th>
-                            <th>Type</th>
-                            <th>Status</th>
-                            <th>Schedule</th>
-                            <th>Last Updated</th>
-                            <th style={{ textAlign: 'right' }}>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {filteredAssessments.length > 0 ? (
-                            filteredAssessments.map((test: any) => {
-                                const lastUpdateStr = test.lastUpdated || test.createdAt;
-                                const formattedLastUpdate = lastUpdateStr
-                                    ? new Date(lastUpdateStr).toLocaleString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
-                                    : '—';
+            {/* ── LAYER 4A · GROUPED BY COHORT VIEW ── */}
+            {groupBy === 'cohort' ? (
+                <div style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                    {cohortGroups.length === 0 ? (
+                        <div className="do-panel">
+                            <div className="do-empty">No assessment workbooks match your current filters.</div>
+                        </div>
+                    ) : (
+                        cohortGroups.map(group => {
+                            const isCollapsed = collapsedGroups.has(group.id);
+                            const activeInGroup = group.items.filter((i: any) => i.status === 'active').length;
 
-                                const isAdminUser = user?.role === 'admin' || (user as any)?.isSuperAdmin === true;
-                                const isCreator = test.createdBy === user?.uid || test.facilitatorId === user?.uid;
-                                const canDelete = isAdminUser || isCreator;
-                                const isCollaborator = test.collaboratorIds?.includes(user?.uid || '');
-                                const isProctoredAssessment = test.requiresInvigilation || test.isProctored;
-
-                                return (
-                                    <tr key={test.id}>
-                                        <td>
-                                            <div className="mlab-cell-content">
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                    <span className="mlab-cell-name">{test.title}</span>
-                                                    {isCollaborator && !isAdminUser && (
-                                                        <span className="mlab-badge" style={{ background: '#f0f9ff', color: '#0284c7', border: 'none', padding: '2px 6px', fontSize: '0.65rem' }}>
-                                                            <Users size={10} style={{ marginRight: '3px' }} /> Shared
-                                                        </span>
-                                                    )}
-                                                </div>
-                                                <span className="mlab-cell-sub" style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                                    <FileText size={12} /> {test.blocks?.length || test.questionCount || 0} Blocks
-                                                    {test.moduleInfo?.qualificationTitle && ` • ${test.moduleInfo.qualificationTitle}`}
-                                                </span>
-                                            </div>
-                                        </td>
-                                        <td>
-                                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
-                                                <span className={`mlab-badge mlab-badge--${test.type === 'formative' ? 'blue' : 'green'}`} style={{ textTransform: 'capitalize' }}>
-                                                    {test.type}
-                                                </span>
-                                                {isProctoredAssessment && (
-                                                    <span className="mlab-badge" style={{ background: '#fef3c7', color: '#b45309', border: 'none' }}>
-                                                        <Video size={10} /> Proctored
-                                                    </span>
-                                                )}
-                                            </div>
-                                        </td>
-                                        <td>
-                                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
-                                                <span className={`mlab-badge mlab-badge--${test.status === 'active' ? 'active' : test.status === 'draft' ? 'draft' : test.status === 'upcoming' ? 'amber' : 'blue'}`} style={{ textTransform: 'capitalize' }}>
-                                                    {test.status === 'upcoming' ? 'Coming Soon' : test.status}
-                                                </span>
-                                                {test.pendingMarkingCount !== undefined && test.pendingMarkingCount > 0 && (
-                                                    <span className="mlab-badge" style={{ background: '#fef2f2', color: '#b91c1c', border: 'none' }}>
-                                                        <AlertCircle size={10} /> {test.pendingMarkingCount} Awaiting
-                                                    </span>
-                                                )}
-                                            </div>
-                                        </td>
-                                        <td>
-                                            {test.scheduledDate ? (
-                                                <span className="mlab-cell-sub" style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--mlab-blue)', fontWeight: 600 }}>
-                                                    <Calendar size={13} />
-                                                    {new Date(test.scheduledDate).toLocaleDateString('en-ZA', {
-                                                        day: 'numeric', month: 'short', year: 'numeric',
-                                                        hour: '2-digit', minute: '2-digit'
-                                                    })}
-                                                </span>
-                                            ) : (
-                                                <span className="mlab-cell-sub" style={{ fontStyle: 'italic' }}>Not scheduled</span>
-                                            )}
-                                        </td>
-                                        <td>
-                                            <span className="mlab-cell-sub" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                <Clock size={12} />
-                                                {formattedLastUpdate}
+                            return (
+                                <div
+                                    key={group.id}
+                                    className={`do-acc-panel ${group.id === 'unassigned' ? 'do-t-neutral' : 'do-t-info'}`}
+                                >
+                                    <button
+                                        type="button"
+                                        className="do-acc-trigger"
+                                        aria-expanded={!isCollapsed}
+                                        onClick={() => toggleGroupCollapse(group.id)}
+                                    >
+                                        <div className="do-acc-trigger__left">
+                                            <span className="do-card__icon">
+                                                <Users size={16} />
                                             </span>
-                                        </td>
-                                        <td style={{ textAlign: 'right' }}>
-                                            <div className="mlab-icon-btn-group" style={{ justifyContent: 'flex-end' }}>
+                                            <div>
+                                                <h3 className="do-acc-trigger__title">{group.name}</h3>
+                                                <span className="do-acc-trigger__sub">
+                                                    {group.items.length} assigned assessment{group.items.length !== 1 ? 's' : ''} · {activeInGroup} active
+                                                </span>
+                                            </div>
+                                        </div>
 
-                                                <button
-                                                    className="mlab-icon-btn mlab-icon-btn--blue"
-                                                    onClick={() => navigate(`/facilitator/assessments/builder/${test.id}`)}
-                                                    title={isCollaborator && !isCreator ? "Edit Shared Assessment" : "Open in Assessment Builder"}
-                                                    disabled={isProcessing}
-                                                >
-                                                    <Edit size={14} />
-                                                </button>
+                                        <div className="do-acc-trigger__right">
+                                            <span className="do-chip">{group.items.length} Workbook{group.items.length !== 1 ? 's' : ''}</span>
+                                            <span className="do-acc-cue">
+                                                {isCollapsed ? <>Expand <ChevronDown size={13} /></> : <>Collapse <ChevronUp size={13} /></>}
+                                            </span>
+                                        </div>
+                                    </button>
 
-                                                <button
-                                                    className="mlab-icon-btn mlab-icon-btn--blue"
-                                                    onClick={() => handleDuplicate(test.id)}
-                                                    title="Duplicate Assessment"
-                                                    disabled={isProcessing}
-                                                >
-                                                    <Copy size={14} />
-                                                </button>
+                                    {!isCollapsed && (
+                                        <div className="do-table-scroll" style={{ maxHeight: 420 }}>
+                                            <table className="mlab-table do-table--fixed">
+                                                <colgroup>
+                                                    <col style={{ width: '38%' }} />
+                                                    <col style={{ width: '16%' }} />
+                                                    <col style={{ width: '11%' }} />
+                                                    <col style={{ width: '17%' }} />
+                                                    <col style={{ width: '18%' }} />
+                                                </colgroup>
+                                                <thead>
+                                                    <tr>
+                                                        <th>Assessment Title</th>
+                                                        <th>Type &amp; Mode</th>
+                                                        <th>Status</th>
+                                                        <th>Schedule &amp; Updated</th>
+                                                        <th style={{ textAlign: 'right' }}>Actions</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {group.items.map((test: any) => renderAssessmentRow(test, `${group.id}_${test.id}`))}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })
+                    )}
+                </div>
+            ) : (
+                /* ── LAYER 4B · UNGROUPED FLAT ROSTER PANEL ── */
+                <div className="do-panel do-panel--sticky-table">
+                    <div className="do-panel__head">
+                        <h3><Layers size={16} /> Assessment Workbooks</h3>
+                        <span className="do-chip">
+                            Showing {rangeStart}–{rangeEnd} of {filteredAssessments.length}
+                        </span>
+                    </div>
 
-                                                {/* 🚀 ROLE-AWARE LIVE INVIGILATOR DASHBOARD BUTTON */}
-                                                {isProctoredAssessment && test.status !== 'draft' && (
-                                                    <button
-                                                        className="mlab-icon-btn mlab-icon-btn--green"
-                                                        onClick={() => {
-                                                            const path = user?.role === 'admin'
-                                                                ? `/admin/invigilate/${test.id}`
-                                                                : `/facilitator/assessment/invigilate/${test.id}`;
-                                                            navigate(path);
-                                                        }}
-                                                        title="Open Live Invigilator Dashboard"
-                                                        disabled={isProcessing}
-                                                    >
-                                                        <ShieldAlert size={14} />
-                                                    </button>
+                    <div className="do-table-scroll">
+                        <table className="mlab-table do-table--fixed">
+                            <colgroup>
+                                <col style={{ width: '38%' }} />
+                                <col style={{ width: '16%' }} />
+                                <col style={{ width: '11%' }} />
+                                <col style={{ width: '17%' }} />
+                                <col style={{ width: '18%' }} />
+                            </colgroup>
+                            <thead>
+                                <tr>
+                                    <th>Assessment Title</th>
+                                    <th>Type &amp; Mode</th>
+                                    <th>Status</th>
+                                    <th>Schedule &amp; Updated</th>
+                                    <th style={{ textAlign: 'right' }}>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {paginatedAssessments.length > 0 ? (
+                                    paginatedAssessments.map((test: any) => renderAssessmentRow(test, test.id))
+                                ) : (
+                                    <tr>
+                                        <td colSpan={5}>
+                                            <div className="do-empty" style={{ flexDirection: 'column', gap: '0.75rem', padding: '2.5rem 1rem' }}>
+                                                {assessments.length === 0 ? (
+                                                    <>
+                                                        <span>No assessments created yet. Create your first assessment to get started.</span>
+                                                        <button
+                                                            type="button"
+                                                            className="do-btn do-btn--accent"
+                                                            onClick={() => navigate('/facilitator/assessments/builder')}
+                                                        >
+                                                            <Plus size={14} /> New Assessment
+                                                        </button>
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <span>No assessment workbooks match your current filters or search term.</span>
+                                                        <button
+                                                            type="button"
+                                                            className="do-btn do-btn--outline"
+                                                            onClick={handleClearFilters}
+                                                        >
+                                                            Clear Filters
+                                                        </button>
+                                                    </>
                                                 )}
-
-                                                <button
-                                                    className="mlab-icon-btn mlab-icon-btn--red"
-                                                    onClick={() => initiateDelete(test)}
-                                                    title={!canDelete ? "Access Denied: Only the creator or an Admin can delete this." : "Delete Assessment"}
-                                                    disabled={isProcessing || !canDelete}
-                                                    style={!canDelete ? { opacity: 0.4, cursor: 'not-allowed' } : {}}
-                                                >
-                                                    <Trash2 size={14} />
-                                                </button>
                                             </div>
                                         </td>
                                     </tr>
-                                );
-                            })
-                        ) : (
-                            <tr>
-                                <td colSpan={6} style={{ padding: '3rem', textAlign: 'center' }}>
-                                    {assessments.length === 0 ? (
-                                        <div className="mlab-empty" style={{ border: 'none', background: 'transparent' }}>
-                                            <FileText size={40} color="var(--mlab-green)" className="mlab-empty-icon" />
-                                            <p className="mlab-empty__title">No Assessments Yet</p>
-                                            <p className="mlab-empty__desc">Create your first assessment to get started.</p>
-                                            <button
-                                                className="mlab-btn mlab-btn--primary"
-                                                onClick={() => navigate('/facilitator/assessments/builder')}
-                                                style={{ marginTop: '1rem' }}
-                                            >
-                                                <Plus size={15} /> New Assessment
-                                            </button>
-                                        </div>
-                                    ) : (
-                                        <div className="mlab-empty" style={{ border: 'none', background: 'transparent' }}>
-                                            <Search size={40} color="var(--mlab-green)" className="mlab-empty-icon" />
-                                            <p className="mlab-empty__title">No matches found</p>
-                                            <p className="mlab-empty__desc">Try adjusting your filters or search term.</p>
-                                            <button
-                                                className="mlab-btn mlab-btn--outline"
-                                                onClick={handleClearFilters}
-                                                style={{ marginTop: '1rem' }}
-                                            >
-                                                Clear Filters
-                                            </button>
-                                        </div>
-                                    )}
-                                </td>
-                            </tr>
-                        )}
-                    </tbody>
-                </table>
-            </div>
+                                )}
+                            </tbody>
+                        </table>
+                    </div>
 
-            {/* ── STATUS MODALS ── */}
+                    {/* ── PAGINATION FOOTER ── */}
+                    {filteredAssessments.length > 0 && (
+                        <div className="do-pagination">
+                            <span>
+                                Showing <strong>{rangeStart}</strong>–<strong>{rangeEnd}</strong> of <strong>{filteredAssessments.length}</strong> assessment{filteredAssessments.length !== 1 ? 's' : ''}
+                            </span>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <div className="do-field" style={{ height: 32 }}>
+                                    <span>Per page:</span>
+                                    <select
+                                        value={itemsPerPage}
+                                        onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                                        aria-label="Select items per page"
+                                    >
+                                        {PAGE_SIZE_OPTIONS.map(opt => (
+                                            <option key={opt} value={opt}>{opt}</option>
+                                        ))}
+                                    </select>
+                                </div>
+
+                                <button
+                                    type="button"
+                                    className="do-btn do-btn--outline"
+                                    onClick={() => updateUrlParam('page', safePage - 1)}
+                                    disabled={safePage <= 1}
+                                >
+                                    <ChevronLeft size={14} /> Prev
+                                </button>
+
+                                <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.78rem', fontWeight: 700, padding: '0 6px', color: 'var(--do-ink)' }}>
+                                    Page {safePage} of {totalPages}
+                                </span>
+
+                                <button
+                                    type="button"
+                                    className="do-btn do-btn--outline"
+                                    onClick={() => updateUrlParam('page', safePage + 1)}
+                                    disabled={safePage >= totalPages}
+                                >
+                                    Next <ChevronRight size={14} />
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            )}
+
+            {/* ── DELETE MODAL ── */}
             {assessmentToDelete && createPortal(
                 <StatusModal
                     type="error"
@@ -474,476 +975,3 @@ export const AssessmentManager: React.FC = () => {
 };
 
 export default AssessmentManager;
-
-
-// // src/pages/FacilitatorDashboard/AssessmentManager/AssessmentManager.tsx
-
-// import React, { useState, useEffect, useMemo } from 'react';
-// import { Plus, Calendar, FileText, Trash2, Edit, PlayCircle, AlertCircle, Search, Filter, Copy, Clock, Video, GraduationCap, Users, RefreshCw, ArrowUpDown, X } from 'lucide-react';
-// import { useNavigate, useSearchParams } from 'react-router-dom';
-// import { createPortal } from 'react-dom';
-// import { useStore } from '../../../store/useStore';
-// import { ToastContainer, useToast } from '../../../components/common/Toast/Toast';
-// import { StatusModal } from '../../../components/common/StatusModal/StatusModal';
-// import Loader from '../../../components/common/Loader/Loader';
-// import '../../../components/views/LearnersView/LearnersView.css';
-
-// export const AssessmentManager: React.FC = () => {
-
-//     const {
-//         user,
-//         assessments,
-//         isFetchingAssessments,
-//         fetchAssessments,
-//         duplicateAssessment,
-//         deleteAssessment
-//     } = useStore() as any;
-
-//     const navigate = useNavigate();
-//     const [searchParams, setSearchParams] = useSearchParams();
-//     const toast = useToast();
-
-//     // ─── URL-BOUND FILTER & SORT STATES ───
-//     const searchTerm = searchParams.get('q') || '';
-//     const filterType = searchParams.get('type') || 'all';
-//     const filterStatus = searchParams.get('status') || 'all';
-//     const filterProgramme = searchParams.get('prog') || 'all';
-//     const sortBy = (searchParams.get('sort') as 'date' | 'title' | 'status' | 'type') || 'date';
-//     const sortOrder = (searchParams.get('order') as 'asc' | 'desc') || 'desc';
-
-//     const hasActiveFilters = searchTerm !== '' || filterType !== 'all' || filterStatus !== 'all' || filterProgramme !== 'all' || sortBy !== 'date' || sortOrder !== 'desc';
-
-//     // Helper to gracefully update the URL without pushing a million history states
-//     const updateUrlParam = (key: string, value: string) => {
-//         const nextParams = new URLSearchParams(searchParams);
-//         // Clean up the URL: if a value is empty or default ('all'), remove it from the query string
-//         if (!value || value === 'all') {
-//             nextParams.delete(key);
-//         } else {
-//             nextParams.set(key, value);
-//         }
-//         setSearchParams(nextParams, { replace: true });
-//     };
-
-//     // Only delete the filter parameters, preserving parent routing like `?tab=assessments`
-//     const handleClearFilters = () => {
-//         const nextParams = new URLSearchParams(searchParams);
-//         nextParams.delete('q');
-//         nextParams.delete('type');
-//         nextParams.delete('status');
-//         nextParams.delete('prog');
-//         nextParams.delete('sort');
-//         nextParams.delete('order');
-//         setSearchParams(nextParams, { replace: true });
-//     };
-
-//     // ─── MODAL STATES ───
-//     const [assessmentToDelete, setAssessmentToDelete] = useState<any | null>(null);
-//     const [isProcessing, setIsProcessing] = useState(false);
-
-//     // Initial load
-//     useEffect(() => {
-//         if (user?.uid) {
-//             fetchAssessments();
-//         }
-//     }, [user?.uid, fetchAssessments]);
-
-//     // ─── ACTION HANDLERS ───
-//     const initiateDelete = (assessment: any) => {
-//         const isCreator = assessment.createdBy === user?.uid || assessment.facilitatorId === user?.uid;
-
-//         if (!isCreator && user?.role !== 'admin' && !(user as any)?.isSuperAdmin) {
-//             toast.error("Access Denied: Only the original creator or an Admin can delete this workbook.");
-//             return;
-//         }
-//         setAssessmentToDelete(assessment);
-//     };
-
-//     const executeDelete = async () => {
-//         if (!assessmentToDelete) return;
-//         setIsProcessing(true);
-//         try {
-//             await deleteAssessment(assessmentToDelete.id);
-//             toast.success("Assessment deleted successfully.");
-//         } catch {
-//             toast.error('Failed to delete assessment.');
-//         } finally {
-//             setIsProcessing(false);
-//             setAssessmentToDelete(null);
-//         }
-//     };
-
-//     const handleDuplicate = async (id: string) => {
-//         setIsProcessing(true);
-//         try {
-//             toast.info("Cloning assessment...");
-//             const newId = await duplicateAssessment(id);
-//             toast.success('Assessment duplicated successfully!');
-//             navigate(`/facilitator/assessments/builder/${newId}`);
-//         } catch (error: any) {
-//             console.error("Duplicate Error:", error);
-//             toast.error(error.message || "Failed to duplicate assessment.");
-//         } finally {
-//             setIsProcessing(false);
-//         }
-//     };
-
-//     const uniqueProgrammes = useMemo(() => {
-//         const progs = new Set<string>();
-//         assessments.forEach((a: any) => {
-//             if (a.moduleInfo?.qualificationTitle) {
-//                 progs.add(a.moduleInfo.qualificationTitle);
-//             }
-//         });
-//         return Array.from(progs).sort();
-//     }, [assessments]);
-
-//     const filteredAssessments = useMemo(() => {
-//         let filtered = assessments.filter((test: any) => {
-//             const searchLower = searchTerm.toLowerCase();
-//             const matchesSearch =
-//                 test.title.toLowerCase().includes(searchLower) ||
-//                 test.moduleInfo?.qualificationTitle?.toLowerCase().includes(searchLower) ||
-//                 test.moduleInfo?.moduleNumber?.toLowerCase().includes(searchLower);
-
-//             const matchesType = filterType === 'all' || test.type === filterType;
-//             const matchesStatus = filterStatus === 'all' || test.status === filterStatus;
-//             const testProgramme = test.moduleInfo?.qualificationTitle || 'Unmapped';
-//             const matchesProgramme = filterProgramme === 'all' || testProgramme === filterProgramme;
-
-//             return matchesSearch && matchesType && matchesStatus && matchesProgramme;
-//         });
-
-//         filtered.sort((a: any, b: any) => {
-//             let comparison = 0;
-//             switch (sortBy) {
-//                 case 'title':
-//                     comparison = (a.title || '').localeCompare(b.title || '');
-//                     break;
-//                 case 'date':
-//                     const dateA = new Date(a.lastUpdated || a.createdAt || 0).getTime();
-//                     const dateB = new Date(b.lastUpdated || b.createdAt || 0).getTime();
-//                     comparison = dateA - dateB;
-//                     break;
-//                 case 'status':
-//                     comparison = (a.status || '').localeCompare(b.status || '');
-//                     break;
-//                 case 'type':
-//                     comparison = (a.type || '').localeCompare(b.type || '');
-//                     break;
-//             }
-//             return sortOrder === 'asc' ? comparison : comparison * -1;
-//         });
-
-//         return filtered;
-//     }, [assessments, searchTerm, filterType, filterStatus, filterProgramme, sortBy, sortOrder]);
-
-//     if (isFetchingAssessments && assessments.length === 0) return (
-//         <div className="animate-fade-in" style={{ padding: '4rem 0', display: 'flex', justifyContent: 'center', width: '100%' }}>
-//             <Loader message="Loading Assessments..." />
-//         </div>
-//     );
-
-//     return (
-//         <div className="mlab-learners animate-fade-in" style={{ paddingBottom: 16, margin: 0 }}>
-//             <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
-
-//             {/* ── PAGE HEADER ── */}
-//             {user?.role === 'admin' && <div className="wm-page-header">
-//                 <div className="wm-page-header__left">
-//                     <div className="wm-page-header__icon"><FileText size={22} /></div>
-//                     <div>
-//                         <h1 className="wm-page-header__title">Assessments</h1>
-//                         <p className="wm-page-header__desc">Create, distribute, and manage curriculum assessments and tasks.</p>
-//                     </div>
-//                 </div>
-//                 <div style={{ display: 'flex', gap: '8px' }}>
-//                     <button
-//                         className="cdp-btn cdp-btn--outline"
-//                         style={{ background: 'white' }}
-//                         onClick={() => fetchAssessments(true)}
-//                         disabled={isFetchingAssessments}
-//                         title="Refresh Data"
-//                     >
-//                         <RefreshCw size={14} className={isFetchingAssessments ? 'spin' : ''} />
-//                     </button>
-//                     <button
-//                         className="wm-btn wm-btn--primary"
-//                         onClick={() => navigate('/facilitator/assessments/builder')}
-//                         style={{ whiteSpace: 'nowrap' }}
-//                     >
-//                         <Plus size={14} /> Create Assessment
-//                     </button>
-//                 </div>
-//             </div>}
-
-//             {/* ── TOOLBAR / FILTER SYSTEM ── */}
-//             <div className="mlab-toolbar" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-//                 <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-//                     <div className="mlab-search" style={{ borderRadius: 0 }}>
-//                         <Search size={18} color="var(--mlab-grey)" />
-//                         <input
-//                             type="text"
-//                             placeholder="Search by title or module..."
-//                             value={searchTerm}
-//                             onChange={e => updateUrlParam('q', e.target.value)}
-//                         />
-//                     </div>
-
-//                     <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-//                         <Filter size={16} color="var(--mlab-grey)" />
-//                         <select value={filterType} onChange={e => updateUrlParam('type', e.target.value)}>
-//                             <option value="all">All Types</option>
-//                             <option value="formative">Formative</option>
-//                             <option value="summative">Summative</option>
-//                         </select>
-//                     </div>
-
-//                     <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-//                         <Filter size={16} color="var(--mlab-grey)" />
-//                         <select value={filterStatus} onChange={e => updateUrlParam('status', e.target.value)}>
-//                             <option value="all">All Statuses</option>
-//                             <option value="draft">Draft</option>
-//                             <option value="upcoming">Coming Soon</option>
-//                             <option value="scheduled">Scheduled</option>
-//                             <option value="active">Active</option>
-//                             <option value="completed">Completed</option>
-//                         </select>
-//                     </div>
-
-//                     {uniqueProgrammes.length > 0 && (
-//                         <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-//                             <GraduationCap size={16} color="var(--mlab-grey)" />
-//                             <select value={filterProgramme} onChange={e => updateUrlParam('prog', e.target.value)}>
-//                                 <option value="all">All Programmes</option>
-//                                 {uniqueProgrammes.map(prog => (
-//                                     <option key={prog} value={prog}>
-//                                         {prog.length > 40 ? prog.substring(0, 40) + '...' : prog}
-//                                     </option>
-//                                 ))}
-//                             </select>
-//                         </div>
-//                     )}
-
-//                     {/* SORT BY DROPDOWN */}
-//                     <div className="mlab-select-wrap" style={{ borderRadius: 0 }}>
-//                         <ArrowUpDown size={16} color="var(--mlab-grey)" />
-//                         <select value={sortBy} onChange={e => updateUrlParam('sort', e.target.value)}>
-//                             <option value="date">Date Updated</option>
-//                             <option value="title">Assessment Title</option>
-//                             <option value="status">Status</option>
-//                             <option value="type">Assessment Type</option>
-//                         </select>
-//                     </div>
-
-//                     {/* SORT ORDER TOGGLE */}
-//                     <button
-//                         className="mlab-btn mlab-btn--ghost"
-//                         onClick={() => updateUrlParam('order', sortOrder === 'asc' ? 'desc' : 'asc')}
-//                         title={sortOrder === 'asc' ? 'Sort Ascending' : 'Sort Descending'}
-//                         style={{ padding: '0 12px', background: 'white', border: '1px solid var(--mlab-border)', display: 'flex', alignItems: 'center' }}
-//                     >
-//                         {sortOrder === 'asc' ? '↑ Asc' : '↓ Desc'}
-//                     </button>
-
-//                     {/* RESET FILTERS BUTTON */}
-//                     {hasActiveFilters && (
-//                         <button
-//                             className="mlab-btn mlab-btn--ghost"
-//                             onClick={handleClearFilters}
-//                             title="Clear all filters and sorting"
-//                             style={{ padding: '0 12px', background: '#fef2f2', color: '#ef4444', border: '1px solid #fecaca', display: 'flex', alignItems: 'center', gap: '4px' }}
-//                         >
-//                             <X size={14} /> Clear
-//                         </button>
-//                     )}
-//                 </div>
-//             </div>
-
-//             {/* ── TABLE ── */}
-//             <div className="mlab-table-wrap">
-//                 <table className="mlab-table">
-//                     <thead>
-//                         <tr>
-//                             <th>Assessment Title</th>
-//                             <th>Type</th>
-//                             <th>Status</th>
-//                             <th>Schedule</th>
-//                             <th>Last Updated</th>
-//                             <th style={{ textAlign: 'right' }}>Actions</th>
-//                         </tr>
-//                     </thead>
-//                     <tbody>
-//                         {filteredAssessments.length > 0 ? (
-//                             filteredAssessments.map((test: any) => {
-//                                 const lastUpdateStr = test.lastUpdated || test.createdAt;
-//                                 const formattedLastUpdate = lastUpdateStr
-//                                     ? new Date(lastUpdateStr).toLocaleString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
-//                                     : '—';
-
-//                                 const isAdminUser = user?.role === 'admin' || (user as any)?.isSuperAdmin === true;
-//                                 const isCreator = test.createdBy === user?.uid || test.facilitatorId === user?.uid;
-//                                 const canDelete = isAdminUser || isCreator;
-//                                 const isCollaborator = test.collaboratorIds?.includes(user?.uid || '');
-
-//                                 return (
-//                                     <tr key={test.id}>
-//                                         <td>
-//                                             <div className="mlab-cell-content">
-//                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                                                     <span className="mlab-cell-name">{test.title}</span>
-//                                                     {isCollaborator && !isAdminUser && (
-//                                                         <span className="mlab-badge" style={{ background: '#f0f9ff', color: '#0284c7', border: 'none', padding: '2px 6px', fontSize: '0.65rem' }}>
-//                                                             <Users size={10} style={{ marginRight: '3px' }} /> Shared
-//                                                         </span>
-//                                                     )}
-//                                                 </div>
-//                                                 <span className="mlab-cell-sub" style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-//                                                     <FileText size={12} /> {test.blocks?.length || test.questionCount || 0} Blocks
-//                                                     {test.moduleInfo?.qualificationTitle && ` • ${test.moduleInfo.qualificationTitle}`}
-//                                                 </span>
-//                                             </div>
-//                                         </td>
-//                                         <td>
-//                                             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
-//                                                 <span className={`mlab-badge mlab-badge--${test.type === 'formative' ? 'blue' : 'green'}`} style={{ textTransform: 'capitalize' }}>
-//                                                     {test.type}
-//                                                 </span>
-//                                                 {test.requiresInvigilation && (
-//                                                     <span className="mlab-badge" style={{ background: '#fef3c7', color: '#b45309', border: 'none' }}>
-//                                                         <Video size={10} /> Proctored
-//                                                     </span>
-//                                                 )}
-//                                             </div>
-//                                         </td>
-//                                         <td>
-//                                             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
-//                                                 <span className={`mlab-badge mlab-badge--${test.status === 'active' ? 'active' : test.status === 'draft' ? 'draft' : test.status === 'upcoming' ? 'amber' : 'blue'}`} style={{ textTransform: 'capitalize' }}>
-//                                                     {test.status === 'upcoming' ? 'Coming Soon' : test.status}
-//                                                 </span>
-//                                                 {test.pendingMarkingCount !== undefined && test.pendingMarkingCount > 0 && (
-//                                                     <span className="mlab-badge" style={{ background: '#fef2f2', color: '#b91c1c', border: 'none' }}>
-//                                                         <AlertCircle size={10} /> {test.pendingMarkingCount} Awaiting
-//                                                     </span>
-//                                                 )}
-//                                             </div>
-//                                         </td>
-//                                         <td>
-//                                             {test.scheduledDate ? (
-//                                                 <span className="mlab-cell-sub" style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--mlab-blue)', fontWeight: 600 }}>
-//                                                     <Calendar size={13} />
-//                                                     {new Date(test.scheduledDate).toLocaleDateString('en-ZA', {
-//                                                         day: 'numeric', month: 'short', year: 'numeric',
-//                                                         hour: '2-digit', minute: '2-digit'
-//                                                     })}
-//                                                 </span>
-//                                             ) : (
-//                                                 <span className="mlab-cell-sub" style={{ fontStyle: 'italic' }}>Not scheduled</span>
-//                                             )}
-//                                         </td>
-//                                         <td>
-//                                             <span className="mlab-cell-sub" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                                                 <Clock size={12} />
-//                                                 {formattedLastUpdate}
-//                                             </span>
-//                                         </td>
-//                                         <td style={{ textAlign: 'right' }}>
-//                                             <div className="mlab-icon-btn-group" style={{ justifyContent: 'flex-end' }}>
-
-//                                                 <button
-//                                                     className="mlab-icon-btn mlab-icon-btn--blue"
-//                                                     onClick={() => navigate(`/facilitator/assessments/builder/${test.id}`)}
-//                                                     title={isCollaborator && !isCreator ? "Edit Shared Assessment" : "Open in Assessment Builder"}
-//                                                     disabled={isProcessing}
-//                                                 >
-//                                                     <Edit size={14} />
-//                                                 </button>
-
-//                                                 <button
-//                                                     className="mlab-icon-btn mlab-icon-btn--blue"
-//                                                     onClick={() => handleDuplicate(test.id)}
-//                                                     title="Duplicate Assessment"
-//                                                     disabled={isProcessing}
-//                                                 >
-//                                                     <Copy size={14} />
-//                                                 </button>
-
-//                                                 {test.status === 'active' && test.requiresInvigilation && (
-//                                                     <button
-//                                                         className="mlab-icon-btn mlab-icon-btn--green"
-//                                                         onClick={() => navigate(`/admin/invigilate/${test.id}`)}
-//                                                         title="Open Live Proctoring Dashboard"
-//                                                         disabled={isProcessing}
-//                                                     >
-//                                                         <PlayCircle size={14} />
-//                                                     </button>
-//                                                 )}
-
-//                                                 <button
-//                                                     className="mlab-icon-btn mlab-icon-btn--red"
-//                                                     onClick={() => initiateDelete(test)}
-//                                                     title={!canDelete ? "Access Denied: Only the creator or an Admin can delete this." : "Delete Assessment"}
-//                                                     disabled={isProcessing || !canDelete}
-//                                                     style={!canDelete ? { opacity: 0.4, cursor: 'not-allowed' } : {}}
-//                                                 >
-//                                                     <Trash2 size={14} />
-//                                                 </button>
-//                                             </div>
-//                                         </td>
-//                                     </tr>
-//                                 );
-//                             })
-//                         ) : (
-//                             <tr>
-//                                 <td colSpan={6} style={{ padding: '3rem', textAlign: 'center' }}>
-//                                     {assessments.length === 0 ? (
-//                                         <div className="mlab-empty" style={{ border: 'none', background: 'transparent' }}>
-//                                             <FileText size={40} color="var(--mlab-green)" className="mlab-empty-icon" />
-//                                             <p className="mlab-empty__title">No Assessments Yet</p>
-//                                             <p className="mlab-empty__desc">Create your first assessment to get started.</p>
-//                                             <button
-//                                                 className="mlab-btn mlab-btn--primary"
-//                                                 onClick={() => navigate('/facilitator/assessments/builder')}
-//                                                 style={{ marginTop: '1rem' }}
-//                                             >
-//                                                 <Plus size={15} /> New Assessment
-//                                             </button>
-//                                         </div>
-//                                     ) : (
-//                                         <div className="mlab-empty" style={{ border: 'none', background: 'transparent' }}>
-//                                             <Search size={40} color="var(--mlab-green)" className="mlab-empty-icon" />
-//                                             <p className="mlab-empty__title">No matches found</p>
-//                                             <p className="mlab-empty__desc">Try adjusting your filters or search term.</p>
-//                                             <button
-//                                                 className="mlab-btn mlab-btn--outline"
-//                                                 onClick={handleClearFilters}
-//                                                 style={{ marginTop: '1rem' }}
-//                                             >
-//                                                 Clear Filters
-//                                             </button>
-//                                         </div>
-//                                     )}
-//                                 </td>
-//                             </tr>
-//                         )}
-//                     </tbody>
-//                 </table>
-//             </div>
-
-//             {/* ── STATUS MODALS ── */}
-//             {assessmentToDelete && createPortal(
-//                 <StatusModal
-//                     type="error"
-//                     title="Delete Assessment"
-//                     message={`Are you sure you want to permanently delete the workbook ${assessmentToDelete.title}? This will instantly remove it from the system, and any associated learner data may be lost.`}
-//                     confirmText={isProcessing ? "Deleting..." : "Delete Permanently"}
-//                     onClose={executeDelete}
-//                     onCancel={() => !isProcessing && setAssessmentToDelete(null)}
-//                 />,
-//                 document.body
-//             )}
-//         </div>
-//     );
-// };
-
-// export default AssessmentManager;

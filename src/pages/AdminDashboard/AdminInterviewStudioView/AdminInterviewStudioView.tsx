@@ -1,26 +1,86 @@
 // src/pages/AdminDashboard/AdminInterviewStudioView/AdminInterviewStudioView.tsx
 
 import React, { useEffect, useState, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { collection, getDocs, doc, updateDoc, query, orderBy } from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 import {
     Search, ThumbsUp, ThumbsDown, Eye, X, Loader2, MessageSquare, Video,
     Calendar, UserCheck, ShieldAlert, Award, Layers, Flame, Zap, Sprout,
     Lock, Filter, ChevronRight, ChevronDown, AlertTriangle, ArrowUpDown,
-    ChevronLeft, Users, TrendingUp
+    ChevronLeft, Users, TrendingUp, ChevronsDown, ChevronsUp
 } from 'lucide-react';
-import { useToast } from '../../../components/common/Toast/Toast';
+import { useToast, ToastContainer } from '../../../components/common/Toast/Toast';
+import { useStickyDockOffset } from '../../../hooks/useStickyDockOffset';
 import moment from 'moment';
 
-import '../../../components/admin/WorkplacesManager/WorkplacesManager.css';
-import '../../../components/views/LearnersView/LearnersView.css';
-import '../../../components/views/LearnerDirectoryView/LearnerDirectoryView.css';
-import '../../../components/admin/LearnerFormModal/LearnerFormModal.css';
+import '../../../components/views/DashboardOverview/DashboardOverview.css';
+import Loader from '../../../components/common/Loader/Loader';
 
 const AUDIT_ITEMS_PER_PAGE = 25;
 
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const StudioStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+    onClick?: () => void;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    const numericVal = typeof value === 'number' ? value : pct;
+
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`do-card do-t-${tone} ${onClick ? 'is-link' : ''}`}
+            style={{ ['--i' as any]: index }}
+        >
+            <span className="do-card__top">
+                <span className="do-card__icon">{icon}</span>
+                <span className="do-card__label">{label}</span>
+                <span className="do-status">{status}</span>
+            </span>
+
+            <span className="do-card__figure">
+                <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+                {ofText && <span className="do-card__of">{ofText}</span>}
+            </span>
+
+            <SegmentedMeter pct={pct} value={numericVal} />
+
+            <span className="do-card__foot">
+                <span>{hint}</span>
+            </span>
+        </Tag>
+    );
+};
+
 export const AdminInterviewStudioView: React.FC = () => {
     const toast = useToast();
+    const { dockRef } = useStickyDockOffset();
+
     const [activeSubTab, setActiveTab] = useState<'progression' | 'audit'>('progression');
     const [interviews, setInterviews] = useState<any[]>([]);
     const [learners, setLearners] = useState<any[]>([]);
@@ -34,13 +94,12 @@ export const AdminInterviewStudioView: React.FC = () => {
     const [sortBy, setSortBy] = useState<'name' | 'score' | 'tier'>('score');
     const [auditPage, setAuditPage] = useState(1);
 
-    // Accordion State for Cohorts (Collapsible blocks)
+    // Accordion State for Cohorts
     const [expandedCohorts, setExpandedCohorts] = useState<Record<string, boolean>>({});
 
     const [selectedInterview, setSelectedInterview] = useState<any | null>(null);
     const [adminNotes, setAdminNotes] = useState('');
 
-    // Fetch once on mount to prevent toast reference triggers resetting expanded cohorts
     useEffect(() => {
         let isMounted = true;
 
@@ -60,7 +119,6 @@ export const AdminInterviewStudioView: React.FC = () => {
                 const cohortList = cohortSnap.docs.map(d => ({ id: d.id, ...d.data() }));
                 setCohorts(cohortList);
 
-                // Expand first cohort by default on initial load
                 if (cohortList.length > 0) {
                     setExpandedCohorts({ [(cohortList[0] as any).name || 'Unassigned Cohort']: true });
                 }
@@ -77,7 +135,7 @@ export const AdminInterviewStudioView: React.FC = () => {
         return () => {
             isMounted = false;
         };
-    }, []); // Empty dependency array prevents re-fetching on toast or state changes
+    }, []);
 
     const handleSessionRating = async (interviewId: string, rating: 'up' | 'down') => {
         try {
@@ -100,7 +158,7 @@ export const AdminInterviewStudioView: React.FC = () => {
                 }));
             }
 
-            toast.success(`Session Rated: Thumbs ${rating === 'up' ? 'Up 👍' : 'Down 👎'}`);
+            toast.success(`Session Rated: Thumbs ${rating === 'up' ? 'Up' : 'Down'}`);
         } catch (err: any) {
             toast.error("Failed to save feedback: " + err.message);
         }
@@ -120,7 +178,7 @@ export const AdminInterviewStudioView: React.FC = () => {
             setSelectedInterview((prev: any) => ({ ...prev, transcript: updatedTranscript }));
             setInterviews(prev => prev.map(item => item.id === interviewId ? { ...item, transcript: updatedTranscript } : item));
 
-            toast.success(`Turn #${turnIndex + 1} rated Thumbs ${rating === 'up' ? 'Up 👍' : 'Down 👎'}`);
+            toast.success(`Turn #${turnIndex + 1} rated Thumbs ${rating === 'up' ? 'Up' : 'Down'}`);
         } catch (err: any) {
             toast.error("Failed to rate turn: " + err.message);
         }
@@ -128,13 +186,6 @@ export const AdminInterviewStudioView: React.FC = () => {
 
     const toggleCohortExpand = (cohortName: string) => {
         setExpandedCohorts(prev => ({ ...prev, [cohortName]: !prev[cohortName] }));
-    };
-
-    // 🚀 FIXED: Correct variable scope in loop
-    const toggleAllCohorts = (expand: boolean) => {
-        const nextState: Record<string, boolean> = {};
-        groupedCohortMatrix.forEach(g => { nextState[g.cohortName] = expand; });
-        setExpandedCohorts(nextState);
     };
 
     // ── EXECUTIVE KPI METRICS ──────────────────
@@ -158,7 +209,9 @@ export const AdminInterviewStudioView: React.FC = () => {
 
         return {
             totalLearners: learners.length,
-            t1Count, t2Count, t3Count,
+            t1Count,
+            t2Count,
+            t3Count,
             totalInterviews: interviews.length,
             avgScore: ratedSessionsCount > 0 ? Math.round(totalScoreSum / ratedSessionsCount) : 0
         };
@@ -225,6 +278,12 @@ export const AdminInterviewStudioView: React.FC = () => {
         return result;
     }, [learners, cohorts, interviews, searchTerm, selectedCohortFilter, selectedTierFilter, sortBy]);
 
+    const toggleAllCohorts = (expand: boolean) => {
+        const nextState: Record<string, boolean> = {};
+        groupedCohortMatrix.forEach(g => { nextState[g.cohortName] = expand; });
+        setExpandedCohorts(nextState);
+    };
+
     // ── AUDIT TAB PAGINATION ──────────────────
     const filteredAudits = useMemo(() => {
         return interviews.filter(item =>
@@ -233,558 +292,656 @@ export const AdminInterviewStudioView: React.FC = () => {
         );
     }, [interviews, searchTerm]);
 
-    const totalAuditPages = Math.ceil(filteredAudits.length / AUDIT_ITEMS_PER_PAGE);
+    const totalAuditPages = Math.max(1, Math.ceil(filteredAudits.length / AUDIT_ITEMS_PER_PAGE));
+    const safeAuditPage = Math.min(auditPage, totalAuditPages);
+
     const paginatedAudits = useMemo(() => {
-        const start = (auditPage - 1) * AUDIT_ITEMS_PER_PAGE;
+        const start = (safeAuditPage - 1) * AUDIT_ITEMS_PER_PAGE;
         return filteredAudits.slice(start, start + AUDIT_ITEMS_PER_PAGE);
-    }, [filteredAudits, auditPage]);
+    }, [filteredAudits, safeAuditPage]);
 
     if (loading) {
         return (
-            <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '40vh', flexDirection: 'column', gap: '1rem' }}>
-                <Loader2 className="lfm-spin" size={40} color="var(--mlab-blue)" />
-                <span style={{ color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Loading AI Interview Matrix...</span>
+            <div className="do-page" style={{ minHeight: '40vh', alignItems: 'center', justifyContent: 'center' }}>
+                {/* <div className="do-panel" style={{ maxWidth: 420, width: '100%', borderTop: '3px solid var(--do-ink)' }}>
+                    <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: '0.85rem', padding: '2rem 1.5rem' }}>
+                        <div className="do-card__icon"><Loader2 size={22} className="spin" /></div>
+                        <h2 style={{ margin: 0, fontFamily: 'var(--font-heading)', fontSize: '0.95rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--do-ink)' }}>
+                            Loading AI Interview Matrix…
+                        </h2>
+                    </div>
+                </div> */}
+                <Loader message='Loading AI Interview Matrix…' />
             </div>
         );
     }
 
-    return (
-        <div className="wm-root animate-fade-in mlab-learners">
-            <style>{`
-                .mlab-learners .wm-search__input,
-                .mlab-learners .wm-btn,
-                .mlab-learners .mlab-btn,
-                .mlab-learners .mlab-table-wrap,
-                .mlab-learners .mlab-badge {
-                    border-radius: 0 !important;
-                }
-                .wm-btn, .mlab-btn { 
-                    text-transform: uppercase; 
-                    font-family: var(--font-heading); 
-                    font-size: 0.75rem; 
-                    font-weight: 700; 
-                    letter-spacing: 0.05em; 
-                }
-                .ais-kpi-grid {
-                    display: grid;
-                    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-                    gap: 1rem;
-                    margin-top: 1rem;
-                }
-                .ais-kpi-card {
-                    background: var(--mlab-white);
-                    border: 1px solid var(--mlab-border);
-                    border-top: 3px solid var(--mlab-blue);
-                    padding: 1rem 1.25rem;
-                    display: flex;
-                    flex-direction: column;
-                    gap: 4px;
-                }
-                .ais-accordion-header {
-                    padding: 0.85rem 1.25rem;
-                    background: var(--mlab-blue);
-                    color: white;
-                    display: flex;
-                    justify-content: space-between;
-                    align-items: center;
-                    cursor: pointer;
-                    user-select: none;
-                    transition: background 0.15s ease;
-                }
-                .ais-accordion-header:hover {
-                    background: var(--mlab-blue-dark);
-                }
-                .ais-sticky-table-body {
-                    max-height: 520px;
-                    overflow-y: auto;
-                }
-            `}</style>
+    const advancedPct = studioMetrics.totalLearners > 0
+        ? Math.round(((studioMetrics.t2Count + studioMetrics.t3Count) / studioMetrics.totalLearners) * 100)
+        : 0;
+    const t3Pct = studioMetrics.totalLearners > 0
+        ? Math.round((studioMetrics.t3Count / studioMetrics.totalLearners) * 100)
+        : 0;
 
-            {/* PAGE HEADER */}
-            <div className="wm-page-header">
-                <div className="wm-page-header__left">
-                    <div className="wm-page-header__icon"><Video size={22} /></div>
+    const hasActiveFilters = searchTerm !== '' || selectedCohortFilter !== 'all' || selectedTierFilter !== 'all';
+
+    return (
+        <div className="do-page do-reg-page" style={{ padding: 0 }}>
+            <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
+
+            {/* ── LAYER 1 · HERO ── */}
+            <header className="do-hero">
+                <div className="do-hero__left">
+                    <div className="do-hero__icon"><Video size={28} /></div>
                     <div>
-                        <h1 className="wm-page-header__title">AI Interview Studio & Employability Matrix</h1>
-                        <p className="wm-page-header__desc">
+                        <span className="do-hero__eyebrow">Career Readiness · AI Assessment Studio</span>
+                        <h1 className="do-hero__title">AI Interview Studio &amp; Employability Matrix</h1>
+                        <p className="do-hero__sub">
                             Track learner tier progression, inspect session transcripts, and audit AI evaluation metrics.
                         </p>
                     </div>
                 </div>
-            </div>
 
-            {/* EXECUTIVE KPI SUMMARY ROW */}
-            <div className="ais-kpi-grid">
-                <div className="ais-kpi-card">
-                    <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'var(--mlab-grey)', fontWeight: 700 }}>
-                        <Users size={12} style={{ display: 'inline', marginRight: 4 }} /> Evaluated Learners
+                <div className="do-hero__right">
+                    <span className="do-pill is-ok">
+                        <TrendingUp size={12} /> {studioMetrics.avgScore}% Avg Readiness
                     </span>
-                    <strong style={{ fontSize: '1.4rem', color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)' }}>{studioMetrics.totalLearners}</strong>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--mlab-grey)' }}>Across {cohorts.length} Cohorts</span>
+                    <span className="do-pill">
+                        {studioMetrics.totalLearners} Learners · {studioMetrics.totalInterviews} Total Runs
+                    </span>
+                </div>
+            </header>
+
+            {/* ── LAYER 2 · FLOATING KPI CARDS ── */}
+            <section className="do-actions" aria-label="AI Interview Studio Metrics">
+                <StudioStatCard
+                    index={0}
+                    tone="info"
+                    icon={<Users size={18} />}
+                    label="Evaluated Learners"
+                    status={`${cohorts.length} cohorts`}
+                    value={studioMetrics.totalLearners}
+                    pct={100}
+                    ofText="candidates"
+                    hint={`${studioMetrics.totalInterviews} total AI mock interviews completed`}
+                />
+                <StudioStatCard
+                    index={1}
+                    tone="ok"
+                    icon={<Zap size={18} />}
+                    label="Tier 2 & 3 Unlocked"
+                    status={`${advancedPct}% progressed`}
+                    value={studioMetrics.t2Count + studioMetrics.t3Count}
+                    pct={advancedPct}
+                    ofText={`of ${studioMetrics.totalLearners}`}
+                    hint={`${studioMetrics.t1Count} Novice · ${studioMetrics.t2Count} Mid · ${studioMetrics.t3Count} Master`}
+                    onClick={() => {
+                        setActiveTab('progression');
+                        setSelectedTierFilter(selectedTierFilter === 'mid' ? 'all' : 'mid');
+                    }}
+                />
+                <StudioStatCard
+                    index={2}
+                    tone={studioMetrics.t3Count > 0 ? 'crit' : 'violet'}
+                    icon={<Flame size={18} />}
+                    label="Tier 3 • Master Gate"
+                    status={`${t3Pct}% industry-ready`}
+                    value={studioMetrics.t3Count}
+                    pct={studioMetrics.avgScore}
+                    ofText={`(${studioMetrics.avgScore}% avg score)`}
+                    hint="Click to filter Tier 3 industry-ready candidates"
+                    onClick={() => {
+                        setActiveTab('progression');
+                        setSelectedTierFilter(selectedTierFilter === 'hard' ? 'all' : 'hard');
+                    }}
+                />
+            </section>
+
+            {/* ── LAYER 3 · STICKY CONTROL DOCK (Tabs + Filter Toolbar) ── */}
+            <div ref={dockRef} className="do-sticky-dock">
+                <div className="do-att-tabs" role="tablist">
+                    <button
+                        type="button"
+                        className={`do-att-tab ${activeSubTab === 'progression' ? 'is-active' : ''}`}
+                        onClick={() => setActiveTab('progression')}
+                    >
+                        <Layers size={14} /> Cohort Progression Matrix <span className="do-chip">{groupedCohortMatrix.length}</span>
+                    </button>
+                    <button
+                        type="button"
+                        className={`do-att-tab ${activeSubTab === 'audit' ? 'is-active' : ''}`}
+                        onClick={() => setActiveTab('audit')}
+                    >
+                        <Video size={14} /> Session Turn Audit Logs <span className="do-chip">{interviews.length}</span>
+                    </button>
                 </div>
 
-                <div className="ais-kpi-card" style={{ borderTopColor: '#16a34a' }}>
-                    <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'var(--mlab-grey)', fontWeight: 700 }}>
-                        <Sprout size={12} style={{ display: 'inline', marginRight: 4, color: '#16a34a' }} /> Tier 1 • Novice
-                    </span>
-                    <strong style={{ fontSize: '1.4rem', color: '#16a34a', fontFamily: 'var(--font-heading)' }}>{studioMetrics.t1Count}</strong>
-                    <span style={{ fontSize: '0.72rem', color: '#15803d' }}>Fundamentals Active</span>
-                </div>
-
-                <div className="ais-kpi-card" style={{ borderTopColor: '#0284c7' }}>
-                    <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'var(--mlab-grey)', fontWeight: 700 }}>
-                        <Zap size={12} style={{ display: 'inline', marginRight: 4, color: '#0284c7' }} /> Tier 2 • Mid Practitioner
-                    </span>
-                    <strong style={{ fontSize: '1.4rem', color: '#0284c7', fontFamily: 'var(--font-heading)' }}>{studioMetrics.t2Count}</strong>
-                    <span style={{ fontSize: '0.72rem', color: '#0369a1' }}>Unlocked via 90%+ T1</span>
-                </div>
-
-                <div className="ais-kpi-card" style={{ borderTopColor: '#dc2626' }}>
-                    <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'var(--mlab-grey)', fontWeight: 700 }}>
-                        <Flame size={12} style={{ display: 'inline', marginRight: 4, color: '#dc2626' }} /> Tier 3 • Master Gate
-                    </span>
-                    <strong style={{ fontSize: '1.4rem', color: '#dc2626', fontFamily: 'var(--font-heading)' }}>{studioMetrics.t3Count}</strong>
-                    <span style={{ fontSize: '0.72rem', color: '#b91c1c' }}>Industry-Ready Candidates</span>
-                </div>
-
-                <div className="ais-kpi-card" style={{ borderTopColor: 'var(--mlab-green)' }}>
-                    <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'var(--mlab-grey)', fontWeight: 700 }}>
-                        <TrendingUp size={12} style={{ display: 'inline', marginRight: 4 }} /> Platform Avg Readiness
-                    </span>
-                    <strong style={{ fontSize: '1.4rem', color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)' }}>{studioMetrics.avgScore}%</strong>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--mlab-grey)' }}>From {studioMetrics.totalInterviews} Total Runs</span>
-                </div>
-            </div>
-
-            {/* TAB SWITCHER */}
-            <div className="lfm-tabs" style={{ marginTop: '1.5rem' }}>
-                <button
-                    type="button"
-                    className={`lfm-tab ${activeSubTab === 'progression' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('progression')}
-                >
-                    <Layers size={13} /> Cohort Progression Matrix
-                </button>
-                <button
-                    type="button"
-                    className={`lfm-tab ${activeSubTab === 'audit' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('audit')}
-                >
-                    <Video size={13} /> Session Turn Audit Logs ({interviews.length})
-                </button>
-            </div>
-
-            {/* TAB 1: COHORT PROGRESSION MATRIX */}
-            {activeSubTab === 'progression' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '1rem' }}>
-                    {/* TOOLBAR FILTERS */}
-                    <div className="wm-toolbar" style={{ flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem' }}>
-                        <div className="wm-search" style={{ flex: '1 1 220px' }}>
-                            <Search size={15} className="wm-search__icon" color="var(--mlab-grey)" />
+                <div className="do-toolbar">
+                    <div className="do-toolbar__left" style={{ flex: 1 }}>
+                        <div className="do-field" style={{ flex: '1 1 220px', maxWidth: 320 }}>
+                            <Search size={14} />
                             <input
                                 type="text"
-                                className="wm-search__input"
-                                placeholder="Search candidate by name or email…"
+                                placeholder={activeSubTab === 'progression' ? 'Search candidate name or email…' : 'Search candidate or target role…'}
                                 value={searchTerm}
-                                onChange={e => setSearchTerm(e.target.value)}
+                                onChange={e => {
+                                    setSearchTerm(e.target.value);
+                                    setAuditPage(1);
+                                }}
+                                style={{ width: '100%' }}
                             />
-                            {searchTerm && <button className="wm-search__clear" onClick={() => setSearchTerm('')}><X size={13} /></button>}
-                        </div>
-
-                        {/* COHORT FILTER */}
-                        <div className="wm-search" style={{ flex: 'none', minWidth: '180px' }}>
-                            <Filter size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-                            <select
-                                className="wm-search__input"
-                                value={selectedCohortFilter}
-                                onChange={e => setSelectedCohortFilter(e.target.value)}
-                            >
-                                <option value="all">All Classes / Cohorts</option>
-                                {cohorts.map(c => <option key={c.id} value={c.name}>{c.name}</option>)}
-                            </select>
-                        </div>
-
-                        {/* TIER FILTER */}
-                        <div className="wm-search" style={{ flex: 'none', minWidth: '160px' }}>
-                            <Filter size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-                            <select
-                                className="wm-search__input"
-                                value={selectedTierFilter}
-                                onChange={e => setSelectedTierFilter(e.target.value)}
-                            >
-                                <option value="all">All Unlocked Tiers</option>
-                                <option value="simple">Tier 1 • Novice</option>
-                                <option value="mid">Tier 2 • Mid</option>
-                                <option value="hard">Tier 3 • Hard</option>
-                            </select>
-                        </div>
-
-                        {/* SORT BY */}
-                        <div className="wm-search" style={{ flex: 'none', minWidth: '160px' }}>
-                            <ArrowUpDown size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-                            <select
-                                className="wm-search__input"
-                                value={sortBy}
-                                onChange={e => setSortBy(e.target.value as any)}
-                            >
-                                <option value="score">Sort by High Score</option>
-                                <option value="tier">Sort by Unlocked Tier</option>
-                                <option value="name">Sort by Name</option>
-                            </select>
-                        </div>
-
-                        {/* ACCORDION QUICK TOGGLES */}
-                        <div style={{ marginLeft: 'auto', display: 'flex', gap: '6px' }}>
-                            <button className="mlab-btn mlab-btn--ghost" onClick={() => toggleAllCohorts(true)} style={{ padding: '6px 10px', fontSize: '0.7rem' }}>Expand All</button>
-                            <button className="mlab-btn mlab-btn--ghost" onClick={() => toggleAllCohorts(false)} style={{ padding: '6px 10px', fontSize: '0.7rem' }}>Collapse All</button>
-                        </div>
-                    </div>
-
-                    {/* COLLAPSIBLE ACCORDION COHORT GROUPS */}
-                    {groupedCohortMatrix.map(group => {
-                        const isExpanded = Boolean(expandedCohorts[group.cohortName]);
-                        const t2MasteredCount = group.learners.filter(l => l.unlockedTier === 'mid' || l.unlockedTier === 'hard').length;
-                        const t3MasteredCount = group.learners.filter(l => l.unlockedTier === 'hard').length;
-
-                        return (
-                            <div key={group.cohortName} className="mlab-table-wrap" style={{ borderRadius: 0, overflow: 'hidden' }}>
-                                {/* ACCORDION HEADER */}
-                                <div
-                                    className="ais-accordion-header"
-                                    onClick={(e) => {
-                                        e.preventDefault();
-                                        toggleCohortExpand(group.cohortName);
-                                    }}
+                            {searchTerm && (
+                                <button
+                                    type="button"
+                                    onClick={() => { setSearchTerm(''); setAuditPage(1); }}
+                                    style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
                                 >
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                        {isExpanded ? <ChevronDown size={18} color="var(--mlab-green)" /> : <ChevronRight size={18} color="var(--mlab-green)" />}
-                                        <h3 style={{ margin: 0, fontFamily: 'var(--font-heading)', textTransform: 'uppercase', fontSize: '0.92rem', letterSpacing: '0.05em' }}>
-                                            {group.cohortName} ({group.learners.length} Candidates)
-                                        </h3>
-                                    </div>
+                                    <X size={13} color="var(--do-muted)" />
+                                </button>
+                            )}
+                        </div>
 
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontSize: '0.75rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-                                        <span style={{ color: 'var(--mlab-green)' }}>⚡ {t2MasteredCount} Tier 2 Mid</span>
-                                        <span style={{ color: '#f87171' }}>🔥 {t3MasteredCount} Tier 3 Master</span>
-                                    </div>
+                        {activeSubTab === 'progression' && (
+                            <>
+                                <div className="do-field">
+                                    <Filter size={13} />
+                                    <select value={selectedCohortFilter} onChange={e => setSelectedCohortFilter(e.target.value)}>
+                                        <option value="all">All Classes / Cohorts</option>
+                                        {cohorts.map(c => <option key={c.id} value={c.name}>{c.name}</option>)}
+                                    </select>
                                 </div>
 
-                                {/* COLLAPSIBLE CONTENT TABLE BODY */}
-                                {isExpanded && (
-                                    <div className="ais-sticky-table-body">
-                                        <table className="mlab-table" style={{ margin: 0 }}>
-                                            <thead style={{ position: 'sticky', top: 0, zIndex: 10, background: '#f8fafc' }}>
-                                                <tr>
-                                                    <th>Learner Candidate</th>
-                                                    <th>Tier 1 (Simple)</th>
-                                                    <th>Tier 2 (Mid)</th>
-                                                    <th>Tier 3 (Hard)</th>
-                                                    <th>Progression State</th>
-                                                    <th>Unresolved Priority Gaps</th>
-                                                    <th style={{ textAlign: 'right' }}>Action</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {group.learners.map(l => {
-                                                    const isT2Unlocked = l.unlockedTier === 'mid' || l.unlockedTier === 'hard';
-                                                    const isT3Unlocked = l.unlockedTier === 'hard';
+                                <div className="do-field">
+                                    <Filter size={13} />
+                                    <select value={selectedTierFilter} onChange={e => setSelectedTierFilter(e.target.value)}>
+                                        <option value="all">All Unlocked Tiers</option>
+                                        <option value="simple">Tier 1 • Novice</option>
+                                        <option value="mid">Tier 2 • Mid</option>
+                                        <option value="hard">Tier 3 • Hard</option>
+                                    </select>
+                                </div>
 
-                                                    return (
-                                                        <tr key={l.id}>
-                                                            <td>
-                                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                                                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase' }}>
-                                                                        {l.fullName}
-                                                                    </span>
-                                                                    <span style={{ fontSize: '0.75rem', color: 'var(--mlab-grey)' }}>{l.email || l.idNumber}</span>
-                                                                </div>
-                                                            </td>
+                                <div className="do-field">
+                                    <ArrowUpDown size={13} />
+                                    <select value={sortBy} onChange={e => setSortBy(e.target.value as any)}>
+                                        <option value="score">Sort by High Score</option>
+                                        <option value="tier">Sort by Unlocked Tier</option>
+                                        <option value="name">Sort by Name</option>
+                                    </select>
+                                </div>
+                            </>
+                        )}
+                    </div>
 
-                                                            {/* TIER 1 */}
-                                                            <td>
-                                                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                    <Sprout size={14} color="#16a34a" />
-                                                                    <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', color: l.t1Score >= 90 ? '#16a34a' : 'var(--mlab-midnight)' }}>
-                                                                        {l.t1Score}%
-                                                                    </strong>
-                                                                    {l.t1Score >= 90 && <span style={{ fontSize: '0.65rem', color: '#16a34a', fontWeight: 800 }}>🏆 MASTERED</span>}
-                                                                </div>
-                                                            </td>
+                    <div className="do-toolbar__right">
+                        {hasActiveFilters && (
+                            <button
+                                type="button"
+                                className="do-btn do-btn--crit"
+                                onClick={() => {
+                                    setSearchTerm('');
+                                    setSelectedCohortFilter('all');
+                                    setSelectedTierFilter('all');
+                                    setAuditPage(1);
+                                }}
+                            >
+                                <X size={13} /> Clear
+                            </button>
+                        )}
 
-                                                            {/* TIER 2 */}
-                                                            <td>
-                                                                {isT2Unlocked ? (
-                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                        <Zap size={14} color="#0284c7" />
-                                                                        <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', color: l.t2Score >= 90 ? '#0284c7' : 'var(--mlab-midnight)' }}>
-                                                                            {l.t2Score}%
-                                                                        </strong>
-                                                                        {l.t2Score >= 90 && <span style={{ fontSize: '0.65rem', color: '#0284c7', fontWeight: 800 }}>🏆 MASTERED</span>}
-                                                                    </div>
-                                                                ) : (
-                                                                    <span style={{ fontSize: '0.72rem', color: 'var(--mlab-grey)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                                                        <Lock size={12} /> Locked (Req: 90% T1)
-                                                                    </span>
-                                                                )}
-                                                            </td>
+                        {activeSubTab === 'progression' ? (
+                            <>
+                                <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => toggleAllCohorts(true)}>
+                                    <ChevronsDown size={12} /> Expand All
+                                </button>
+                                <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => toggleAllCohorts(false)}>
+                                    <ChevronsUp size={12} /> Collapse All
+                                </button>
+                            </>
+                        ) : (
+                            <span className="do-chip">
+                                Showing {paginatedAudits.length} of {filteredAudits.length}
+                            </span>
+                        )}
+                    </div>
+                </div>
+            </div>
 
-                                                            {/* TIER 3 */}
-                                                            <td>
-                                                                {isT3Unlocked ? (
-                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                                        <Flame size={14} color="#dc2626" />
-                                                                        <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', color: l.t3Score >= 90 ? '#dc2626' : 'var(--mlab-midnight)' }}>
-                                                                            {l.t3Score}%
-                                                                        </strong>
-                                                                    </div>
-                                                                ) : (
-                                                                    <span style={{ fontSize: '0.72rem', color: 'var(--mlab-grey)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                                                        <Lock size={12} /> Locked (Req: 90% T2)
-                                                                    </span>
-                                                                )}
-                                                            </td>
-
-                                                            {/* PROGRESSION STATE BADGE */}
-                                                            <td>
-                                                                {isT3Unlocked ? (
-                                                                    <span style={{ padding: '4px 8px', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                                                        🔥 Tier 3 Master Active
-                                                                    </span>
-                                                                ) : isT2Unlocked ? (
-                                                                    <span style={{ padding: '4px 8px', background: '#f0f9ff', color: '#0284c7', border: '1px solid #bae6fd', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                                                        ⚡ Tier 2 Mid Unlocked
-                                                                    </span>
-                                                                ) : (
-                                                                    <span style={{ padding: '4px 8px', background: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', fontSize: '0.7rem', fontWeight: 800, textTransform: 'uppercase', fontFamily: 'var(--font-heading)' }}>
-                                                                        🌱 Tier 1 Novice (Needs 90%+)
-                                                                    </span>
-                                                                )}
-                                                            </td>
-
-                                                            {/* UNRESOLVED GAPS */}
-                                                            <td>
-                                                                {l.unresolvedGaps.length > 0 ? (
-                                                                    <span style={{ fontSize: '0.75rem', color: '#b45309', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                                                        <AlertTriangle size={12} /> {l.unresolvedGaps.slice(0, 2).join(', ')}
-                                                                    </span>
-                                                                ) : (
-                                                                    <span style={{ fontSize: '0.75rem', color: 'var(--mlab-grey)', fontStyle: 'italic' }}>No critical gaps logged</span>
-                                                                )}
-                                                            </td>
-
-                                                            {/* ACTION */}
-                                                            <td style={{ textAlign: 'right' }}>
-                                                                {l.lastSession ? (
-                                                                    <button
-                                                                        className="mlab-btn mlab-btn--ghost"
-                                                                        onClick={(e) => {
-                                                                            e.stopPropagation();
-                                                                            setSelectedInterview(l.lastSession);
-                                                                        }}
-                                                                        style={{ fontSize: '0.7rem', padding: '4px 10px' }}
-                                                                    >
-                                                                        <Eye size={12} /> Inspect Last
-                                                                    </button>
-                                                                ) : (
-                                                                    <span style={{ fontSize: '0.72rem', color: 'var(--mlab-grey)' }}>No Runs</span>
-                                                                )}
-                                                            </td>
-                                                        </tr>
-                                                    );
-                                                })}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                )}
+            {/* ── TAB 1: COHORT PROGRESSION MATRIX ── */}
+            {activeSubTab === 'progression' && (
+                <div style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                    {groupedCohortMatrix.length === 0 ? (
+                        <div className="do-panel">
+                            <div className="do-empty" style={{ flexDirection: 'column', gap: '0.65rem', padding: '3.5rem 1.5rem' }}>
+                                <Video size={38} color="var(--do-ink)" />
+                                <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.95rem', letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--do-ink)', fontStyle: 'normal' }}>
+                                    No Matching Candidates Found
+                                </strong>
+                                <span>Try adjusting your cohort, tier, or search query filters.</span>
                             </div>
-                        );
-                    })}
+                        </div>
+                    ) : (
+                        groupedCohortMatrix.map(group => {
+                            const isExpanded = Boolean(expandedCohorts[group.cohortName]);
+                            const t2MasteredCount = group.learners.filter(l => l.unlockedTier === 'mid' || l.unlockedTier === 'hard').length;
+                            const t3MasteredCount = group.learners.filter(l => l.unlockedTier === 'hard').length;
+
+                            return (
+                                <div
+                                    key={group.cohortName}
+                                    className={`do-acc-panel ${t3MasteredCount > 0 ? 'do-t-ok' : 'do-t-info'}`}
+                                >
+                                    <button
+                                        type="button"
+                                        className="do-acc-trigger"
+                                        aria-expanded={isExpanded}
+                                        onClick={() => toggleCohortExpand(group.cohortName)}
+                                    >
+                                        <div className="do-acc-trigger__left">
+                                            <span className="do-card__icon"><Layers size={16} /></span>
+                                            <div>
+                                                <h3 className="do-acc-trigger__title">
+                                                    {group.cohortName}
+                                                </h3>
+                                                <span className="do-acc-trigger__sub">
+                                                    {group.learners.length} Candidate{group.learners.length !== 1 ? 's' : ''} Evaluated
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        <div className="do-acc-trigger__right">
+                                            <span className="do-status do-t-info">
+                                                <Zap size={10} /> {t2MasteredCount} Tier 2 Mid
+                                            </span>
+                                            <span className="do-status do-t-crit">
+                                                <Flame size={10} /> {t3MasteredCount} Tier 3 Master
+                                            </span>
+                                            <span className="do-acc-cue">
+                                                {isExpanded ? <>Collapse <ChevronDown size={13} /></> : <>Expand <ChevronRight size={13} /></>}
+                                            </span>
+                                        </div>
+                                    </button>
+
+                                    {isExpanded && (
+                                        <div className="do-table-scroll" style={{ maxHeight: 500 }}>
+                                            <table className="mlab-table do-table--fixed">
+                                                <colgroup>
+                                                    <col style={{ width: '21%' }} />
+                                                    <col style={{ width: '12%' }} />
+                                                    <col style={{ width: '13%' }} />
+                                                    <col style={{ width: '13%' }} />
+                                                    <col style={{ width: '17%' }} />
+                                                    <col style={{ width: '15%' }} />
+                                                    <col style={{ width: '9%' }} />
+                                                </colgroup>
+                                                <thead>
+                                                    <tr>
+                                                        <th>Learner Candidate</th>
+                                                        <th>Tier 1 (Simple)</th>
+                                                        <th>Tier 2 (Mid)</th>
+                                                        <th>Tier 3 (Hard)</th>
+                                                        <th>Progression State</th>
+                                                        <th>Priority Gaps</th>
+                                                        <th style={{ textAlign: 'right' }}>Action</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {group.learners.map(l => {
+                                                        const isT2Unlocked = l.unlockedTier === 'mid' || l.unlockedTier === 'hard';
+                                                        const isT3Unlocked = l.unlockedTier === 'hard';
+                                                        const rowTone: Tone = isT3Unlocked ? 'crit' : isT2Unlocked ? 'info' : 'ok';
+
+                                                        return (
+                                                            <tr key={l.id} className={`do-reg-row do-t-${rowTone}`}>
+                                                                {/* Learner Candidate */}
+                                                                <td>
+                                                                    <div className="do-reg-learner">
+                                                                        <span className="do-reg-avatar">
+                                                                            {l.fullName.charAt(0).toUpperCase()}
+                                                                        </span>
+                                                                        <div className="do-reg-learner__meta">
+                                                                            <strong title={l.fullName}>{l.fullName}</strong>
+                                                                            <span title={l.email || l.idNumber}>{l.email || l.idNumber}</span>
+                                                                        </div>
+                                                                    </div>
+                                                                </td>
+
+                                                                {/* Tier 1 */}
+                                                                <td>
+                                                                    <div className="do-cell-stack">
+                                                                        <span className="do-cell-stack__main" style={{ color: l.t1Score >= 90 ? 'var(--do-accent-deep)' : 'var(--do-ink)' }}>
+                                                                            <Sprout size={12} color="#16a34a" /> {l.t1Score}%
+                                                                        </span>
+                                                                        {l.t1Score >= 90 && (
+                                                                            <span className="do-status do-t-ok" style={{ alignSelf: 'flex-start', padding: '1px 5px', fontSize: '0.56rem' }}>
+                                                                                Mastered
+                                                                            </span>
+                                                                        )}
+                                                                    </div>
+                                                                </td>
+
+                                                                {/* Tier 2 */}
+                                                                <td>
+                                                                    {isT2Unlocked ? (
+                                                                        <div className="do-cell-stack">
+                                                                            <span className="do-cell-stack__main" style={{ color: l.t2Score >= 90 ? '#0284c7' : 'var(--do-ink)' }}>
+                                                                                <Zap size={12} color="#0284c7" /> {l.t2Score}%
+                                                                            </span>
+                                                                            {l.t2Score >= 90 && (
+                                                                                <span className="do-status do-t-info" style={{ alignSelf: 'flex-start', padding: '1px 5px', fontSize: '0.56rem' }}>
+                                                                                    Mastered
+                                                                                </span>
+                                                                            )}
+                                                                        </div>
+                                                                    ) : (
+                                                                        <span className="do-cell-stack__sub">
+                                                                            <Lock size={11} /> Locked (90% T1)
+                                                                        </span>
+                                                                    )}
+                                                                </td>
+
+                                                                {/* Tier 3 */}
+                                                                <td>
+                                                                    {isT3Unlocked ? (
+                                                                        <span className="do-cell-stack__main" style={{ color: l.t3Score >= 90 ? '#dc2626' : 'var(--do-ink)' }}>
+                                                                            <Flame size={12} color="#dc2626" /> {l.t3Score}%
+                                                                        </span>
+                                                                    ) : (
+                                                                        <span className="do-cell-stack__sub">
+                                                                            <Lock size={11} /> Locked (90% T2)
+                                                                        </span>
+                                                                    )}
+                                                                </td>
+
+                                                                {/* Progression State */}
+                                                                <td>
+                                                                    {isT3Unlocked ? (
+                                                                        <span className="do-status do-t-crit">
+                                                                            <Flame size={10} /> Tier 3 Master
+                                                                        </span>
+                                                                    ) : isT2Unlocked ? (
+                                                                        <span className="do-status do-t-info">
+                                                                            <Zap size={10} /> Tier 2 Mid
+                                                                        </span>
+                                                                    ) : (
+                                                                        <span className="do-status do-t-ok">
+                                                                            <Sprout size={10} /> Tier 1 Novice
+                                                                        </span>
+                                                                    )}
+                                                                </td>
+
+                                                                {/* Priority Gaps */}
+                                                                <td>
+                                                                    {l.unresolvedGaps.length > 0 ? (
+                                                                        <span className="do-status do-t-warn" title={l.unresolvedGaps.join(', ')} style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                                            <AlertTriangle size={10} /> {l.unresolvedGaps.slice(0, 2).join(', ')}
+                                                                        </span>
+                                                                    ) : (
+                                                                        <span className="do-cell-stack__sub" style={{ fontStyle: 'italic' }}>No critical gaps</span>
+                                                                    )}
+                                                                </td>
+
+                                                                {/* Action */}
+                                                                <td style={{ textAlign: 'right' }}>
+                                                                    <div className="do-act-row">
+                                                                        {l.lastSession ? (
+                                                                            <button
+                                                                                type="button"
+                                                                                className="do-btn do-btn--outline"
+                                                                                onClick={(e) => {
+                                                                                    e.stopPropagation();
+                                                                                    setSelectedInterview(l.lastSession);
+                                                                                    setAdminNotes(l.lastSession.adminFeedback?.notes || '');
+                                                                                }}
+                                                                            >
+                                                                                <Eye size={12} /> Inspect
+                                                                            </button>
+                                                                        ) : (
+                                                                            <span className="do-cell-stack__sub">No Runs</span>
+                                                                        )}
+                                                                    </div>
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })
+                    )}
                 </div>
             )}
 
-            {/* TAB 2: AUDIT LOG TABLE */}
+            {/* ── TAB 2: AUDIT LOG TABLE ── */}
             {activeSubTab === 'audit' && (
-                <div style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                    <div className="wm-toolbar" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                        <div className="wm-search" style={{ flex: '1 1 250px' }}>
-                            <Search size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-                            <input
-                                type="text"
-                                className="wm-search__input"
-                                placeholder="Search candidate or role..."
-                                value={searchTerm}
-                                onChange={e => { setSearchTerm(e.target.value); setAuditPage(1); }}
-                            />
-                            {searchTerm && <button className="wm-search__clear" onClick={() => setSearchTerm('')}><X size={13} /></button>}
-                        </div>
-
-                        <div className="wm-toolbar__count" style={{ marginLeft: 'auto' }}>
-                            Showing {paginatedAudits.length} of {filteredAudits.length} sessions
-                        </div>
+                <div className="do-panel do-panel--sticky-table">
+                    <div className="do-panel__head">
+                        <h3><Video size={16} /> Session Turn Audit Logs</h3>
+                        <span className="do-chip">{filteredAudits.length} Session{filteredAudits.length !== 1 ? 's' : ''}</span>
                     </div>
 
-                    <div className="mlab-table-wrap">
-                        <div className="ais-sticky-table-body">
-                            <table className="mlab-table" style={{ margin: 0 }}>
-                                <thead style={{ position: 'sticky', top: 0, zIndex: 10, background: '#f8fafc' }}>
-                                    <tr>
-                                        <th>Date & Time</th>
-                                        <th>Candidate</th>
-                                        <th>Target Role</th>
-                                        <th>Difficulty</th>
-                                        <th>Score & Readiness</th>
-                                        <th>Session Audit</th>
-                                        <th style={{ textAlign: 'right' }}>Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {paginatedAudits.length > 0 ? (
-                                        paginatedAudits.map(item => {
-                                            const sc = item.scorecard || {};
-                                            const score = sc.overallScore ?? '—';
-                                            const status = sc.readinessStatus || 'NOT_EVALUATED';
-                                            const rating = item.adminFeedback?.rating;
+                    <div className="do-table-scroll">
+                        <table className="mlab-table do-table--fixed">
+                            <colgroup>
+                                <col style={{ width: '16%' }} />
+                                <col style={{ width: '20%' }} />
+                                <col style={{ width: '18%' }} />
+                                <col style={{ width: '11%' }} />
+                                <col style={{ width: '14%' }} />
+                                <col style={{ width: '11%' }} />
+                                <col style={{ width: '10%' }} />
+                            </colgroup>
+                            <thead>
+                                <tr>
+                                    <th>Date &amp; Time</th>
+                                    <th>Candidate</th>
+                                    <th>Target Role</th>
+                                    <th>Difficulty</th>
+                                    <th>Score &amp; Readiness</th>
+                                    <th>Session Audit</th>
+                                    <th style={{ textAlign: 'right' }}>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {paginatedAudits.length > 0 ? (
+                                    paginatedAudits.map(item => {
+                                        const sc = item.scorecard || {};
+                                        const score = sc.overallScore ?? '—';
+                                        const status = sc.readinessStatus || 'NOT_EVALUATED';
+                                        const rating = item.adminFeedback?.rating;
+                                        const rowTone: Tone = rating === 'up' ? 'ok' : rating === 'down' ? 'crit' : 'info';
 
-                                            return (
-                                                <tr key={item.id}>
-                                                    <td>{moment(item.completedAt).format('D MMM YYYY, HH:mm')}</td>
-                                                    <td><strong>{item.learnerName}</strong></td>
-                                                    <td>{item.targetRole}</td>
-                                                    <td style={{ textTransform: 'uppercase', fontWeight: 700 }}>{item.difficulty}</td>
-                                                    <td><strong>{score}%</strong> ({status})</td>
-                                                    <td>
-                                                        {rating === 'up' && <span style={{ color: '#16a34a', fontWeight: 700 }}>👍 Approved</span>}
-                                                        {rating === 'down' && <span style={{ color: '#dc2626', fontWeight: 700 }}>👎 Flagged</span>}
-                                                        {!rating && <span style={{ color: '#94a3b8' }}>Unreviewed</span>}
-                                                    </td>
-                                                    <td style={{ textAlign: 'right' }}>
-                                                        <button className="mlab-btn mlab-btn--ghost" onClick={() => setSelectedInterview(item)} style={{ fontSize: '0.7rem', padding: '4px 10px' }}>
-                                                            <Eye size={12} /> Audit Turns
+                                        return (
+                                            <tr key={item.id} className={`do-reg-row do-t-${rowTone}`}>
+                                                <td>
+                                                    <span className="do-cell-stack__main">
+                                                        <Calendar size={11} color="var(--do-muted)" />
+                                                        {moment(item.completedAt).format('D MMM YYYY, HH:mm')}
+                                                    </span>
+                                                </td>
+                                                <td>
+                                                    <div className="do-reg-learner">
+                                                        <span className="do-reg-avatar" style={{ width: 28, height: 28, fontSize: '0.75rem' }}>
+                                                            {(item.learnerName || 'C').charAt(0).toUpperCase()}
+                                                        </span>
+                                                        <div className="do-reg-learner__meta">
+                                                            <strong title={item.learnerName}>{item.learnerName || 'Unknown Candidate'}</strong>
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    <span className="do-cell-stack__main" title={item.targetRole} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                        {item.targetRole}
+                                                    </span>
+                                                </td>
+                                                <td>
+                                                    <span className="do-chip">{item.difficulty}</span>
+                                                </td>
+                                                <td>
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                                        <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', color: 'var(--do-ink)' }}>{score}%</strong>
+                                                        <span className={`do-status ${status === 'READY' ? 'do-t-ok' : 'do-t-warn'}`} style={{ padding: '1px 5px', fontSize: '0.56rem' }}>
+                                                            {status}
+                                                        </span>
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    {rating === 'up' && (
+                                                        <span className="do-status do-t-ok"><UserCheck size={10} /> Approved</span>
+                                                    )}
+                                                    {rating === 'down' && (
+                                                        <span className="do-status do-t-crit"><ShieldAlert size={10} /> Flagged</span>
+                                                    )}
+                                                    {!rating && (
+                                                        <span className="do-status do-t-neutral">Unreviewed</span>
+                                                    )}
+                                                </td>
+                                                <td style={{ textAlign: 'right' }}>
+                                                    <div className="do-act-row">
+                                                        <button
+                                                            type="button"
+                                                            className="do-btn do-btn--ink"
+                                                            onClick={() => {
+                                                                setSelectedInterview(item);
+                                                                setAdminNotes(item.adminFeedback?.notes || '');
+                                                            }}
+                                                        >
+                                                            <Eye size={12} /> Audit
                                                         </button>
-                                                    </td>
-                                                </tr>
-                                            );
-                                        })
-                                    ) : (
-                                        <tr>
-                                            <td colSpan={7} style={{ textAlign: 'center', padding: '3rem', color: 'var(--mlab-grey)' }}>No matching interview logs found.</td>
-                                        </tr>
-                                    )}
-                                </tbody>
-                            </table>
-                        </div>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        );
+                                    })
+                                ) : (
+                                    <tr>
+                                        <td colSpan={7}>
+                                            <div className="do-empty">
+                                                {searchTerm ? 'No matching interview logs found.' : 'Completed learner AI mock interviews will appear here for audit.'}
+                                            </div>
+                                        </td>
+                                    </tr>
+                                )}
+                            </tbody>
+                        </table>
                     </div>
 
-                    {/* PAGINATION CONTROLS */}
                     {totalAuditPages > 1 && (
-                        <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.5rem', padding: '1rem', borderTop: '1px solid var(--mlab-border)', background: 'var(--mlab-white)' }}>
-                            <button className="mlab-btn mlab-btn--ghost" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => setAuditPage(p => Math.max(1, p - 1))} disabled={auditPage === 1}>
-                                <ChevronLeft size={16} /> Prev
-                            </button>
-                            <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.85rem', color: 'var(--mlab-blue)', fontWeight: 600, padding: '0 10px' }}>
-                                Page {auditPage} of {totalAuditPages} (Total: {filteredAudits.length})
+                        <div className="do-pagination">
+                            <span>
+                                Page <strong>{safeAuditPage}</strong> of <strong>{totalAuditPages}</strong> ({filteredAudits.length} total sessions)
                             </span>
-                            <button className="mlab-btn mlab-btn--ghost" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => setAuditPage(p => Math.min(totalAuditPages, p + 1))} disabled={auditPage === totalAuditPages}>
-                                Next <ChevronRight size={16} />
-                            </button>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <button
+                                    type="button"
+                                    className="do-btn do-btn--outline"
+                                    onClick={() => setAuditPage(p => Math.max(1, p - 1))}
+                                    disabled={safeAuditPage === 1}
+                                >
+                                    <ChevronLeft size={14} /> Prev
+                                </button>
+                                <button
+                                    type="button"
+                                    className="do-btn do-btn--outline"
+                                    onClick={() => setAuditPage(p => Math.min(totalAuditPages, p + 1))}
+                                    disabled={safeAuditPage >= totalAuditPages}
+                                >
+                                    Next <ChevronRight size={14} />
+                                </button>
+                            </div>
                         </div>
                     )}
                 </div>
             )}
 
-            {/* AUDIT MODAL */}
-            {selectedInterview && (
-                <div className="lfm-overlay" onClick={() => setSelectedInterview(null)}>
-                    <div className="lfm-modal" onClick={(e) => e.stopPropagation()}>
-
-                        {/* HEADER */}
-                        <div className="lfm-header">
-                            <h2 className="lfm-header__title">
-                                <Video size={16} /> Turn-by-Turn AI Audit • {selectedInterview.targetRole}
-                            </h2>
-                            <button className="lfm-close-btn" type="button" onClick={() => setSelectedInterview(null)}>
-                                <X size={20} />
+            {/* ── TURN-BY-TURN AUDIT MODAL ── */}
+            {selectedInterview && createPortal(
+                <div className="do-page do-modal-overlay" onClick={() => setSelectedInterview(null)}>
+                    <div className="do-modal do-t-info" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 820 }}>
+                        <div className="do-modal__head">
+                            <div className="do-card__icon"><Video size={18} /></div>
+                            <div className="do-modal__titles">
+                                <h2>Turn-by-Turn AI Audit · {selectedInterview.targetRole}</h2>
+                                <p>
+                                    Candidate: <strong>{selectedInterview.learnerName}</strong> · {moment(selectedInterview.completedAt).format('D MMM YYYY, HH:mm')}
+                                </p>
+                            </div>
+                            <button type="button" className="do-modal__close" onClick={() => setSelectedInterview(null)}>
+                                <X size={16} />
                             </button>
                         </div>
 
-                        {/* BODY */}
-                        <div className="lfm-body">
-                            <div style={{ fontSize: '0.82rem', color: 'var(--mlab-grey)', marginTop: '-0.25rem', marginBottom: '0.25rem' }}>
-                                Candidate: <strong style={{ color: 'var(--mlab-blue)' }}>{selectedInterview.learnerName}</strong> • {moment(selectedInterview.completedAt).format('D MMM YYYY, HH:mm')}
-                            </div>
-
+                        <div className="do-modal__body" style={{ maxHeight: '76vh', overflowY: 'auto' }}>
                             {/* SECTION 1: OVERALL SESSION RATING */}
-                            <div>
-                                <div className="lfm-section-hdr">
-                                    <ThumbsUp size={13} /> 1. Overall Session Audit Rating
+                            <div className="do-modal__subject" style={{ gap: 10 }}>
+                                <span>1. Overall Session Audit Rating</span>
+                                <div className="do-act-row" style={{ justifyContent: 'flex-start', gap: 8 }}>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSessionRating(selectedInterview.id, 'up')}
+                                        className="do-btn"
+                                        style={{
+                                            background: selectedInterview.adminFeedback?.rating === 'up' ? '#dcfce7' : '#f1f8e3',
+                                            borderColor: selectedInterview.adminFeedback?.rating === 'up' ? '#16a34a' : 'rgba(148, 199, 61, 0.55)',
+                                            color: 'var(--do-accent-deep)',
+                                            boxShadow: selectedInterview.adminFeedback?.rating === 'up' ? 'inset 0 0 0 1px #16a34a' : 'none'
+                                        }}
+                                    >
+                                        <ThumbsUp size={13} /> Approve Session
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSessionRating(selectedInterview.id, 'down')}
+                                        className="do-btn"
+                                        style={{
+                                            background: selectedInterview.adminFeedback?.rating === 'down' ? '#fee2e2' : '#fef2f2',
+                                            borderColor: selectedInterview.adminFeedback?.rating === 'down' ? '#dc2626' : '#fca5a5',
+                                            color: '#b91c1c',
+                                            boxShadow: selectedInterview.adminFeedback?.rating === 'down' ? 'inset 0 0 0 1px #dc2626' : 'none'
+                                        }}
+                                    >
+                                        <ThumbsDown size={13} /> Flag Session Issues
+                                    </button>
                                 </div>
-                                <div className="lfm-flags-panel" style={{ gap: '0.85rem' }}>
-                                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleSessionRating(selectedInterview.id, 'up')}
-                                            className="lfm-btn"
-                                            style={{
-                                                background: selectedInterview.adminFeedback?.rating === 'up' ? '#16a34a' : 'white',
-                                                color: selectedInterview.adminFeedback?.rating === 'up' ? 'white' : '#16a34a',
-                                                border: '1px solid #16a34a',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '6px'
-                                            }}
-                                        >
-                                            <ThumbsUp size={14} /> Approve Session
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleSessionRating(selectedInterview.id, 'down')}
-                                            className="lfm-btn"
-                                            style={{
-                                                background: selectedInterview.adminFeedback?.rating === 'down' ? '#dc2626' : 'white',
-                                                color: selectedInterview.adminFeedback?.rating === 'down' ? 'white' : '#dc2626',
-                                                border: '1px solid #dc2626',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '6px'
-                                            }}
-                                        >
-                                            <ThumbsDown size={14} /> Flag Session Issues
-                                        </button>
-                                    </div>
-                                    <div className="lfm-fg">
-                                        <label>Audit Notes</label>
-                                        <input
-                                            type="text"
-                                            className="lfm-input"
-                                            placeholder="Audit notes (e.g., 'Solid pacing, but React state question was too lenient')..."
-                                            value={adminNotes}
-                                            onChange={e => setAdminNotes(e.target.value)}
-                                        />
-                                    </div>
+
+                                <div className="do-modal__field" style={{ marginTop: 4 }}>
+                                    <label>Audit Notes</label>
+                                    <input
+                                        type="text"
+                                        className="do-field"
+                                        style={{ width: '100%', height: 36 }}
+                                        placeholder="Audit notes (e.g., 'Solid pacing, but React state question was too lenient')..."
+                                        value={adminNotes}
+                                        onChange={e => setAdminNotes(e.target.value)}
+                                    />
                                 </div>
                             </div>
 
                             {/* SECTION 2: GRANULAR TURN-BY-TURN REVIEW */}
-                            <div>
-                                <div className="lfm-section-hdr">
-                                    <MessageSquare size={13} /> 2. Granular Turn-by-Turn Review
-                                </div>
-                                <p style={{ fontSize: '0.78rem', color: 'var(--mlab-grey)', margin: '-0.25rem 0 0.75rem 0' }}>
+                            <div className="do-modal__field">
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                    <MessageSquare size={12} /> 2. Granular Turn-by-Turn Review
+                                </label>
+                                <span className="do-modal__hint">
                                     Rate individual AI turns. Approved AI questions enter the Global Gold Standard Library.
-                                </p>
+                                </span>
 
-                                <div style={{ background: 'var(--mlab-blue)', padding: '1.25rem', maxHeight: '380px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', border: '1px solid var(--mlab-border)' }}>
+                                <div style={{ background: 'var(--do-ink-deep)', padding: '1.15rem', maxHeight: 340, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12, border: '1px solid var(--do-line)' }}>
                                     {selectedInterview.transcript?.map((t: any, idx: number) => {
                                         const isAi = t.speaker === 'interviewer';
 
                                         return (
                                             <div key={idx} style={{ alignSelf: isAi ? 'flex-start' : 'flex-end', maxWidth: '85%', width: '100%' }}>
-                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px' }}>
-                                                    <span style={{ fontSize: '0.65rem', color: '#94a3b8', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                                        Turn #{idx + 1} • {isAi ? 'AI Interviewer' : selectedInterview.learnerName}
+                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                                                    <span style={{ fontSize: '0.64rem', color: '#94a3b8', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                                                        Turn #{idx + 1} · {isAi ? 'AI Interviewer' : selectedInterview.learnerName}
                                                     </span>
                                                     {isAi && (
-                                                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                                                        <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                                                             <button
                                                                 type="button"
                                                                 onClick={() => handleTurnRating(selectedInterview.id, idx, 'up')}
@@ -807,8 +964,8 @@ export const AdminInterviewStudioView: React.FC = () => {
 
                                                 <div style={{
                                                     padding: '10px 14px',
-                                                    background: isAi ? '#334155' : 'var(--mlab-green)',
-                                                    color: isAi ? 'white' : 'var(--mlab-blue)',
+                                                    background: isAi ? '#1e293b' : 'var(--do-accent)',
+                                                    color: isAi ? 'white' : 'var(--do-ink)',
                                                     fontWeight: isAi ? 400 : 700,
                                                     fontSize: '0.82rem',
                                                     lineHeight: 1.5,
@@ -823,882 +980,28 @@ export const AdminInterviewStudioView: React.FC = () => {
                             </div>
 
                             {/* SECTION 3: SCORECARD SUMMARY */}
-                            <div>
-                                <div className="lfm-section-hdr">
-                                    <Award size={13} /> 3. AI Generated Scorecard Summary
-                                </div>
-                                <div className="lfm-demographics-panel" style={{ fontSize: '0.85rem', lineHeight: 1.6, color: 'var(--mlab-midnight)' }}>
-                                    <p style={{ margin: '0 0 6px 0' }}><strong>Overall Score:</strong> {selectedInterview.scorecard?.overallScore}% ({selectedInterview.scorecard?.readinessStatus})</p>
-                                    <p style={{ margin: '0 0 6px 0' }}><strong>Technical Score:</strong> {selectedInterview.scorecard?.technicalScore}% | <strong>Communication:</strong> {selectedInterview.scorecard?.communicationScore}%</p>
-                                    <p style={{ margin: '0 0 6px 0' }}><strong>Summary:</strong> {selectedInterview.scorecard?.readinessSummary}</p>
-                                    <p style={{ margin: 0 }}><strong>Priority Gaps:</strong> {selectedInterview.scorecard?.priorityGaps?.join(', ') || 'None'}</p>
+                            <div className="do-modal__subject" style={{ borderLeftColor: 'var(--do-accent-deep)', gap: 6 }}>
+                                <span style={{ color: 'var(--do-accent-deep)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                                    <Award size={12} /> 3. AI Generated Scorecard Summary
+                                </span>
+                                <div style={{ fontSize: '0.82rem', lineHeight: 1.6, color: 'var(--do-ink)' }}>
+                                    <div><strong>Overall Score:</strong> {selectedInterview.scorecard?.overallScore}% ({selectedInterview.scorecard?.readinessStatus})</div>
+                                    <div><strong>Technical Score:</strong> {selectedInterview.scorecard?.technicalScore}% · <strong>Communication:</strong> {selectedInterview.scorecard?.communicationScore}%</div>
+                                    <div><strong>Summary:</strong> {selectedInterview.scorecard?.readinessSummary}</div>
+                                    <div><strong>Priority Gaps:</strong> {selectedInterview.scorecard?.priorityGaps?.join(', ') || 'None'}</div>
                                 </div>
                             </div>
                         </div>
 
-                        {/* FOOTER */}
-                        <div className="lfm-footer">
-                            <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setSelectedInterview(null)}>
+                        <div className="do-modal__foot">
+                            <button type="button" className="do-btn do-btn--outline" onClick={() => setSelectedInterview(null)}>
                                 Close Audit
                             </button>
                         </div>
-
                     </div>
-                </div>
+                </div>,
+                document.body
             )}
         </div>
     );
 };
-
-
-
-
-// // src/pages/AdminDashboard/AdminInterviewStudioView/AdminInterviewStudioView.tsx
-
-// import React, { useEffect, useState } from 'react';
-// import { collection, getDocs, doc, updateDoc, query, orderBy } from 'firebase/firestore';
-// import { db } from '../../../lib/firebase';
-// import { Search, ThumbsUp, ThumbsDown, Eye, X, Loader2, MessageSquare, Video, Calendar, UserCheck, ShieldAlert, Award } from 'lucide-react';
-// import { useToast } from '../../../components/common/Toast/Toast';
-// import moment from 'moment';
-
-// import '../../../components/admin/WorkplacesManager/WorkplacesManager.css';
-// import '../../../components/views/LearnersView/LearnersView.css';
-// import '../../../components/views/LearnerDirectoryView/LearnerDirectoryView.css';
-// import '../../../components/admin/LearnerFormModal/LearnerFormModal.css';
-
-// export const AdminInterviewStudioView: React.FC = () => {
-//     const toast = useToast();
-//     const [interviews, setInterviews] = useState<any[]>([]);
-//     const [loading, setLoading] = useState(true);
-//     const [searchTerm, setSearchTerm] = useState('');
-//     const [selectedInterview, setSelectedInterview] = useState<any | null>(null);
-//     const [adminNotes, setAdminNotes] = useState('');
-
-//     useEffect(() => {
-//         const fetchInterviews = async () => {
-//             try {
-//                 const q = query(collection(db, 'ai_interviews'), orderBy('completedAt', 'desc'));
-//                 const snap = await getDocs(q);
-//                 const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-//                 setInterviews(list);
-//             } catch (err) {
-//                 console.error("Failed to fetch interviews:", err);
-//                 toast.error("Could not load AI interview logs.");
-//             } finally {
-//                 setLoading(false);
-//             }
-//         };
-
-//         fetchInterviews();
-//     }, [toast]);
-
-//     const handleSessionRating = async (interviewId: string, rating: 'up' | 'down') => {
-//         try {
-//             const ref = doc(db, 'ai_interviews', interviewId);
-//             await updateDoc(ref, {
-//                 'adminFeedback.rating': rating,
-//                 'adminFeedback.notes': adminNotes,
-//                 'adminFeedback.updatedAt': new Date().toISOString()
-//             });
-
-//             setInterviews(prev => prev.map(item => item.id === interviewId ? {
-//                 ...item,
-//                 adminFeedback: { ...(item.adminFeedback || {}), rating, notes: adminNotes }
-//             } : item));
-
-//             if (selectedInterview?.id === interviewId) {
-//                 setSelectedInterview((prev: any) => ({
-//                     ...prev,
-//                     adminFeedback: { ...(prev?.adminFeedback || {}), rating, notes: adminNotes }
-//                 }));
-//             }
-
-//             toast.success(`Overall Session Rated: Thumbs ${rating === 'up' ? 'Up 👍' : 'Down 👎'}`);
-//         } catch (err: any) {
-//             toast.error("Failed to save feedback: " + err.message);
-//         }
-//     };
-
-//     const handleTurnRating = async (interviewId: string, turnIndex: number, rating: 'up' | 'down') => {
-//         try {
-//             const updatedTranscript = [...(selectedInterview.transcript || [])];
-//             updatedTranscript[turnIndex] = {
-//                 ...updatedTranscript[turnIndex],
-//                 adminRating: rating
-//             };
-
-//             const ref = doc(db, 'ai_interviews', interviewId);
-//             await updateDoc(ref, { transcript: updatedTranscript });
-
-//             setSelectedInterview((prev: any) => ({ ...prev, transcript: updatedTranscript }));
-//             setInterviews(prev => prev.map(item => item.id === interviewId ? { ...item, transcript: updatedTranscript } : item));
-
-//             toast.success(`Turn #${turnIndex + 1} rated Thumbs ${rating === 'up' ? 'Up 👍' : 'Down 👎'}`);
-//         } catch (err: any) {
-//             toast.error("Failed to rate turn: " + err.message);
-//         }
-//     };
-
-//     const filteredInterviews = interviews.filter(item =>
-//         item.learnerName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-//         item.targetRole?.toLowerCase().includes(searchTerm.toLowerCase())
-//     );
-
-//     if (loading) {
-//         return (
-//             <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '40vh', flexDirection: 'column', gap: '1rem' }}>
-//                 <Loader2 className="lfm-spin" size={40} color="var(--mlab-blue)" />
-//                 <span style={{ color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Loading AI Interview Logs...</span>
-//             </div>
-//         );
-//     }
-
-//     return (
-//         <div className="wm-root animate-fade-in mlab-learners">
-//             <style>{`
-//                 .mlab-learners .wm-search__input,
-//                 .mlab-learners .wm-btn,
-//                 .mlab-learners .mlab-btn,
-//                 .mlab-learners .mlab-table-wrap,
-//                 .mlab-learners .mlab-badge {
-//                     border-radius: 0 !important;
-//                 }
-//                 .wm-btn, .mlab-btn { 
-//                     text-transform: uppercase; 
-//                     font-family: var(--font-heading); 
-//                     font-size: 0.75rem; 
-//                     font-weight: 700; 
-//                     letter-spacing: 0.05em; 
-//                 }
-//             `}</style>
-
-//             {/* PAGE HEADER */}
-//             <div className="wm-page-header">
-//                 <div className="wm-page-header__left">
-//                     <div className="wm-page-header__icon"><Video size={22} /></div>
-//                     <div>
-//                         <h1 className="wm-page-header__title">AI Interview Studio & Audit Log</h1>
-//                         <p className="wm-page-header__desc">
-//                             Inspect completed mock interviews, review transcripts turn-by-turn, and audit AI evaluation metrics.
-//                         </p>
-//                     </div>
-//                 </div>
-//             </div>
-
-//             {/* TOOLBAR */}
-//             <div className="wm-toolbar" style={{ flexWrap: 'wrap', marginTop: '1rem', alignItems: 'center' }}>
-//                 <div className="wm-search" style={{ flex: '1 1 250px' }}>
-//                     <Search size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-//                     <input
-//                         type="text"
-//                         className="wm-search__input"
-//                         placeholder="Search by candidate name or target role…"
-//                         value={searchTerm}
-//                         onChange={e => setSearchTerm(e.target.value)}
-//                     />
-//                     {searchTerm && (
-//                         <button className="wm-search__clear" onClick={() => setSearchTerm('')}>
-//                             <X size={13} color="var(--mlab-grey)" />
-//                         </button>
-//                     )}
-//                 </div>
-
-//                 <div className="wm-toolbar__count" style={{ marginLeft: 'auto' }}>
-//                     {filteredInterviews.length} session{filteredInterviews.length !== 1 ? 's' : ''}
-//                 </div>
-//             </div>
-
-//             {/* TABLE */}
-//             <div className="mlab-table-wrap">
-//                 <table className="mlab-table">
-//                     <thead>
-//                         <tr>
-//                             <th>Date & Time</th>
-//                             <th>Candidate</th>
-//                             <th>Target Role</th>
-//                             <th>Difficulty</th>
-//                             <th>Score & Readiness</th>
-//                             <th>Session Audit</th>
-//                             <th style={{ textAlign: 'right' }}>Actions</th>
-//                         </tr>
-//                     </thead>
-//                     <tbody>
-//                         {filteredInterviews.length > 0 ? (
-//                             filteredInterviews.map(item => {
-//                                 const sc = item.scorecard || {};
-//                                 const score = sc.overallScore ?? '—';
-//                                 const status = sc.readinessStatus || 'NOT_EVALUATED';
-//                                 const rating = item.adminFeedback?.rating;
-
-//                                 return (
-//                                     <tr key={item.id} className="animate-fade-in" style={{ transition: 'all 0.2s' }}>
-//                                         <td>
-//                                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: 'var(--mlab-midnight)' }}>
-//                                                 <Calendar size={12} color="var(--mlab-grey)" />
-//                                                 <span>{moment(item.completedAt).format('D MMM YYYY, HH:mm')}</span>
-//                                             </div>
-//                                         </td>
-//                                         <td>
-//                                             <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase' }}>
-//                                                 {item.learnerName || 'Unknown Candidate'}
-//                                             </span>
-//                                         </td>
-//                                         <td>
-//                                             <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.82rem', color: 'var(--mlab-midnight)', fontWeight: 600 }}>
-//                                                 {item.targetRole}
-//                                             </span>
-//                                         </td>
-//                                         <td>
-//                                             <span style={{
-//                                                 display: 'inline-flex',
-//                                                 alignItems: 'center',
-//                                                 fontSize: '0.7rem',
-//                                                 fontFamily: 'var(--font-heading)',
-//                                                 fontWeight: 700,
-//                                                 textTransform: 'uppercase',
-//                                                 background: '#f1f5f9',
-//                                                 color: 'var(--mlab-grey)',
-//                                                 padding: '4px 8px',
-//                                                 border: '1px solid var(--mlab-border)',
-//                                                 borderRadius: 0
-//                                             }}>
-//                                                 {item.difficulty}
-//                                             </span>
-//                                         </td>
-//                                         <td>
-//                                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-//                                                 <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.9rem', color: 'var(--mlab-blue)' }}>{score}%</strong>
-//                                                 <span style={{
-//                                                     fontSize: '0.65rem',
-//                                                     fontFamily: 'var(--font-heading)',
-//                                                     fontWeight: 700,
-//                                                     textTransform: 'uppercase',
-//                                                     padding: '2px 6px',
-//                                                     background: status === 'READY' ? 'var(--mlab-light-blue)' : '#fffbeb',
-//                                                     color: status === 'READY' ? 'var(--mlab-blue)' : '#b45309',
-//                                                     border: `1px solid ${status === 'READY' ? '#bae6fd' : '#fde68a'}`,
-//                                                     borderRadius: 0
-//                                                 }}>
-//                                                     {status}
-//                                                 </span>
-//                                             </div>
-//                                         </td>
-//                                         <td>
-//                                             {rating === 'up' && (
-//                                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', borderRadius: 0 }}>
-//                                                     <UserCheck size={12} /> Approved
-//                                                 </span>
-//                                             )}
-//                                             {rating === 'down' && (
-//                                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: 0 }}>
-//                                                     <ShieldAlert size={12} /> Flagged
-//                                                 </span>
-//                                             )}
-//                                             {!rating && (
-//                                                 <span style={{ fontSize: '0.75rem', color: 'var(--mlab-grey)', fontStyle: 'italic' }}>Unreviewed</span>
-//                                             )}
-//                                         </td>
-//                                         <td style={{ textAlign: 'right' }}>
-//                                             <button
-//                                                 className="mlab-btn mlab-btn--ghost"
-//                                                 onClick={() => { setSelectedInterview(item); setAdminNotes(item.adminFeedback?.notes || ''); }}
-//                                                 style={{ fontSize: '0.7rem', padding: '6px 12px', color: 'var(--mlab-blue)', borderColor: 'var(--mlab-border)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-//                                             >
-//                                                 <Eye size={13} /> Audit Turns
-//                                             </button>
-//                                         </td>
-//                                     </tr>
-//                                 );
-//                             })
-//                         ) : (
-//                             <tr>
-//                                 <td colSpan={7} style={{ padding: '4rem 2rem', textAlign: 'center', color: 'var(--mlab-grey)', background: 'var(--mlab-white)' }}>
-//                                     <Video size={36} color="var(--mlab-grey)" style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
-//                                     <p style={{ fontFamily: 'var(--font-heading)', fontSize: '1.1rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase', marginBottom: '4px' }}>
-//                                         {searchTerm ? 'No matching logs found' : 'No Completed Sessions'}
-//                                     </p>
-//                                     <p style={{ fontFamily: 'var(--font-body)', fontSize: '0.85rem' }}>
-//                                         {searchTerm ? 'Try adjusting your search criteria.' : 'Completed learner AI mock interviews will appear here for audit.'}
-//                                     </p>
-//                                 </td>
-//                             </tr>
-//                         )}
-//                     </tbody>
-//                 </table>
-//             </div>
-
-//             {/* TURN-BY-TURN AUDIT MODAL (STRICT LEARNER FORM MODAL STYLING) */}
-//             {selectedInterview && (
-//                 <div className="lfm-overlay" onClick={() => setSelectedInterview(null)}>
-//                     <div className="lfm-modal" onClick={(e) => e.stopPropagation()}>
-
-//                         {/* HEADER */}
-//                         <div className="lfm-header">
-//                             <h2 className="lfm-header__title">
-//                                 <Video size={16} /> Turn-by-Turn AI Audit • {selectedInterview.targetRole}
-//                             </h2>
-//                             <button className="lfm-close-btn" type="button" onClick={() => setSelectedInterview(null)}>
-//                                 <X size={20} />
-//                             </button>
-//                         </div>
-
-//                         {/* BODY */}
-//                         <div className="lfm-body">
-//                             <div style={{ fontSize: '0.82rem', color: 'var(--mlab-grey)', marginTop: '-0.25rem', marginBottom: '0.25rem' }}>
-//                                 Candidate: <strong style={{ color: 'var(--mlab-blue)' }}>{selectedInterview.learnerName}</strong> • {moment(selectedInterview.completedAt).format('D MMM YYYY, HH:mm')}
-//                             </div>
-
-//                             {/* SECTION 1: OVERALL SESSION RATING */}
-//                             <div>
-//                                 <div className="lfm-section-hdr">
-//                                     <ThumbsUp size={13} /> 1. Overall Session Audit Rating
-//                                 </div>
-//                                 <div className="lfm-flags-panel" style={{ gap: '0.85rem' }}>
-//                                     <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-//                                         <button
-//                                             type="button"
-//                                             onClick={() => handleSessionRating(selectedInterview.id, 'up')}
-//                                             className="lfm-btn"
-//                                             style={{
-//                                                 background: selectedInterview.adminFeedback?.rating === 'up' ? '#16a34a' : 'white',
-//                                                 color: selectedInterview.adminFeedback?.rating === 'up' ? 'white' : '#16a34a',
-//                                                 border: '1px solid #16a34a',
-//                                                 display: 'flex',
-//                                                 alignItems: 'center',
-//                                                 gap: '6px'
-//                                             }}
-//                                         >
-//                                             <ThumbsUp size={14} /> Approve Session
-//                                         </button>
-//                                         <button
-//                                             type="button"
-//                                             onClick={() => handleSessionRating(selectedInterview.id, 'down')}
-//                                             className="lfm-btn"
-//                                             style={{
-//                                                 background: selectedInterview.adminFeedback?.rating === 'down' ? '#dc2626' : 'white',
-//                                                 color: selectedInterview.adminFeedback?.rating === 'down' ? 'white' : '#dc2626',
-//                                                 border: '1px solid #dc2626',
-//                                                 display: 'flex',
-//                                                 alignItems: 'center',
-//                                                 gap: '6px'
-//                                             }}
-//                                         >
-//                                             <ThumbsDown size={14} /> Flag Session Issues
-//                                         </button>
-//                                     </div>
-//                                     <div className="lfm-fg">
-//                                         <label>Audit Notes</label>
-//                                         <input
-//                                             type="text"
-//                                             className="lfm-input"
-//                                             placeholder="Audit notes (e.g., 'Solid pacing, but React state question was too lenient')..."
-//                                             value={adminNotes}
-//                                             onChange={e => setAdminNotes(e.target.value)}
-//                                         />
-//                                     </div>
-//                                 </div>
-//                             </div>
-
-//                             {/* SECTION 2: GRANULAR TURN-BY-TURN REVIEW */}
-//                             <div>
-//                                 <div className="lfm-section-hdr">
-//                                     <MessageSquare size={13} /> 2. Granular Turn-by-Turn Review
-//                                 </div>
-//                                 <p style={{ fontSize: '0.78rem', color: 'var(--mlab-grey)', margin: '-0.25rem 0 0.75rem 0' }}>
-//                                     Rate individual AI turns. Approved AI questions enter the Global Gold Standard Library.
-//                                 </p>
-
-//                                 <div style={{ background: 'var(--mlab-blue)', padding: '1.25rem', maxHeight: '380px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', border: '1px solid var(--mlab-border)' }}>
-//                                     {selectedInterview.transcript?.map((t: any, idx: number) => {
-//                                         const isAi = t.speaker === 'interviewer';
-
-//                                         return (
-//                                             <div key={idx} style={{ alignSelf: isAi ? 'flex-start' : 'flex-end', maxWidth: '85%', width: '100%' }}>
-//                                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px' }}>
-//                                                     <span style={{ fontSize: '0.65rem', color: '#94a3b8', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-//                                                         Turn #{idx + 1} • {isAi ? 'AI Interviewer' : selectedInterview.learnerName}
-//                                                     </span>
-//                                                     {isAi && (
-//                                                         <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-//                                                             <button
-//                                                                 type="button"
-//                                                                 onClick={() => handleTurnRating(selectedInterview.id, idx, 'up')}
-//                                                                 style={{ background: t.adminRating === 'up' ? '#16a34a' : 'transparent', color: t.adminRating === 'up' ? 'white' : '#94a3b8', border: 'none', cursor: 'pointer', padding: '2px 6px' }}
-//                                                                 title="Approve AI Turn (Gold Standard)"
-//                                                             >
-//                                                                 <ThumbsUp size={12} />
-//                                                             </button>
-//                                                             <button
-//                                                                 type="button"
-//                                                                 onClick={() => handleTurnRating(selectedInterview.id, idx, 'down')}
-//                                                                 style={{ background: t.adminRating === 'down' ? '#dc2626' : 'transparent', color: t.adminRating === 'down' ? 'white' : '#94a3b8', border: 'none', cursor: 'pointer', padding: '2px 6px' }}
-//                                                                 title="Flag AI Turn (Bad Question / Loop)"
-//                                                             >
-//                                                                 <ThumbsDown size={12} />
-//                                                             </button>
-//                                                         </div>
-//                                                     )}
-//                                                 </div>
-
-//                                                 <div style={{
-//                                                     padding: '10px 14px',
-//                                                     background: isAi ? '#334155' : 'var(--mlab-green)',
-//                                                     color: isAi ? 'white' : 'var(--mlab-blue)',
-//                                                     fontWeight: isAi ? 400 : 700,
-//                                                     fontSize: '0.82rem',
-//                                                     lineHeight: 1.5,
-//                                                     borderLeft: t.adminRating === 'up' ? '4px solid #16a34a' : t.adminRating === 'down' ? '4px solid #dc2626' : 'none'
-//                                                 }}>
-//                                                     {t.text}
-//                                                 </div>
-//                                             </div>
-//                                         );
-//                                     })}
-//                                 </div>
-//                             </div>
-
-//                             {/* SECTION 3: SCORECARD SUMMARY */}
-//                             <div>
-//                                 <div className="lfm-section-hdr">
-//                                     <Award size={13} /> 3. AI Generated Scorecard Summary
-//                                 </div>
-//                                 <div className="lfm-demographics-panel" style={{ fontSize: '0.85rem', lineHeight: 1.6, color: 'var(--mlab-midnight)' }}>
-//                                     <p style={{ margin: '0 0 6px 0' }}><strong>Overall Score:</strong> {selectedInterview.scorecard?.overallScore}% ({selectedInterview.scorecard?.readinessStatus})</p>
-//                                     <p style={{ margin: '0 0 6px 0' }}><strong>Technical Score:</strong> {selectedInterview.scorecard?.technicalScore}% | <strong>Communication:</strong> {selectedInterview.scorecard?.communicationScore}%</p>
-//                                     <p style={{ margin: '0 0 6px 0' }}><strong>Summary:</strong> {selectedInterview.scorecard?.readinessSummary}</p>
-//                                     <p style={{ margin: 0 }}><strong>Priority Gaps:</strong> {selectedInterview.scorecard?.priorityGaps?.join(', ') || 'None'}</p>
-//                                 </div>
-//                             </div>
-//                         </div>
-
-//                         {/* FOOTER */}
-//                         <div className="lfm-footer">
-//                             <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setSelectedInterview(null)}>
-//                                 Close Audit
-//                             </button>
-//                         </div>
-
-//                     </div>
-//                 </div>
-//             )}
-//         </div>
-//     );
-// };
-
-
-// // // src/pages/AdminDashboard/AdminInterviewStudioView/AdminInterviewStudioView.tsx
-
-// // import React, { useEffect, useState } from 'react';
-// // import { collection, getDocs, doc, updateDoc, query, orderBy } from 'firebase/firestore';
-// // import { db } from '../../../lib/firebase';
-// // import { Search, ThumbsUp, ThumbsDown, Eye, X, Loader2, MessageSquare, Video, Calendar, UserCheck, ShieldAlert } from 'lucide-react';
-// // import { useToast } from '../../../components/common/Toast/Toast';
-// // import moment from 'moment';
-
-
-// // import '../../../components/admin/WorkplacesManager/WorkplacesManager.css';
-
-
-// // // import '../../../components/admin/WorkplacesManager/WorkplacesManager.css';
-// // import '../../../components/views/LearnersView/LearnersView.css';
-// // // import '../../../components/views/LearnerDirectoryView/LearnerDirectoryView.css';
-// // import '../../../components/views/LearnerDirectoryView/LearnerDirectoryView.css';
-
-// // export const AdminInterviewStudioView: React.FC = () => {
-// //     const toast = useToast();
-// //     const [interviews, setInterviews] = useState<any[]>([]);
-// //     const [loading, setLoading] = useState(true);
-// //     const [searchTerm, setSearchTerm] = useState('');
-// //     const [selectedInterview, setSelectedInterview] = useState<any | null>(null);
-// //     const [adminNotes, setAdminNotes] = useState('');
-
-// //     useEffect(() => {
-// //         const fetchInterviews = async () => {
-// //             try {
-// //                 const q = query(collection(db, 'ai_interviews'), orderBy('completedAt', 'desc'));
-// //                 const snap = await getDocs(q);
-// //                 const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-// //                 setInterviews(list);
-// //             } catch (err) {
-// //                 console.error("Failed to fetch interviews:", err);
-// //                 toast.error("Could not load AI interview logs.");
-// //             } finally {
-// //                 setLoading(false);
-// //             }
-// //         };
-
-// //         fetchInterviews();
-// //     }, [toast]);
-
-// //     const handleSessionRating = async (interviewId: string, rating: 'up' | 'down') => {
-// //         try {
-// //             const ref = doc(db, 'ai_interviews', interviewId);
-// //             await updateDoc(ref, {
-// //                 'adminFeedback.rating': rating,
-// //                 'adminFeedback.notes': adminNotes,
-// //                 'adminFeedback.updatedAt': new Date().toISOString()
-// //             });
-
-// //             setInterviews(prev => prev.map(item => item.id === interviewId ? {
-// //                 ...item,
-// //                 adminFeedback: { ...(item.adminFeedback || {}), rating, notes: adminNotes }
-// //             } : item));
-
-// //             if (selectedInterview?.id === interviewId) {
-// //                 setSelectedInterview((prev: any) => ({
-// //                     ...prev,
-// //                     adminFeedback: { ...(prev?.adminFeedback || {}), rating, notes: adminNotes }
-// //                 }));
-// //             }
-
-// //             toast.success(`Overall Session Rated: Thumbs ${rating === 'up' ? 'Up 👍' : 'Down 👎'}`);
-// //         } catch (err: any) {
-// //             toast.error("Failed to save feedback: " + err.message);
-// //         }
-// //     };
-
-// //     const handleTurnRating = async (interviewId: string, turnIndex: number, rating: 'up' | 'down') => {
-// //         try {
-// //             const updatedTranscript = [...(selectedInterview.transcript || [])];
-// //             updatedTranscript[turnIndex] = {
-// //                 ...updatedTranscript[turnIndex],
-// //                 adminRating: rating
-// //             };
-
-// //             const ref = doc(db, 'ai_interviews', interviewId);
-// //             await updateDoc(ref, { transcript: updatedTranscript });
-
-// //             setSelectedInterview((prev: any) => ({ ...prev, transcript: updatedTranscript }));
-// //             setInterviews(prev => prev.map(item => item.id === interviewId ? { ...item, transcript: updatedTranscript } : item));
-
-// //             toast.success(`Turn #${turnIndex + 1} rated Thumbs ${rating === 'up' ? 'Up 👍' : 'Down 👎'}`);
-// //         } catch (err: any) {
-// //             toast.error("Failed to rate turn: " + err.message);
-// //         }
-// //     };
-
-// //     const filteredInterviews = interviews.filter(item =>
-// //         item.learnerName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-// //         item.targetRole?.toLowerCase().includes(searchTerm.toLowerCase())
-// //     );
-
-// //     if (loading) {
-// //         return (
-// //             <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '40vh', flexDirection: 'column', gap: '1rem' }}>
-// //                 <Loader2 className="lfm-spin" size={40} color="var(--mlab-blue)" />
-// //                 <span style={{ color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Loading AI Interview Logs...</span>
-// //             </div>
-// //         );
-// //     }
-
-// //     return (
-// //         <div className="wm-root animate-fade-in mlab-learners">
-// //             <style>{`
-// //                 .mlab-learners .wm-search__input,
-// //                 .mlab-learners .wm-btn,
-// //                 .mlab-learners .mlab-btn,
-// //                 .mlab-learners .mlab-table-wrap,
-// //                 .mlab-learners .mlab-badge {
-// //                     border-radius: 0 !important;
-// //                 }
-// //                 .wm-btn, .mlab-btn { 
-// //                     text-transform: uppercase; 
-// //                     font-family: var(--font-heading); 
-// //                     font-size: 0.75rem; 
-// //                     font-weight: 700; 
-// //                     letter-spacing: 0.05em; 
-// //                 }
-// //             `}</style>
-
-// //             {/* PAGE HEADER */}
-// //             <div className="wm-page-header">
-// //                 <div className="wm-page-header__left">
-// //                     <div className="wm-page-header__icon"><Video size={22} /></div>
-// //                     <div>
-// //                         <h1 className="wm-page-header__title">AI Interview Studio & Audit Log</h1>
-// //                         <p className="wm-page-header__desc">
-// //                             Inspect completed mock interviews, review transcripts turn-by-turn, and audit AI evaluation metrics.
-// //                         </p>
-// //                     </div>
-// //                 </div>
-// //             </div>
-
-// //             {/* TOOLBAR */}
-// //             <div className="wm-toolbar" style={{ flexWrap: 'wrap', marginTop: '1rem', alignItems: 'center' }}>
-// //                 <div className="wm-search" style={{ flex: '1 1 250px' }}>
-// //                     <Search size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-// //                     <input
-// //                         type="text"
-// //                         className="wm-search__input"
-// //                         placeholder="Search by candidate name or target role…"
-// //                         value={searchTerm}
-// //                         onChange={e => setSearchTerm(e.target.value)}
-// //                     />
-// //                     {searchTerm && (
-// //                         <button className="wm-search__clear" onClick={() => setSearchTerm('')}>
-// //                             <X size={13} color="var(--mlab-grey)" />
-// //                         </button>
-// //                     )}
-// //                 </div>
-
-// //                 <div className="wm-toolbar__count" style={{ marginLeft: 'auto' }}>
-// //                     {filteredInterviews.length} session{filteredInterviews.length !== 1 ? 's' : ''}
-// //                 </div>
-// //             </div>
-
-// //             {/* TABLE */}
-// //             <div className="mlab-table-wrap">
-// //                 <table className="mlab-table">
-// //                     <thead>
-// //                         <tr>
-// //                             <th>Date & Time</th>
-// //                             <th>Candidate</th>
-// //                             <th>Target Role</th>
-// //                             <th>Difficulty</th>
-// //                             <th>Score & Readiness</th>
-// //                             <th>Session Audit</th>
-// //                             <th style={{ textAlign: 'right' }}>Actions</th>
-// //                         </tr>
-// //                     </thead>
-// //                     <tbody>
-// //                         {filteredInterviews.length > 0 ? (
-// //                             filteredInterviews.map(item => {
-// //                                 const sc = item.scorecard || {};
-// //                                 const score = sc.overallScore ?? '—';
-// //                                 const status = sc.readinessStatus || 'NOT_EVALUATED';
-// //                                 const rating = item.adminFeedback?.rating;
-
-// //                                 return (
-// //                                     <tr key={item.id} className="animate-fade-in" style={{ transition: 'all 0.2s' }}>
-// //                                         <td>
-// //                                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: 'var(--mlab-midnight)' }}>
-// //                                                 <Calendar size={12} color="var(--mlab-grey)" />
-// //                                                 <span>{moment(item.completedAt).format('D MMM YYYY, HH:mm')}</span>
-// //                                             </div>
-// //                                         </td>
-// //                                         <td>
-// //                                             <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase' }}>
-// //                                                 {item.learnerName || 'Unknown Candidate'}
-// //                                             </span>
-// //                                         </td>
-// //                                         <td>
-// //                                             <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.82rem', color: 'var(--mlab-midnight)', fontWeight: 600 }}>
-// //                                                 {item.targetRole}
-// //                                             </span>
-// //                                         </td>
-// //                                         <td>
-// //                                             <span style={{
-// //                                                 display: 'inline-flex',
-// //                                                 alignItems: 'center',
-// //                                                 fontSize: '0.7rem',
-// //                                                 fontFamily: 'var(--font-heading)',
-// //                                                 fontWeight: 700,
-// //                                                 textTransform: 'uppercase',
-// //                                                 background: '#f1f5f9',
-// //                                                 color: 'var(--mlab-grey)',
-// //                                                 padding: '4px 8px',
-// //                                                 border: '1px solid var(--mlab-border)',
-// //                                                 borderRadius: 0
-// //                                             }}>
-// //                                                 {item.difficulty}
-// //                                             </span>
-// //                                         </td>
-// //                                         <td>
-// //                                             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-// //                                                 <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.9rem', color: 'var(--mlab-blue)' }}>{score}%</strong>
-// //                                                 <span style={{
-// //                                                     fontSize: '0.65rem',
-// //                                                     fontFamily: 'var(--font-heading)',
-// //                                                     fontWeight: 700,
-// //                                                     textTransform: 'uppercase',
-// //                                                     padding: '2px 6px',
-// //                                                     background: status === 'READY' ? 'var(--mlab-light-blue)' : '#fffbeb',
-// //                                                     color: status === 'READY' ? 'var(--mlab-blue)' : '#b45309',
-// //                                                     border: `1px solid ${status === 'READY' ? '#bae6fd' : '#fde68a'}`,
-// //                                                     borderRadius: 0
-// //                                                 }}>
-// //                                                     {status}
-// //                                                 </span>
-// //                                             </div>
-// //                                         </td>
-// //                                         <td>
-// //                                             {rating === 'up' && (
-// //                                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', borderRadius: 0 }}>
-// //                                                     <UserCheck size={12} /> Approved
-// //                                                 </span>
-// //                                             )}
-// //                                             {rating === 'down' && (
-// //                                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: 0 }}>
-// //                                                     <ShieldAlert size={12} /> Flagged
-// //                                                 </span>
-// //                                             )}
-// //                                             {!rating && (
-// //                                                 <span style={{ fontSize: '0.75rem', color: 'var(--mlab-grey)', fontStyle: 'italic' }}>Unreviewed</span>
-// //                                             )}
-// //                                         </td>
-// //                                         <td style={{ textAlign: 'right' }}>
-// //                                             <button
-// //                                                 className="mlab-btn mlab-btn--ghost"
-// //                                                 onClick={() => { setSelectedInterview(item); setAdminNotes(item.adminFeedback?.notes || ''); }}
-// //                                                 style={{ fontSize: '0.7rem', padding: '6px 12px', color: 'var(--mlab-blue)', borderColor: 'var(--mlab-border)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-// //                                             >
-// //                                                 <Eye size={13} /> Audit Turns
-// //                                             </button>
-// //                                         </td>
-// //                                     </tr>
-// //                                 );
-// //                             })
-// //                         ) : (
-// //                             <tr>
-// //                                 <td colSpan={7} style={{ padding: '4rem 2rem', textAlign: 'center', color: 'var(--mlab-grey)', background: 'var(--mlab-white)' }}>
-// //                                     <Video size={36} color="var(--mlab-grey)" style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
-// //                                     <p style={{ fontFamily: 'var(--font-heading)', fontSize: '1.1rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase', marginBottom: '4px' }}>
-// //                                         {searchTerm ? 'No matching logs found' : 'No Completed Sessions'}
-// //                                     </p>
-// //                                     <p style={{ fontFamily: 'var(--font-body)', fontSize: '0.85rem' }}>
-// //                                         {searchTerm ? 'Try adjusting your search criteria.' : 'Completed learner AI mock interviews will appear here for audit.'}
-// //                                     </p>
-// //                                 </td>
-// //                             </tr>
-// //                         )}
-// //                     </tbody>
-// //                 </table>
-// //             </div>
-
-// //             {/* TURN-BY-TURN AUDIT MODAL */}
-// //             {selectedInterview && (
-// //                 <div style={{ position: 'fixed', inset: 0, background: 'rgba(7, 63, 78, 0.75)', zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem' }}>
-// //                     <div style={{ background: 'var(--mlab-white)', maxWidth: '850px', width: '100%', maxHeight: '90vh', overflowY: 'auto', borderRadius: 0, padding: '2rem', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.3)', borderTop: '4px solid var(--mlab-blue)' }}>
-
-// //                         {/* MODAL HEADER */}
-// //                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem', borderBottom: '2px solid var(--mlab-border)', paddingBottom: '1rem' }}>
-// //                             <div>
-// //                                 <h3 style={{ margin: 0, fontFamily: 'var(--font-heading)', color: 'var(--mlab-blue)', textTransform: 'uppercase', fontSize: '1.2rem', letterSpacing: '0.05em' }}>
-// //                                     Turn-by-Turn AI Audit • {selectedInterview.targetRole}
-// //                                 </h3>
-// //                                 <span style={{ fontSize: '0.78rem', color: 'var(--mlab-grey)', marginTop: '2px', display: 'block' }}>
-// //                                     Candidate: <strong>{selectedInterview.learnerName}</strong> • {moment(selectedInterview.completedAt).format('D MMM YYYY, HH:mm')}
-// //                                 </span>
-// //                             </div>
-// //                             <button onClick={() => setSelectedInterview(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--mlab-grey)' }}>
-// //                                 <X size={20} />
-// //                             </button>
-// //                         </div>
-
-// //                         {/* SESSION RATING BOX */}
-// //                         <div style={{ background: 'var(--mlab-bg)', border: '1px solid var(--mlab-border)', padding: '1rem', marginBottom: '1.5rem' }}>
-// //                             <strong style={{ fontSize: '0.75rem', fontFamily: 'var(--font-heading)', textTransform: 'uppercase', color: 'var(--mlab-blue)', display: 'block', marginBottom: '8px', letterSpacing: '0.05em' }}>
-// //                                 1. Overall Session Audit Rating
-// //                             </strong>
-// //                             <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '10px' }}>
-// //                                 <button
-// //                                     onClick={() => handleSessionRating(selectedInterview.id, 'up')}
-// //                                     className="mlab-btn"
-// //                                     style={{
-// //                                         background: selectedInterview.adminFeedback?.rating === 'up' ? '#16a34a' : 'white',
-// //                                         color: selectedInterview.adminFeedback?.rating === 'up' ? 'white' : '#16a34a',
-// //                                         border: '1px solid #16a34a',
-// //                                         padding: '6px 14px',
-// //                                         display: 'flex',
-// //                                         alignItems: 'center',
-// //                                         gap: '6px'
-// //                                     }}
-// //                                 >
-// //                                     <ThumbsUp size={14} /> Approve Session
-// //                                 </button>
-// //                                 <button
-// //                                     onClick={() => handleSessionRating(selectedInterview.id, 'down')}
-// //                                     className="mlab-btn"
-// //                                     style={{
-// //                                         background: selectedInterview.adminFeedback?.rating === 'down' ? '#dc2626' : 'white',
-// //                                         color: selectedInterview.adminFeedback?.rating === 'down' ? 'white' : '#dc2626',
-// //                                         border: '1px solid #dc2626',
-// //                                         padding: '6px 14px',
-// //                                         display: 'flex',
-// //                                         alignItems: 'center',
-// //                                         gap: '6px'
-// //                                     }}
-// //                                 >
-// //                                     <ThumbsDown size={14} /> Flag Session Issues
-// //                                 </button>
-// //                             </div>
-// //                             <input
-// //                                 type="text"
-// //                                 placeholder="Audit notes (e.g., 'Solid pacing, but React state question was too lenient')..."
-// //                                 value={adminNotes}
-// //                                 onChange={e => setAdminNotes(e.target.value)}
-// //                                 style={{ width: '100%', padding: '8px 12px', fontSize: '0.85rem', border: '1px solid var(--mlab-border)', outline: 'none', boxSizing: 'border-box', background: 'white' }}
-// //                             />
-// //                         </div>
-
-// //                         {/* PER-TURN GRANULAR FEED */}
-// //                         <h4 style={{ fontFamily: 'var(--font-heading)', color: 'var(--mlab-blue)', textTransform: 'uppercase', marginBottom: '0.4rem', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '8px', letterSpacing: '0.05em' }}>
-// //                             <MessageSquare size={16} /> 2. Granular Turn-by-Turn Review
-// //                         </h4>
-// //                         <p style={{ fontSize: '0.78rem', color: 'var(--mlab-grey)', margin: '0 0 1rem 0' }}>
-// //                             Rate individual AI turns. Approved AI questions enter the Global Gold Standard Library.
-// //                         </p>
-
-// //                         <div style={{ background: 'var(--mlab-midnight)', padding: '1.25rem', maxHeight: '400px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', marginBottom: '1.5rem' }}>
-// //                             {selectedInterview.transcript?.map((t: any, idx: number) => {
-// //                                 const isAi = t.speaker === 'interviewer';
-
-// //                                 return (
-// //                                     <div key={idx} style={{ alignSelf: isAi ? 'flex-start' : 'flex-end', maxWidth: '85%', width: '100%' }}>
-// //                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px' }}>
-// //                                             <span style={{ fontSize: '0.65rem', color: '#94a3b8', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>
-// //                                                 Turn #{idx + 1} • {isAi ? 'AI Interviewer' : selectedInterview.learnerName}
-// //                                             </span>
-// //                                             {isAi && (
-// //                                                 <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-// //                                                     <button
-// //                                                         onClick={() => handleTurnRating(selectedInterview.id, idx, 'up')}
-// //                                                         style={{ background: t.adminRating === 'up' ? '#16a34a' : 'transparent', color: t.adminRating === 'up' ? 'white' : '#94a3b8', border: 'none', cursor: 'pointer', padding: '2px 6px', borderRadius: 0 }}
-// //                                                         title="Approve AI Turn (Gold Standard)"
-// //                                                     >
-// //                                                         <ThumbsUp size={12} />
-// //                                                     </button>
-// //                                                     <button
-// //                                                         onClick={() => handleTurnRating(selectedInterview.id, idx, 'down')}
-// //                                                         style={{ background: t.adminRating === 'down' ? '#dc2626' : 'transparent', color: t.adminRating === 'down' ? 'white' : '#94a3b8', border: 'none', cursor: 'pointer', padding: '2px 6px', borderRadius: 0 }}
-// //                                                         title="Flag AI Turn (Bad Question / Loop)"
-// //                                                     >
-// //                                                         <ThumbsDown size={12} />
-// //                                                     </button>
-// //                                                 </div>
-// //                                             )}
-// //                                         </div>
-
-// //                                         <div style={{
-// //                                             padding: '10px 14px',
-// //                                             background: isAi ? '#334155' : 'var(--mlab-blue)',
-// //                                             color: 'white',
-// //                                             borderRadius: 0,
-// //                                             fontSize: '0.82rem',
-// //                                             lineHeight: 1.5,
-// //                                             borderLeft: t.adminRating === 'up' ? '4px solid #16a34a' : t.adminRating === 'down' ? '4px solid #dc2626' : 'none'
-// //                                         }}>
-// //                                             {t.text}
-// //                                         </div>
-// //                                     </div>
-// //                                 );
-// //                             })}
-// //                         </div>
-
-// //                         {/* SCORECARD BREAKDOWN */}
-// //                         <h4 style={{ fontFamily: 'var(--font-heading)', color: 'var(--mlab-blue)', textTransform: 'uppercase', marginBottom: '0.5rem', fontSize: '0.9rem', letterSpacing: '0.05em' }}>
-// //                             3. AI Generated Scorecard Summary
-// //                         </h4>
-// //                         <div style={{ background: 'var(--mlab-bg)', padding: '1rem', border: '1px solid var(--mlab-border)', fontSize: '0.85rem', color: 'var(--mlab-midnight)', lineHeight: 1.6 }}>
-// //                             <p style={{ margin: '0 0 6px 0' }}><strong>Overall Score:</strong> {selectedInterview.scorecard?.overallScore}% ({selectedInterview.scorecard?.readinessStatus})</p>
-// //                             <p style={{ margin: '0 0 6px 0' }}><strong>Technical Score:</strong> {selectedInterview.scorecard?.technicalScore}% | <strong>Communication:</strong> {selectedInterview.scorecard?.communicationScore}%</p>
-// //                             <p style={{ margin: '0 0 6px 0' }}><strong>Summary:</strong> {selectedInterview.scorecard?.readinessSummary}</p>
-// //                             <p style={{ margin: 0 }}><strong>Priority Gaps:</strong> {selectedInterview.scorecard?.priorityGaps?.join(', ') || 'None'}</p>
-// //                         </div>
-// //                     </div>
-// //                 </div>
-// //             )}
-// //         </div>
-// //     );
-// // };

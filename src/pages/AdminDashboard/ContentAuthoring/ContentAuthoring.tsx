@@ -1,20 +1,20 @@
 // src/pages/AdminDashboard/ContentAuthoring/ContentAuthoring.tsx
 
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import {
     collection, query, where, onSnapshot,
-    doc, setDoc, serverTimestamp,
+    doc, setDoc, deleteDoc, serverTimestamp,
     updateDoc, writeBatch
 } from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 import { useStore } from '../../../store/useStore';
-import { useToast } from '../../../components/common/Toast/Toast';
+import { useToast, ToastContainer } from '../../../components/common/Toast/Toast';
 import { createPortal } from 'react-dom';
 import {
     Video, FileText, Code,
     PlayCircle, Bot, Sparkles,
     Bug, Search, BookOpen, Clock, Layers, Zap, GraduationCap,
-    ChevronDown, FolderOpen, Bookmark, Briefcase, Award, Building2, FolderPlus, BarChart3, Trash2, X,
+    ChevronDown, ChevronsUpDown, ChevronsDownUp, FolderOpen, Bookmark, Briefcase, Award, Building2, FolderPlus, BarChart3, Trash2, X,
     Calendar, Package, Share2, Copy, Users, Lock, Globe, Eye, UserPlus, AlertCircle, History, User as UserIcon
 } from 'lucide-react';
 import type { LearningUnit, ContentContainer, CohortRun, AccreditationConfig, TimeBoundConfig, AccreditationBody } from '../../../types/content.types';
@@ -95,6 +95,9 @@ export interface EnrichedContentContainer extends Omit<ContentContainer, 'accred
     };
 }
 
+type Framework = 'qcto' | 'secam';
+type PackageScope = 'mine' | 'shared' | 'org';
+
 /* Tree shapes: group (type / sprint) → module / day → bucket (topic / '_units') → units */
 type UnitBuckets = Record<string, ExtendedLearningUnit[]>;
 type ModuleMap = Record<string, UnitBuckets>;
@@ -106,7 +109,7 @@ type GroupMap = Record<string, ModuleMap>;
 
 const generateReferenceId = (
     title: string,
-    framework: 'qcto' | 'secam',
+    framework: Framework,
     existingContainers: EnrichedContentContainer[] = []
 ): string => {
     const year = new Date().getFullYear();
@@ -153,45 +156,63 @@ const staffHasContentAccess = (member: any): boolean => {
     return false;
 };
 
+/** Single source of truth for which library tab(s) a package belongs to. */
+const getScopeFlags = (
+    c: EnrichedContentContainer,
+    uid: string,
+    isSuperOrAdmin: boolean,
+    altIds: string[] = []
+) => {
+    const ownerCandidates = new Set([uid, ...altIds].filter(Boolean));
+    const isLegacyUnowned = !c.createdBy;
+    const isDirectCreator = Boolean(c.createdBy && ownerCandidates.has(c.createdBy));
+    const isOwner = isDirectCreator || isSuperOrAdmin;
+    const isSharedWithMe = Boolean(
+        uid &&
+        !isDirectCreator &&
+        Array.isArray(c.collaboratorIds) &&
+        c.collaboratorIds.some((id) => ownerCandidates.has(id)) &&
+        c.collaborators?.[uid]?.status !== 'pending_approval'
+    );
+    const isOrg = c.visibility === 'org' || !c.visibility || isLegacyUnowned;
+    return { isOwner, isSharedWithMe, isOrg };
+};
+
 const naturalCompare = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 const byOrder = (a: ExtendedLearningUnit, b: ExtendedLearningUnit) => (Number(a.orderIndex) || 0) - (Number(b.orderIndex) || 0);
 const initialsOf = (name: string) =>
     name.split(/\s+/).filter(Boolean).slice(0, 2).map(s => s[0]?.toUpperCase() || '').join('') || '?';
 
 /* ============================================================
-   SMALL UI PIECES
+   SMALL UI PIECES  (class names map 1:1 to ContentAuthoring.theme.css)
    ============================================================ */
 
 const Skel: React.FC<{ w?: number | string; h?: number | string; dark?: boolean; style?: React.CSSProperties }> = ({ w = '100%', h = 12, dark, style }) => (
     <div className={dark ? 'skeleton-box-dark' : 'skeleton-box'} style={{ width: w, height: h, ...style }} />
 );
 
-const Kpi: React.FC<{
+const Stat: React.FC<{
     icon: React.ReactNode;
     label: string;
     value: React.ReactNode;
     hint: string;
-    tone?: 'blue' | 'green' | 'dark' | 'amber';
     loading?: boolean;
     active?: boolean;
     onClick?: () => void;
-}> = ({ icon, label, value, hint, tone = 'blue', loading, active, onClick }) => {
+}> = ({ icon, label, value, hint, loading, active, onClick }) => {
     const Tag: any = onClick ? 'button' : 'div';
     return (
         <Tag
             type={onClick ? 'button' : undefined}
             onClick={onClick}
-            className={`ca-kpi ${tone !== 'blue' ? `ca-kpi--${tone}` : ''} ${active ? 'is-active' : ''}`}
+            className={`ca-stat ${onClick ? 'is-link' : ''} ${active ? 'is-active' : ''}`}
+            aria-pressed={onClick ? !!active : undefined}
         >
-            <span className="ca-kpi__icon">{icon}</span>
-            <span style={{ minWidth: 0, flex: 1 }}>
-                <span className="ca-kpi__label" style={{ display: 'block' }}>{label}</span>
-                {loading ? (
-                    <Skel w={56} h={24} style={{ margin: '4px 0' }} />
-                ) : (
-                    <span className="ca-kpi__value" style={{ display: 'block' }}>{value}</span>
-                )}
-                <span className="ca-kpi__hint">{hint}</span>
+            <span className="ca-stat__icon">{icon}</span>
+            <span className="ca-stat__body">
+                <span className="ca-stat__label">{label}</span>
+                {loading ? <Skel w={52} h={24} style={{ margin: '4px 0' }} /> : <span className="ca-stat__value">{value}</span>}
+                <span className="ca-stat__hint">{hint}</span>
             </span>
         </Tag>
     );
@@ -230,9 +251,9 @@ const UnitRow: React.FC<{
     onAnalytics: (u: ExtendedLearningUnit) => void;
     onDelete: (id: string) => void;
 }> = ({ unit, depth, topicLabel, canEdit, isDeleting, onAnalytics, onDelete }) => (
-    <tr className={`ca-unit ${isDeleting ? 'is-leaving' : 'is-entering'}`}>
-        <td style={{ paddingLeft: 20 + depth * 24 }}><span className="ca-order">#{unit.orderIndex}</span></td>
-        <td>
+    <div role="row" className={`ca-row ca-unit ${isDeleting ? 'is-leaving' : 'is-entering'}`}>
+        <div role="cell" className="ca-cell" style={{ paddingLeft: 24 + depth * 24 }}><span className="ca-order">#{unit.orderIndex}</span></div>
+        <div role="cell" className="ca-cell">
             <div className="ca-unit__title">
                 <strong>{unit.title}</strong>
                 <span className="ca-unit__meta">
@@ -240,27 +261,36 @@ const UnitRow: React.FC<{
                     {unit.isRequired && <em className="ca-req">• Mandatory</em>}
                 </span>
             </div>
-        </td>
-        <td><span className="ca-unit__topic">{topicLabel}</span></td>
-        <td><FormatChip type={unit.unitType as string} /></td>
-        <td><CheckBadges unit={unit} /></td>
-        <td className="ca-actions-cell">
+        </div>
+        <div role="cell" className="ca-cell"><span className="ca-unit__topic">{topicLabel}</span></div>
+        <div role="cell" className="ca-cell"><FormatChip type={unit.unitType as string} /></div>
+        <div role="cell" className="ca-cell"><CheckBadges unit={unit} /></div>
+        <div role="cell" className="ca-cell ca-actions-cell">
             <div style={{ display: 'inline-flex', gap: 6 }}>
-                <button type="button" className="lfm-btn lfm-btn--ghost" title="Inspect unit submissions and completion stats."
-                    onClick={(e) => { e.stopPropagation(); onAnalytics(unit); }}>
-                    <BarChart3 size={12} /> Analytics
+                <button
+                    type="button"
+                    className="ca-iconact"
+                    aria-label={`Analytics for ${unit.title}`}
+                    onClick={(e) => { e.stopPropagation(); onAnalytics(unit); }}
+                >
+                    <BarChart3 size={14} />
                 </button>
                 {canEdit && (
-                    <button type="button" className="ca-btn-danger" title="Delete this single lesson unit." onClick={() => onDelete(unit.id)}>
-                        <Trash2 size={12} />
+                    <button
+                        type="button"
+                        className="ca-iconact ca-iconact--danger"
+                        aria-label={`Delete ${unit.title}`}
+                        onClick={() => onDelete(unit.id)}
+                    >
+                        <Trash2 size={14} />
                     </button>
                 )}
             </div>
-        </td>
-    </tr>
+        </div>
+    </div>
 );
 
-const GroupRow: React.FC<{
+const GroupSection: React.FC<{
     level: 1 | 2 | 3;
     tone?: 'knowledge' | 'practical' | 'workplace' | 'sprint' | 'neutral';
     icon: React.ReactNode;
@@ -269,9 +299,21 @@ const GroupRow: React.FC<{
     expanded: boolean;
     onToggle: () => void;
     actions?: React.ReactNode;
-}> = ({ level, tone = 'neutral', icon, label, chips, expanded, onToggle, actions }) => (
-    <tr className={`ca-group ca-group--l${level} ca-group--${tone}`} onClick={onToggle} role="button" aria-expanded={expanded}>
-        <td colSpan={6}>
+    children?: React.ReactNode;
+}> = ({ level, tone = 'neutral', icon, label, chips, expanded, onToggle, actions, children }) => (
+    <div className="ca-grp" role="rowgroup">
+        <div
+            className={`ca-group ca-group--l${level} ca-group--${tone}`}
+            data-ca-level={level}
+            onClick={onToggle}
+            onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle(); }
+            }}
+            role="button"
+            tabIndex={0}
+            aria-expanded={expanded}
+        >
             <div className="ca-group__inner">
                 <span className="ca-group__left">
                     <ChevronDown size={level === 1 ? 17 : 15} className={`ca-chev ${expanded ? 'is-open' : ''}`} />
@@ -281,8 +323,9 @@ const GroupRow: React.FC<{
                 </span>
                 {actions && <span className="ca-group__actions" onClick={e => e.stopPropagation()}>{actions}</span>}
             </div>
-        </td>
-    </tr>
+        </div>
+        {expanded && children}
+    </div>
 );
 
 const EmptyState: React.FC<{ icon: React.ReactNode; title: string; text?: string; actions?: React.ReactNode }> = ({ icon, title, text, actions }) => (
@@ -322,8 +365,8 @@ export const ContentAuthoring: React.FC = () => {
     const [searchTerm, setSearchTerm] = useState('');
 
     const [deletingUnitIds, setDeletingUnitIds] = useState<Set<string>>(new Set());
-    const [activeFramework, setActiveFramework] = useState<'qcto' | 'secam'>('secam');
-    const [packageScope, setPackageScope] = useState<'mine' | 'shared' | 'org'>('mine');
+    const [activeFramework, setActiveFramework] = useState<Framework>('secam');
+    const [packageScope, setPackageScope] = useState<PackageScope>('mine');
 
     const [showShareModal, setShowShareModal] = useState(false);
     const [shareSearch, setShareSearch] = useState('');
@@ -340,7 +383,7 @@ export const ContentAuthoring: React.FC = () => {
     const [rootTitle, setRootTitle] = useState('');
     const [rootRefId, setRootRefId] = useState('');
     const [isRefIdManuallyEdited, setIsRefIdManuallyEdited] = useState(false);
-    const [rootFramework, setRootFramework] = useState<'qcto' | 'secam'>('secam');
+    const [rootFramework, setRootFramework] = useState<Framework>('secam');
     const [rootTemplateId, setRootTemplateId] = useState('');
 
     const [showBuilder, setShowBuilder] = useState(false);
@@ -365,8 +408,8 @@ export const ContentAuthoring: React.FC = () => {
     /* ── URL sync (restore on mount) ── */
     useEffect(() => {
         const searchParams = new URLSearchParams(window.location.search);
-        const fwParam = searchParams.get('framework') as 'qcto' | 'secam' | null;
-        const scopeParam = searchParams.get('scope') as 'mine' | 'shared' | 'org' | null;
+        const fwParam = searchParams.get('framework') as Framework | null;
+        const scopeParam = searchParams.get('scope') as PackageScope | null;
         const containerParam = searchParams.get('containerId');
         const modalParam = searchParams.get('modal');
 
@@ -421,7 +464,7 @@ export const ContentAuthoring: React.FC = () => {
             setContainers(fetched);
             setLoadingContainers(false);
         }, (err) => {
-            console.error("Firestore content_containers error:", err);
+            console.error('Firestore content_containers error:', err);
             setLoadingContainers(false);
         });
         return () => unsub();
@@ -431,6 +474,22 @@ export const ContentAuthoring: React.FC = () => {
         return containers.filter(c => (c.framework || '').toLowerCase() === activeFramework.toLowerCase());
     }, [containers, activeFramework]);
 
+    const userAltIds = useMemo(() => {
+        const ids: string[] = [];
+        if (user?.uid) ids.push(user.uid);
+        if (user?.id) ids.push(user.id);
+        if (user?.email) ids.push(user.email);
+        const matchingStaff = staff.find(
+            (s: any) =>
+                s.authUid === user?.uid ||
+                s.id === user?.uid ||
+                (s.email && user?.email && s.email.toLowerCase() === user.email.toLowerCase())
+        );
+        if (matchingStaff?.id) ids.push(matchingStaff.id);
+        if (matchingStaff?.authUid) ids.push(matchingStaff.authUid);
+        return Array.from(new Set(ids));
+    }, [user?.uid, user?.id, user?.email, staff]);
+
     const scopeCounts = useMemo(() => {
         const uid = user?.uid || '';
         let mine = 0;
@@ -438,79 +497,60 @@ export const ContentAuthoring: React.FC = () => {
         let org = 0;
 
         frameworkContainers.forEach(c => {
-            const isLegacyUnowned = !c.createdBy;
-            const isOwner = Boolean(uid && c.createdBy === uid) || (isLegacyUnowned && isSuperOrAdmin);
-            const isSharedWithMe = Boolean(
-                uid &&
-                c.createdBy !== uid &&
-                Array.isArray(c.collaboratorIds) &&
-                c.collaboratorIds.includes(uid) &&
-                c.collaborators?.[uid]?.status !== 'pending_approval'
-            );
-            const isOrg = c.visibility === 'org' || isLegacyUnowned;
-
-            if (isOwner) mine++;
-            if (isSharedWithMe) shared++;
-            if (isOrg) org++;
+            const f = getScopeFlags(c, uid, isSuperOrAdmin, userAltIds);
+            if (f.isOwner) mine++;
+            if (f.isSharedWithMe) shared++;
+            if (f.isOrg) org++;
         });
 
         return { mine, shared, org };
-    }, [frameworkContainers, user?.uid, isSuperOrAdmin]);
+    }, [frameworkContainers, user?.uid, isSuperOrAdmin, userAltIds]);
 
     const filteredContainers = useMemo(() => {
         const uid = user?.uid || '';
         return frameworkContainers.filter(c => {
-            const isLegacyUnowned = !c.createdBy;
-            const isOwner = Boolean(uid && c.createdBy === uid) || (isLegacyUnowned && isSuperOrAdmin);
-            const isSharedWithMe = Boolean(
-                uid &&
-                c.createdBy !== uid &&
-                Array.isArray(c.collaboratorIds) &&
-                c.collaboratorIds.includes(uid) &&
-                c.collaborators?.[uid]?.status !== 'pending_approval'
-            );
-            const isOrg = c.visibility === 'org' || isLegacyUnowned;
-
-            if (packageScope === 'mine') return isOwner;
-            if (packageScope === 'shared') return isSharedWithMe;
-            return isOrg;
+            const f = getScopeFlags(c, uid, isSuperOrAdmin, userAltIds);
+            if (packageScope === 'mine') return f.isOwner;
+            if (packageScope === 'shared') return f.isSharedWithMe;
+            return f.isOrg;
         });
-    }, [frameworkContainers, packageScope, user?.uid, isSuperOrAdmin]);
+    }, [frameworkContainers, packageScope, user?.uid, isSuperOrAdmin, userAltIds]);
+
+    const scopeNoun = packageScope === 'mine' ? 'My' : packageScope === 'shared' ? 'Shared' : 'Org Catalog';
 
     const activeContainer = useMemo<EnrichedContentContainer | null>(() => {
         if (selectedContainerId === 'all') {
             if (filteredContainers.length === 0) return null;
-            const scopeLabel = packageScope === 'mine' ? 'My' : packageScope === 'shared' ? 'Shared' : 'Org Catalog';
             return {
                 id: 'all',
-                title: `${scopeLabel} ${activeFramework.toUpperCase()} Content Packages`,
+                title: `${scopeNoun} ${activeFramework.toUpperCase()} Content Packages`,
                 referenceId: 'GLOBAL-FRAMEWORK-VIEW',
                 framework: activeFramework,
                 createdAt: ''
             } as EnrichedContentContainer;
         }
         return filteredContainers.find(c => c.id === selectedContainerId) || filteredContainers[0] || null;
-    }, [filteredContainers, selectedContainerId, activeFramework, packageScope]);
+    }, [filteredContainers, selectedContainerId, activeFramework, scopeNoun]);
 
     const canEditActiveContainer = useMemo(() => {
         if (!activeContainer || activeContainer.id === 'all') return false;
         if (isSuperOrAdmin) return true;
         const uid = user?.uid || '';
         if (!uid) return false;
-        if (activeContainer.createdBy === uid) return true;
+        if (activeContainer.createdBy && userAltIds.includes(activeContainer.createdBy)) return true;
         const collab = activeContainer.collaborators?.[uid];
         return (collab?.role === 'editor' || collab?.role === 'co_author') && collab?.status !== 'pending_approval';
-    }, [activeContainer, isSuperOrAdmin, user?.uid]);
+    }, [activeContainer, isSuperOrAdmin, user?.uid, userAltIds]);
 
     const isOwnerOrAdmin = useMemo(() => {
         if (!activeContainer || activeContainer.id === 'all') return false;
         if (isSuperOrAdmin) return true;
         const uid = user?.uid || '';
         if (!uid) return false;
-        if (activeContainer.createdBy === uid) return true;
+        if (activeContainer.createdBy && userAltIds.includes(activeContainer.createdBy)) return true;
         const collab = activeContainer.collaborators?.[uid];
         return collab?.role === 'co_author' && collab?.status !== 'pending_approval';
-    }, [activeContainer, isSuperOrAdmin, user?.uid]);
+    }, [activeContainer, isSuperOrAdmin, user?.uid, userAltIds]);
 
     /* ── auto-accept invite on open ── */
     useEffect(() => {
@@ -531,15 +571,14 @@ export const ContentAuthoring: React.FC = () => {
         return programmes.find((t: ProgrammeTemplate) => t.id === activeContainer.programmeTemplateId) || null;
     }, [activeFramework, activeContainer, programmes]);
 
-    /* ── units (per framework, filtered in memory) ── */
+    /* ── units (scoped by selected package when possible; framework fallback for 'all') ── */
     useEffect(() => {
         let isMounted = true;
         setLoadingUnits(true);
 
-        const q = query(
-            collection(db, 'learning_units'),
-            where('framework', '==', activeFramework)
-        );
+        const q = selectedContainerId !== 'all'
+            ? query(collection(db, 'learning_units'), where('containerId', '==', selectedContainerId))
+            : query(collection(db, 'learning_units'), where('framework', '==', activeFramework));
 
         const unsub = onSnapshot(q, (snap) => {
             if (!isMounted) return;
@@ -563,7 +602,7 @@ export const ContentAuthoring: React.FC = () => {
             setLoadingUnits(false);
         }, (err) => {
             if (!isMounted) return;
-            console.error("Firestore learning_units error:", err);
+            console.error('Firestore learning_units error:', err);
             setLoadingUnits(false);
         });
 
@@ -571,14 +610,14 @@ export const ContentAuthoring: React.FC = () => {
             isMounted = false;
             unsub();
         };
-    }, [activeFramework]);
+    }, [activeFramework, selectedContainerId]);
 
-    const handleFrameworkChange = (framework: 'qcto' | 'secam') => {
+    const handleFrameworkChange = (framework: Framework) => {
         setActiveFramework(framework);
         setSelectedContainerId('all');
     };
 
-    const handleScopeChange = (scope: 'mine' | 'shared' | 'org') => {
+    const handleScopeChange = (scope: PackageScope) => {
         setPackageScope(scope);
         setSelectedContainerId('all');
     };
@@ -596,7 +635,7 @@ export const ContentAuthoring: React.FC = () => {
         e.preventDefault();
         const finalRefId = rootRefId.trim() || generateReferenceId(rootTitle, rootFramework, containers);
         if (!rootTitle.trim() || !finalRefId) {
-            toast.warning("Root Container Name and Reference ID are required.");
+            toast.warning('Root Container Name and Reference ID are required.');
             return;
         }
 
@@ -625,8 +664,8 @@ export const ContentAuthoring: React.FC = () => {
             setSelectedContainerId(newRef.id);
             toast.success(`Root Content "${rootTitle}" created in My Packages!`);
         } catch (err) {
-            console.error("Error creating root container:", err);
-            toast.error("Failed to create root content container.");
+            console.error('Error creating root container:', err);
+            toast.error('Failed to create root content container.');
         } finally {
             setShowRootModal(false);
             setRootTitle('');
@@ -884,16 +923,29 @@ export const ContentAuthoring: React.FC = () => {
         }
     };
 
-    const handleDeleteUnit = (unitId: string) => {
-        if (!canEditActiveContainer) {
+    /* ── deletes (all routed through StatusModal confirmation) ── */
+    const canUserEditPkg = useCallback((pkg?: EnrichedContentContainer | null) => {
+        if (!pkg || pkg.id === 'all') return false;
+        if (isSuperOrAdmin) return true;
+        const uid = user?.uid || '';
+        if (!uid) return false;
+        if (pkg.createdBy && userAltIds.includes(pkg.createdBy)) return true;
+        const collab = pkg.collaborators?.[uid];
+        return (collab?.role === 'editor' || collab?.role === 'co_author') && collab?.status !== 'pending_approval';
+    }, [isSuperOrAdmin, user?.uid, userAltIds]);
+
+    const handleDeleteUnit = (unitId: string, pkg?: EnrichedContentContainer) => {
+        const targetPkg = pkg || containers.find(c => c.id === units.find(u => u.id === unitId)?.containerId);
+        if (!canUserEditPkg(targetPkg)) {
             toast.warning('View-only package. Duplicate it to My Packages to edit or delete units.');
             return;
         }
+        const unitDoc = units.find(u => u.id === unitId);
         setStatusModal({
             isOpen: true,
             type: 'warning',
             title: 'Delete Learning Unit',
-            message: 'Are you sure you want to delete this learning unit? This action cannot be undone.',
+            message: `Are you sure you want to delete "${unitDoc?.title || 'this learning unit'}"? This action cannot be undone.`,
             confirmText: 'Yes, Delete',
             cancelText: 'Cancel',
             onConfirm: () => {
@@ -904,9 +956,9 @@ export const ContentAuthoring: React.FC = () => {
                     try {
                         await deleteLearningUnit(unitId);
                         setUnits(prev => prev.filter(u => u.id !== unitId));
-                        toast.success("Learning unit deleted.");
+                        toast.success('Learning unit deleted.');
                     } catch (err) {
-                        toast.error("Failed to delete unit.");
+                        toast.error('Failed to delete unit.');
                     } finally {
                         setDeletingUnitIds(prev => {
                             const next = new Set(prev);
@@ -919,8 +971,9 @@ export const ContentAuthoring: React.FC = () => {
         });
     };
 
-    const handleDeleteSprintGroup = (sprintName: string) => {
-        if (!canEditActiveContainer) {
+    const handleDeleteSprintGroup = (pkgId: string, sprintName: string) => {
+        const targetPkg = containers.find(c => c.id === pkgId);
+        if (!canUserEditPkg(targetPkg)) {
             toast.warning('View-only package. Duplicate it to My Packages to edit or delete sprints.');
             return;
         }
@@ -933,9 +986,7 @@ export const ContentAuthoring: React.FC = () => {
             cancelText: 'Cancel',
             onConfirm: () => {
                 setStatusModal(prev => ({ ...prev, isOpen: false }));
-                const unitsToDelete = units.filter(u =>
-                    (selectedContainerId === 'all' || u.containerId === selectedContainerId) && u.sprintTitle === sprintName
-                );
+                const unitsToDelete = units.filter(u => u.containerId === pkgId && u.sprintTitle === sprintName);
 
                 setDeletingUnitIds(prev => {
                     const next = new Set(prev);
@@ -949,12 +1000,12 @@ export const ContentAuthoring: React.FC = () => {
                             await deleteLearningUnit(u.id);
                         }
 
-                        if (activeContainer?.id && activeContainer.id !== 'all') {
-                            const currentMeta = activeContainer.checkpointMetadata || {};
+                        if (targetPkg) {
+                            const currentMeta = targetPkg.checkpointMetadata || {};
                             const currentSecamStructure = currentMeta.secamStructure || [];
                             const updatedSecamStructure = currentSecamStructure.filter(s => s.title !== sprintName);
 
-                            const containerRef = doc(db, 'content_containers', activeContainer.id);
+                            const containerRef = doc(db, 'content_containers', pkgId);
                             await updateDoc(containerRef, {
                                 'checkpointMetadata.secamStructure': updatedSecamStructure,
                                 updatedAt: serverTimestamp()
@@ -966,7 +1017,7 @@ export const ContentAuthoring: React.FC = () => {
                         setUnits(prev => prev.filter(u => !unitsToDelete.some(del => del.id === u.id)));
                         toast.success(`Deleted "${sprintName}" and all its lessons.`);
                     } catch (err) {
-                        console.error("Error deleting sprint group:", err);
+                        console.error('Error deleting sprint group:', err);
                         toast.error(`Failed to delete "${sprintName}".`);
                     } finally {
                         setDeletingUnitIds(prev => {
@@ -980,8 +1031,9 @@ export const ContentAuthoring: React.FC = () => {
         });
     };
 
-    const handleDeleteModuleGroup = (moduleCode: string) => {
-        if (!canEditActiveContainer) {
+    const handleDeleteModuleGroup = (pkgId: string, moduleCode: string) => {
+        const targetPkg = containers.find(c => c.id === pkgId);
+        if (!canUserEditPkg(targetPkg)) {
             toast.warning('View-only package. Duplicate it to My Packages to edit or delete modules.');
             return;
         }
@@ -994,9 +1046,7 @@ export const ContentAuthoring: React.FC = () => {
             cancelText: 'Cancel',
             onConfirm: () => {
                 setStatusModal(prev => ({ ...prev, isOpen: false }));
-                const unitsToDelete = units.filter(u =>
-                    (selectedContainerId === 'all' || u.containerId === selectedContainerId) && u.moduleCode === moduleCode
-                );
+                const unitsToDelete = units.filter(u => u.containerId === pkgId && u.moduleCode === moduleCode);
 
                 setDeletingUnitIds(prev => {
                     const next = new Set(prev);
@@ -1012,7 +1062,7 @@ export const ContentAuthoring: React.FC = () => {
                         setUnits(prev => prev.filter(u => !unitsToDelete.some(del => del.id === u.id)));
                         toast.success(`Deleted module "${moduleCode}" and its lessons.`);
                     } catch (err) {
-                        console.error("Error deleting module group:", err);
+                        console.error('Error deleting module group:', err);
                         toast.error(`Failed to delete module "${moduleCode}".`);
                     } finally {
                         setDeletingUnitIds(prev => {
@@ -1026,12 +1076,57 @@ export const ContentAuthoring: React.FC = () => {
         });
     };
 
-    const makeToggler = (setter: React.Dispatch<React.SetStateAction<Set<string>>>) => (key: string) =>
+    const handleDeletePackage = (pkg: EnrichedContentContainer) => {
+        const uid = user?.uid || '';
+        const pkgCollab = uid ? pkg.collaborators?.[uid] : undefined;
+        const isAllowedToDeletePkg = Boolean(
+            isSuperOrAdmin ||
+            (pkg.createdBy && userAltIds.includes(pkg.createdBy)) ||
+            (pkgCollab?.role === 'co_author' && pkgCollab?.status !== 'pending_approval')
+        );
+
+        if (!isAllowedToDeletePkg) {
+            toast.warning('Only the package owner or an administrator can delete this content package.');
+            return;
+        }
+
+        const pkgUnits = units.filter(u => u.containerId === pkg.id);
+        setStatusModal({
+            isOpen: true,
+            type: 'warning',
+            title: `Delete Content Package`,
+            message: `Are you sure you want to permanently delete "${pkg.title}"${pkgUnits.length > 0 ? ` and all ${pkgUnits.length} of its learning units` : ''}? This action cannot be undone.`,
+            confirmText: 'Yes, Delete Package',
+            cancelText: 'Cancel',
+            onConfirm: async () => {
+                setStatusModal(prev => ({ ...prev, isOpen: false }));
+                try {
+                    for (const u of pkgUnits) {
+                        await deleteLearningUnit(u.id);
+                    }
+                    await deleteDoc(doc(db, 'content_containers', pkg.id));
+                    setUnits(prev => prev.filter(u => u.containerId !== pkg.id));
+                    if (selectedContainerId === pkg.id) {
+                        setSelectedContainerId('all');
+                    }
+                    toast.success(`Deleted "${pkg.title}".`);
+                } catch (err) {
+                    console.error('Error deleting package:', err);
+                    toast.error(`Failed to delete "${pkg.title}".`);
+                }
+            }
+        });
+    };
+
+    /* ── collapse togglers ── */
+    const makeToggler = (setter: React.Dispatch<React.SetStateAction<Set<string>>>) => (key: string) => {
+        userTouchedCollapseRef.current = true;
         setter(prev => {
             const next = new Set(prev);
             if (next.has(key)) next.delete(key); else next.add(key);
             return next;
         });
+    };
     const toggleType = useCallback(makeToggler(setCollapsedTypes), []);
     const toggleModule = useCallback(makeToggler(setCollapsedModules), []);
     const toggleTopic = useCallback(makeToggler(setCollapsedTopics), []);
@@ -1132,22 +1227,176 @@ export const ContentAuthoring: React.FC = () => {
     }, [staff, shareSearch, activeContainer?.createdBy, user?.uid, user?.email]);
 
     const isLoading = loadingContainers || loadingUnits;
-    const scopeNoun = packageScope === 'mine' ? 'My' : packageScope === 'shared' ? 'Shared' : 'Org Catalog';
 
-    if ((showPackageAnalytics || analyticsUnit) && activeContainer) {
+    /* ── scroll + collapse behaviour ────────────────────────── */
+    const COLLAPSE_AUTO_THRESHOLD = 30;
+    const collapseStorageKey = `ca:collapse:v1:${user?.uid || 'anon'}`;
+    const cardRef = useRef<HTMLElement>(null);
+    const [collapseHydrated, setCollapseHydrated] = useState(false);
+    const hasSavedCollapseRef = useRef(false);
+    const userTouchedCollapseRef = useRef(false);
+    const autoCollapsedViewsRef = useRef<Set<string>>(new Set());
+
+    const getTopLevelKeys = (keepFirstOpen: boolean): string[] => {
+        const keys: string[] = [];
+        Object.entries(contentTree).forEach(([pkgId, { subMap }]) => {
+            const groups = Object.keys(subMap);
+            if (activeFramework === 'secam') groups.sort(naturalCompare);
+            groups.slice(keepFirstOpen ? 1 : 0).forEach(g => keys.push(`${pkgId}::${g}`));
+        });
+        return keys;
+    };
+
+    const collapseTopLevel = (keys: string[]) => {
+        const setter = activeFramework === 'qcto' ? setCollapsedTypes : setCollapsedModules;
+        setter(prev => {
+            const next = new Set(prev);
+            keys.forEach(k => next.add(k));
+            return next;
+        });
+    };
+
+    const handleCollapseAll = () => {
+        userTouchedCollapseRef.current = true;
+        collapseTopLevel(getTopLevelKeys(false));
+    };
+
+    const handleExpandAll = () => {
+        userTouchedCollapseRef.current = true;
+        setCollapsedTypes(new Set());
+        setCollapsedModules(new Set());
+        setCollapsedTopics(new Set());
+    };
+
+    /* hydrate remembered collapse state */
+    useEffect(() => {
+        setCollapseHydrated(false);
+        hasSavedCollapseRef.current = false;
+        try {
+            const raw = window.localStorage.getItem(collapseStorageKey);
+            if (raw) {
+                const saved = JSON.parse(raw);
+                setCollapsedTypes(new Set<string>(saved.types || []));
+                setCollapsedModules(new Set<string>(saved.modules || []));
+                setCollapsedTopics(new Set<string>(saved.topics || []));
+                hasSavedCollapseRef.current = true;
+            }
+        } catch { /* storage unavailable — fall back to defaults */ }
+        setCollapseHydrated(true);
+    }, [collapseStorageKey]);
+
+    /* remember collapse state — only after the user has actually changed something */
+    useEffect(() => {
+        if (!collapseHydrated || !userTouchedCollapseRef.current) return;
+        try {
+            window.localStorage.setItem(collapseStorageKey, JSON.stringify({
+                types: Array.from(collapsedTypes),
+                modules: Array.from(collapsedModules),
+                topics: Array.from(collapsedTopics),
+            }));
+            hasSavedCollapseRef.current = true;
+        } catch { /* ignore */ }
+    }, [collapseHydrated, collapseStorageKey, collapsedTypes, collapsedModules, collapsedTopics]);
+
+    /* large packages: start with everything but the first top-level group collapsed (once per view) */
+    useEffect(() => {
+        if (isLoading || !collapseHydrated || hasSavedCollapseRef.current) return;
+        if (!activeContainer || activeUnits.length <= COLLAPSE_AUTO_THRESHOLD) return;
+        const viewKey = `${activeFramework}:${packageScope}:${selectedContainerId}`;
+        if (autoCollapsedViewsRef.current.has(viewKey)) return;
+        autoCollapsedViewsRef.current.add(viewKey);
+        collapseTopLevel(getTopLevelKeys(true));
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isLoading, collapseHydrated, activeContainer, activeUnits.length, activeFramework, packageScope, selectedContainerId, contentTree]);
+
+    /* Measure sticky headers */
+    useLayoutEffect(() => {
+        const card = cardRef.current;
+        if (!card) return;
+        const height = (el: Element | null) => (el ? el.getBoundingClientRect().height : 0);
+        const measure = () => {
+            card.style.setProperty('--ca-filters-h', `${height(card.querySelector('.ca-card__filters'))}px`);
+            card.style.setProperty('--ca-head-h', `${height(card.querySelector('.ca-thead')) || 40}px`);
+            [0, 1, 2, 3].forEach(level => {
+                let tallest = 0;
+                card.querySelectorAll<HTMLElement>(`[data-ca-level="${level}"]`).forEach(el => {
+                    tallest = Math.max(tallest, height(el));
+                });
+                card.style.setProperty(`--ca-h${level}`, `${tallest}px`);
+            });
+        };
+        measure();
+        if (typeof ResizeObserver === 'undefined') return;
+        const ro = new ResizeObserver(measure);
+        ro.observe(card);
+        card.querySelectorAll('.ca-card__filters, .ca-thead, [data-ca-level]').forEach(el => ro.observe(el));
+        return () => ro.disconnect();
+    }, [contentTree, collapsedTypes, collapsedModules, collapsedTopics, isLoading, activeFramework, loadingContainers, activeContainer?.id]);
+
+    // Hydrate fallback draft run if browser refreshes with ?modal=launch
+    useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('modal') === 'launch' && !launchModalRun && activeContainer && activeContainer.id !== 'all') {
+            setLaunchModalRun({
+                id: '',
+                containerId: activeContainer.id,
+                name: activeContainer.title,
+                status: 'draft',
+                framework: activeFramework,
+            } as unknown as CohortRun);
+        }
+    }, [launchModalRun, activeContainer, activeFramework]);
+
+    const launchTargetUnits = useMemo(() => {
+        const targetCid = launchModalRun?.containerId || (activeContainer?.id !== 'all' ? activeContainer?.id : '');
+        if (targetCid) {
+            return units.filter(u => u.containerId === targetCid);
+        }
+        return activeUnits;
+    }, [launchModalRun?.containerId, activeContainer?.id, units, activeUnits]);
+
+    // Hydrate analyticsUnit from URL ?unitId=... on browser refresh
+    useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('modal') === 'analytics' && !analyticsUnit && units.length > 0) {
+            const urlUnitId = params.get('unitId');
+            const matched = urlUnitId ? units.find(u => u.id === urlUnitId) : units[0];
+            if (matched) setAnalyticsUnit(matched);
+        }
+    }, [units, analyticsUnit]);
+
+    const analyticsTargetContainer = useMemo(() => {
+        const targetCid = analyticsUnit?.containerId || (selectedContainerId !== 'all' ? selectedContainerId : '');
+        if (targetCid) {
+            return containers.find(c => c.id === targetCid) || activeContainer;
+        }
+        return activeContainer;
+    }, [analyticsUnit?.containerId, selectedContainerId, containers, activeContainer]);
+
+    const analyticsTargetUnits = useMemo(() => {
+        if (analyticsTargetContainer && analyticsTargetContainer.id !== 'all') {
+            return units.filter(u => u.containerId === analyticsTargetContainer.id);
+        }
+        return activeUnits;
+    }, [analyticsTargetContainer, units, activeUnits]);
+
+    if ((showPackageAnalytics || analyticsUnit) && analyticsTargetContainer) {
         return (
-            <CurriculumAnalyticsDashboard
-                container={activeContainer as ContentContainer}
-                units={activeUnits}
-                initialLesson={analyticsUnit}
-                initialCohortId={selectedAnalyticsCohortId}
-                onClose={() => {
-                    setShowPackageAnalytics(false);
-                    setAnalyticsUnit(null);
-                    setSelectedAnalyticsCohortId(null);
-                }}
-                onSelectLesson={(u) => setAnalyticsUnit(u)}
-            />
+            <>
+                <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
+                <CurriculumAnalyticsDashboard
+                    container={analyticsTargetContainer as ContentContainer}
+                    units={analyticsTargetUnits}
+                    initialLesson={analyticsUnit}
+                    initialCohortId={selectedAnalyticsCohortId}
+                    onClose={() => {
+                        setShowPackageAnalytics(false);
+                        setAnalyticsUnit(null);
+                        setSelectedAnalyticsCohortId(null);
+                    }}
+                    onSelectLesson={(u) => setAnalyticsUnit(u)}
+                />
+            </>
         );
     }
 
@@ -1159,11 +1408,11 @@ export const ContentAuthoring: React.FC = () => {
         <span className="ca-chip ca-chip--blue"><Clock size={11} /> {calculateTimeLabel(list)} • {list.length} {noun}</span>
     );
 
-    const deleteBtn = (label: string, title: string, onClick: () => void) => (
-        <button type="button" className="ca-btn-danger" title={title} onClick={onClick}><Trash2 size={12} /> {label}</button>
+    const deleteBtn = (label: string, onClick: () => void) => (
+        <button type="button" className="ca-btn-danger" onClick={onClick}><Trash2 size={12} /> {label}</button>
     );
 
-    const renderQcto = (pkgId: string, subMap: GroupMap) =>
+    const renderQcto = (pkgId: string, subMap: GroupMap, canEditPkg: boolean) =>
         Object.entries(subMap).map(([typeLabel, modulesMap]) => {
             const typeKey = `${pkgId}::${typeLabel}`;
             const typeOpen = !collapsedTypes.has(typeKey);
@@ -1172,12 +1421,10 @@ export const ContentAuthoring: React.FC = () => {
             const typeUnits = Object.values(modulesMap).flatMap(b => Object.values(b).flat());
 
             return (
-                <React.Fragment key={typeKey}>
-                    <GroupRow level={1} tone={tone} icon={typeIcon} label={typeLabel} expanded={typeOpen}
-                        onToggle={() => toggleType(typeKey)}
-                        chips={<span className="ca-chip ca-chip--ghost" style={{ background: 'rgba(255,255,255,0.7)', color: 'inherit' }}>{typeUnits.length} lessons</span>} />
-
-                    {typeOpen && Object.entries(modulesMap)
+                <GroupSection key={typeKey} level={1} tone={tone} icon={typeIcon} label={typeLabel} expanded={typeOpen}
+                    onToggle={() => toggleType(typeKey)}
+                    chips={<span className="ca-chip">{typeUnits.length} lessons</span>}>
+                    {Object.entries(modulesMap)
                         .sort(([a], [b]) => naturalCompare(a, b))
                         .map(([modName, topicsMap]) => {
                             const modKey = `${typeKey}::${modName}`;
@@ -1185,37 +1432,34 @@ export const ContentAuthoring: React.FC = () => {
                             const moduleUnits = Object.values(topicsMap).flat();
 
                             return (
-                                <React.Fragment key={modKey}>
-                                    <GroupRow level={2} icon={<FolderOpen size={15} />} label={modName} expanded={modOpen}
-                                        onToggle={() => toggleModule(modKey)} chips={timeChip(moduleUnits)}
-                                        actions={canEditActiveContainer ? deleteBtn('Delete Module', 'Delete this module group and all its units.', () => handleDeleteModuleGroup(modName)) : undefined} />
-
-                                    {modOpen && Object.entries(topicsMap)
+                                <GroupSection key={modKey} level={2} icon={<FolderOpen size={15} />} label={modName} expanded={modOpen}
+                                    onToggle={() => toggleModule(modKey)} chips={timeChip(moduleUnits)}
+                                    actions={canEditPkg ? deleteBtn('Delete Module', () => handleDeleteModuleGroup(pkgId, modName)) : undefined}>
+                                    {Object.entries(topicsMap)
                                         .sort(([a], [b]) => naturalCompare(a, b))
                                         .map(([topName, topicUnits]) => {
                                             const topKey = `${modKey}::${topName}`;
                                             const topOpen = !collapsedTopics.has(topKey);
                                             return (
-                                                <React.Fragment key={topKey}>
-                                                    <GroupRow level={3} icon={<Bookmark size={13} />} label={topName} expanded={topOpen}
-                                                        onToggle={() => toggleTopic(topKey)}
-                                                        chips={<span className="ca-chip">{topicUnits.length} lessons</span>} />
-                                                    {topOpen && topicUnits.slice().sort(byOrder).map(unit => (
+                                                <GroupSection key={topKey} level={3} icon={<Bookmark size={13} />} label={topName} expanded={topOpen}
+                                                    onToggle={() => toggleTopic(topKey)}
+                                                    chips={<span className="ca-chip">{topicUnits.length} lessons</span>}>
+                                                    {topicUnits.slice().sort(byOrder).map(unit => (
                                                         <UnitRow key={unit.id} unit={unit} depth={3} topicLabel={unit.topicId}
-                                                            canEdit={canEditActiveContainer} isDeleting={deletingUnitIds.has(unit.id)}
+                                                            canEdit={canEditPkg} isDeleting={deletingUnitIds.has(unit.id)}
                                                             onAnalytics={setAnalyticsUnit} onDelete={handleDeleteUnit} />
                                                     ))}
-                                                </React.Fragment>
+                                                </GroupSection>
                                             );
                                         })}
-                                </React.Fragment>
+                                </GroupSection>
                             );
                         })}
-                </React.Fragment>
+                </GroupSection>
             );
         });
 
-    const renderSecam = (pkgId: string, subMap: GroupMap) =>
+    const renderSecam = (pkgId: string, subMap: GroupMap, canEditPkg: boolean) =>
         Object.entries(subMap)
             .sort(([a], [b]) => naturalCompare(a, b))
             .map(([sprintName, daysMap]) => {
@@ -1224,88 +1468,81 @@ export const ContentAuthoring: React.FC = () => {
                 const sprintUnits = Object.values(daysMap).flatMap(b => b._units || []);
 
                 return (
-                    <React.Fragment key={sprintKey}>
-                        <GroupRow level={1} tone="sprint" icon={<Zap size={16} />} label={sprintName} expanded={sprintOpen}
-                            onToggle={() => toggleModule(sprintKey)} chips={timeChip(sprintUnits)}
-                            actions={canEditActiveContainer ? deleteBtn('Delete Sprint', 'Delete this entire sprint and all contained lessons.', () => handleDeleteSprintGroup(sprintName)) : undefined} />
-
-                        {sprintOpen && Object.entries(daysMap)
+                    <GroupSection key={sprintKey} level={1} tone="sprint" icon={<Zap size={16} />} label={sprintName} expanded={sprintOpen}
+                        onToggle={() => toggleModule(sprintKey)} chips={timeChip(sprintUnits)}
+                        actions={canEditPkg ? deleteBtn('Delete Sprint', () => handleDeleteSprintGroup(pkgId, sprintName)) : undefined}>
+                        {Object.entries(daysMap)
                             .sort(([a], [b]) => naturalCompare(a, b))
                             .map(([dayName, buckets]) => {
                                 const dayKey = `${sprintKey}::${dayName}`;
                                 const dayOpen = !collapsedTopics.has(dayKey);
                                 const dayUnits = buckets._units || [];
                                 return (
-                                    <React.Fragment key={dayKey}>
-                                        <GroupRow level={2} icon={<Bookmark size={14} />} label={dayName} expanded={dayOpen}
-                                            onToggle={() => toggleTopic(dayKey)} chips={timeChip(dayUnits)} />
-                                        {dayOpen && dayUnits.slice().sort(byOrder).map(unit => (
+                                    <GroupSection key={dayKey} level={2} icon={<Bookmark size={14} />} label={dayName} expanded={dayOpen}
+                                        onToggle={() => toggleTopic(dayKey)} chips={timeChip(dayUnits)}>
+                                        {dayUnits.slice().sort(byOrder).map(unit => (
                                             <UnitRow key={unit.id} unit={unit} depth={2} topicLabel={unit.dayOrLessonTitle}
-                                                canEdit={canEditActiveContainer} isDeleting={deletingUnitIds.has(unit.id)}
+                                                canEdit={canEditPkg} isDeleting={deletingUnitIds.has(unit.id)}
                                                 onAnalytics={setAnalyticsUnit} onDelete={handleDeleteUnit} />
                                         ))}
-                                    </React.Fragment>
+                                    </GroupSection>
                                 );
                             })}
-                    </React.Fragment>
+                    </GroupSection>
                 );
             });
 
     const renderTableBody = () => {
         if (isLoading) {
             return Array.from({ length: 7 }).map((_, i) => (
-                <tr key={i} className="ca-unit">
-                    <td style={{ paddingLeft: 24 }}><Skel w={34} h={20} /></td>
-                    <td><Skel w={`${55 + (i % 3) * 12}%`} h={14} /><Skel w="30%" h={9} style={{ marginTop: 6 }} /></td>
-                    <td><Skel w="70%" h={12} /></td>
-                    <td><Skel w={80} h={12} /></td>
-                    <td><Skel w={110} h={20} /></td>
-                    <td style={{ textAlign: 'right' }}><Skel w={90} h={26} style={{ marginLeft: 'auto' }} /></td>
-                </tr>
+                <div key={i} role="row" className="ca-row ca-unit">
+                    <div role="cell" className="ca-cell" style={{ paddingLeft: 24 }}><Skel w={34} h={20} /></div>
+                    <div role="cell" className="ca-cell"><Skel w={`${55 + (i % 3) * 12}%`} h={14} /><Skel w="30%" h={9} style={{ marginTop: 6 }} /></div>
+                    <div role="cell" className="ca-cell"><Skel w="70%" h={12} /></div>
+                    <div role="cell" className="ca-cell"><Skel w={80} h={12} /></div>
+                    <div role="cell" className="ca-cell"><Skel w={110} h={20} /></div>
+                    <div role="cell" className="ca-cell" style={{ textAlign: 'right' }}><Skel w={90} h={26} style={{ marginLeft: 'auto' }} /></div>
+                </div>
             ));
         }
 
         if (!activeContainer) {
             return (
-                <tr><td colSpan={6}>
-                    <EmptyState
-                        icon={<FolderPlus size={32} />}
-                        title={packageScope === 'mine'
-                            ? `No personal ${activeFramework.toUpperCase()} packages yet`
-                            : packageScope === 'shared'
-                                ? `No ${activeFramework.toUpperCase()} packages shared with you`
-                                : `No ${activeFramework.toUpperCase()} packages in the org catalog`}
-                        text={packageScope === 'mine' ? 'Create your first root package to start authoring learning units.' : 'Packages will appear here as soon as colleagues share or publish them.'}
-                        actions={packageScope === 'mine' ? (
-                            <button className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}>
-                                <FolderPlus size={14} /> Provision First {activeFramework.toUpperCase()} Package
-                            </button>
-                        ) : undefined}
-                    />
-                </td></tr>
+                <EmptyState
+                    icon={<FolderPlus size={32} />}
+                    title={packageScope === 'mine'
+                        ? `No personal ${activeFramework.toUpperCase()} packages yet`
+                        : packageScope === 'shared'
+                            ? `No ${activeFramework.toUpperCase()} packages shared with you`
+                            : `No ${activeFramework.toUpperCase()} packages in the org catalog`}
+                    text={packageScope === 'mine' ? 'Create your first root package to start authoring learning units.' : 'Packages will appear here as soon as colleagues share or publish them.'}
+                    actions={packageScope === 'mine' ? (
+                        <button type="button" className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}>
+                            <FolderPlus size={14} /> Create your first {activeFramework.toUpperCase()} package
+                        </button>
+                    ) : undefined}
+                />
             );
         }
 
         if (Object.keys(contentTree).length === 0 || activeUnits.length === 0) {
             return (
-                <tr><td colSpan={6}>
-                    <EmptyState
-                        icon={<BookOpen size={32} />}
-                        title={searchTerm.trim() ? 'No lessons match your search' : 'No learning units authored yet'}
-                        text={searchTerm.trim() ? `Nothing in "${activeContainer.title}" matches “${searchTerm.trim()}”.` : `"${activeContainer.title}" doesn't have any lessons yet.`}
-                        actions={
-                            <>
-                                {searchTerm.trim() && <button className="lfm-btn lfm-btn--ghost" onClick={() => setSearchTerm('')}><X size={14} /> Clear search</button>}
-                                {!searchTerm.trim() && activeContainer.id !== 'all' && canEditActiveContainer && (
-                                    <button className="lfm-btn lfm-btn--green" onClick={() => setShowBuilder(true)}><Layers size={14} /> Author Learning Units</button>
-                                )}
-                                {!searchTerm.trim() && activeContainer.id !== 'all' && isOwnerOrAdmin && (
-                                    <button className="lfm-btn lfm-btn--ghost" onClick={() => setShowShareModal(true)}><Share2 size={14} /> Share / Publish</button>
-                                )}
-                            </>
-                        }
-                    />
-                </td></tr>
+                <EmptyState
+                    icon={<BookOpen size={32} />}
+                    title={searchTerm.trim() ? 'No lessons match your search' : 'No learning units authored yet'}
+                    text={searchTerm.trim() ? `Nothing in "${activeContainer.title}" matches “${searchTerm.trim()}”.` : `"${activeContainer.title}" doesn't have any lessons yet.`}
+                    actions={
+                        <>
+                            {searchTerm.trim() && <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setSearchTerm('')}><X size={14} /> Clear search</button>}
+                            {!searchTerm.trim() && activeContainer.id !== 'all' && canEditActiveContainer && (
+                                <button type="button" className="lfm-btn lfm-btn--green" onClick={() => setShowBuilder(true)}><Layers size={14} /> Author Learning Units</button>
+                            )}
+                            {!searchTerm.trim() && activeContainer.id !== 'all' && isOwnerOrAdmin && (
+                                <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setShowShareModal(true)}><Share2 size={14} /> Share / Publish</button>
+                            )}
+                        </>
+                    }
+                />
             );
         }
 
@@ -1314,67 +1551,74 @@ export const ContentAuthoring: React.FC = () => {
             const pkgCollab = uid ? pkg.collaborators?.[uid] : undefined;
             const canEditPkg = Boolean(
                 isSuperOrAdmin ||
-                (uid && pkg.createdBy === uid) ||
+                (pkg.createdBy && userAltIds.includes(pkg.createdBy)) ||
                 ((pkgCollab?.role === 'editor' || pkgCollab?.role === 'co_author') && pkgCollab?.status !== 'pending_approval')
             );
             const isPkgOwnerOrAdmin = Boolean(
                 isSuperOrAdmin ||
-                (uid && pkg.createdBy === uid) ||
+                (pkg.createdBy && userAltIds.includes(pkg.createdBy)) ||
                 (pkgCollab?.role === 'co_author' && pkgCollab?.status !== 'pending_approval')
             );
             const pkgUnitCount = activeUnits.filter((u) => u.containerId === pkg.id).length;
             const select = () => setSelectedContainerId(pkg.id);
 
             return (
-                <React.Fragment key={pkgId}>
-                    <tr>
-                        <th colSpan={6} className="ca-pkg-cell">
-                            <div className="ca-pkg">
-                                <div className="ca-pkg__left">
-                                    <div className="ca-pkg__art">
-                                        <CourseIllustrationGraphic type={pkg.illustrationType || 'code'} themeColor={pkg.themeColor} framework={activeFramework} size={22} />
-                                    </div>
-                                    <div style={{ minWidth: 0 }}>
-                                        <span className="ca-pkg__title">{pkg.title}</span>
-                                        <span className="ca-pkg__ref">Ref ID: {pkg.referenceId}</span>
-                                        <div className="ca-pkg__tags">
-                                            <span className="ca-chip ca-chip--glass">{pkg.currentVersion || 'v1'} • {pkgUnitCount} units</span>
-                                            {!canEditPkg && <span className="ca-chip ca-chip--ghost"><Eye size={11} /> View only</span>}
-                                        </div>
-                                    </div>
+                <section key={pkgId} className="ca-grp ca-pkg-section" role="rowgroup">
+                    <div className="ca-pkg-cell" data-ca-level={0}>
+                        <div className="ca-pkg">
+                            <div className="ca-pkg__left">
+                                <div className="ca-pkg__art">
+                                    <CourseIllustrationGraphic type={pkg.illustrationType || 'code'} themeColor={pkg.themeColor} framework={activeFramework} size={20} />
                                 </div>
-
-                                <div className="ca-pkg__actions">
-                                    {canEditPkg ? (
-                                        <button type="button" className="lfm-btn lfm-btn--green" onClick={(e) => { e.stopPropagation(); select(); setShowBuilder(true); }}>
-                                            <Layers size={13} /> Edit Curriculum
-                                        </button>
-                                    ) : (
-                                        <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowBuilder(true); }}>
-                                            <Eye size={13} /> Inspect Curriculum
-                                        </button>
-                                    )}
-                                    {isPkgOwnerOrAdmin && (
-                                        <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowShareModal(true); }}>
-                                            <Share2 size={13} /> Share ({Object.keys(pkg.collaborators || {}).length})
-                                        </button>
-                                    )}
-                                    <button type="button" className="lfm-btn ca-btn-glass" disabled={isCloningPackage}
-                                        onClick={(e) => { e.stopPropagation(); select(); handleClonePackage(); }}>
-                                        <Copy size={13} /> {isCloningPackage ? 'Cloning…' : 'Duplicate'}
-                                    </button>
-                                    <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowRunsDrawer(true); }}>
-                                        <Calendar size={13} /> Timelines
-                                    </button>
-                                    <button type="button" className="lfm-btn lfm-btn--ghost" onClick={(e) => { e.stopPropagation(); select(); setShowPackageAnalytics(true); }}>
-                                        <BarChart3 size={13} /> Analytics
-                                    </button>
+                                <div style={{ minWidth: 0 }}>
+                                    <span className="ca-pkg__title">{pkg.title}</span>
+                                    <div className="ca-pkg__meta">
+                                        <span className="ca-pkg__ref">Ref ID: {pkg.referenceId}</span>
+                                        <span className="ca-chip ca-chip--glass">{pkg.currentVersion || 'v1'} • {pkgUnitCount} units</span>
+                                        {!canEditPkg && <span className="ca-chip ca-chip--ghost"><Eye size={11} /> View only</span>}
+                                    </div>
                                 </div>
                             </div>
-                        </th>
-                    </tr>
-                    {activeFramework === 'qcto' ? renderQcto(pkgId, subMap) : renderSecam(pkgId, subMap)}
-                </React.Fragment>
+
+                            <div className="ca-pkg__actions">
+                                {canEditPkg ? (
+                                    <button type="button" className="lfm-btn lfm-btn--green" onClick={(e) => { e.stopPropagation(); select(); setShowBuilder(true); }}>
+                                        <Layers size={13} /> Edit Curriculum
+                                    </button>
+                                ) : (
+                                    <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowBuilder(true); }}>
+                                        <Eye size={13} /> Inspect Curriculum
+                                    </button>
+                                )}
+                                {isPkgOwnerOrAdmin && (
+                                    <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowShareModal(true); }}>
+                                        <Share2 size={13} /> Share ({Object.keys(pkg.collaborators || {}).length})
+                                    </button>
+                                )}
+                                <button type="button" className="lfm-btn ca-btn-glass" disabled={isCloningPackage}
+                                    onClick={(e) => { e.stopPropagation(); select(); handleClonePackage(); }}>
+                                    <Copy size={13} /> {isCloningPackage ? 'Cloning…' : 'Duplicate'}
+                                </button>
+                                <button type="button" className="lfm-btn ca-btn-glass" onClick={(e) => { e.stopPropagation(); select(); setShowRunsDrawer(true); }}>
+                                    <Calendar size={13} /> Timelines
+                                </button>
+                                <button type="button" className="lfm-btn lfm-btn--ghost" onClick={(e) => { e.stopPropagation(); select(); setShowPackageAnalytics(true); }}>
+                                    <BarChart3 size={13} /> Analytics
+                                </button>
+                                {isPkgOwnerOrAdmin && (
+                                    <button
+                                        type="button"
+                                        className="ca-btn-danger"
+                                        onClick={(e) => { e.stopPropagation(); handleDeletePackage(pkg); }}
+                                    >
+                                        <Trash2 size={13} /> Delete
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                    {activeFramework === 'qcto' ? renderQcto(pkgId, subMap, canEditPkg) : renderSecam(pkgId, subMap, canEditPkg)}
+                </section>
             );
         });
     };
@@ -1391,7 +1635,9 @@ export const ContentAuthoring: React.FC = () => {
     const unitHours = Math.round(activeUnits.reduce((acc, u) => acc + (u.estimatedMinutes || 0), 0) / 60);
 
     return (
-        <div className="ca-page mlab-staff">
+        <div className="ca-page mlab-staff" style={{ padding: 0 }}>
+
+            <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
 
             {statusModal.isOpen && createPortal(
                 <StatusModal
@@ -1409,58 +1655,65 @@ export const ContentAuthoring: React.FC = () => {
                 document.body
             )}
 
-            {/* ── HERO ── */}
+            {/* ── LAYER 1 · HERO (title, actions, library tabs, framework) ── */}
             <header className="ca-hero">
-                <div className="ca-hero__left">
-                    <div className="ca-hero__icon"><PlayCircle size={26} /></div>
-                    <div>
-                        <h1 className="ca-hero__title">Content Authoring Studio</h1>
-                        <p className="ca-hero__sub">Build, share and launch curriculum packages for QCTO qualifications and SECAM bootcamps.</p>
+                <div className="ca-hero__top">
+                    <div className="ca-hero__left">
+                        <div className="ca-hero__icon"><PlayCircle size={28} /></div>
+                        <div>
+                            <span className="ca-hero__eyebrow">Curriculum · Admin</span>
+                            <h1 className="ca-hero__title">Content Authoring Studio</h1>
+                            <p className="ca-hero__sub">Build, share and launch curriculum packages for QCTO qualifications and SECAM bootcamps.</p>
+                        </div>
+                    </div>
+                    <div className="ca-hero__actions">
+                        <button type="button" className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}>
+                            <FolderPlus size={15} /> New Root Package
+                        </button>
                     </div>
                 </div>
-                <div className="ca-hero__actions">
-                    <button type="button" className="lfm-btn lfm-btn--green" onClick={handleOpenRootModal}
-                        title="Create a new root content container to group units and modules.">
-                        <FolderPlus size={15} /> New Root Package
-                    </button>
+
+                <div className="ca-hero__nav">
+                    <div className="ca-tabs" role="tablist" aria-label="Package library">
+                        {([
+                            { k: 'mine', label: 'My Packages', icon: <Lock size={13} />, n: scopeCounts.mine },
+                            { k: 'shared', label: 'Shared with me', icon: <Users size={13} />, n: scopeCounts.shared },
+                            { k: 'org', label: 'Org Catalog', icon: <Globe size={13} />, n: scopeCounts.org },
+                        ] as const).map(t => (
+                            <button key={t.k} type="button" role="tab" aria-selected={packageScope === t.k}
+                                className={`ca-tab ${packageScope === t.k ? 'is-active' : ''}`} onClick={() => handleScopeChange(t.k)}>
+                                {t.icon} {t.label} <span className="ca-tab__count">{loadingContainers ? '–' : t.n}</span>
+                            </button>
+                        ))}
+                    </div>
+
+                    <div className="ca-fw" role="tablist" aria-label="Framework">
+                        <button type="button" role="tab" aria-selected={activeFramework === 'qcto'}
+                            className={`ca-fw__btn ${activeFramework === 'qcto' ? 'is-active' : ''}`} onClick={() => handleFrameworkChange('qcto')}>
+                            <GraduationCap size={14} /> QCTO
+                        </button>
+                        <button type="button" role="tab" aria-selected={activeFramework === 'secam'}
+                            className={`ca-fw__btn ${activeFramework === 'secam' ? 'is-active' : ''}`} onClick={() => handleFrameworkChange('secam')}>
+                            <Zap size={14} /> SECAM
+                        </button>
+                    </div>
                 </div>
             </header>
 
-            {/* ── TOOLBAR ── */}
-            <section className="ca-toolbar">
-                <div className="ca-toolbar__row">
-                    <div className="ca-field">
-                        <label>Library</label>
-                        <div className="ca-seg" role="tablist" aria-label="Package scope">
-                            {([
-                                { k: 'mine', label: 'My Packages', icon: <Lock size={12} />, n: scopeCounts.mine },
-                                { k: 'shared', label: 'Shared', icon: <Users size={12} />, n: scopeCounts.shared },
-                                { k: 'org', label: 'Org Catalog', icon: <Globe size={12} />, n: scopeCounts.org },
-                            ] as const).map(t => (
-                                <button key={t.k} type="button" role="tab" aria-selected={packageScope === t.k}
-                                    className={`ca-seg__btn ${packageScope === t.k ? 'is-active' : ''}`} onClick={() => handleScopeChange(t.k)}>
-                                    {t.icon} {t.label} <span className="ca-seg__count">{loadingContainers ? '–' : t.n}</span>
-                                </button>
-                            ))}
-                        </div>
-                    </div>
+            {/* ── LAYER 2 · STAT BAND (overlaps the hero edge) ── */}
+            <section className="ca-stats" aria-label="Overview">
+                <Stat icon={<Package size={19} />} label="Root Packages" value={catalogStats.totalPackages} hint="Across all frameworks" loading={loadingContainers} />
+                <Stat icon={<Zap size={19} />} label="SECAM Bootcamps" value={catalogStats.secamPackages} hint="Agile sprint programmes"
+                    loading={loadingContainers} active={activeFramework === 'secam'} onClick={() => handleFrameworkChange('secam')} />
+                <Stat icon={<GraduationCap size={19} />} label="QCTO Qualifications" value={catalogStats.qctoPackages} hint="Structured SETA curricula"
+                    loading={loadingContainers} active={activeFramework === 'qcto'} onClick={() => handleFrameworkChange('qcto')} />
+                <Stat icon={<Layers size={19} />} label="Authored Units" value={catalogStats.totalUnitsCount} hint="In the current view" loading={isLoading} />
+                <Stat icon={<Clock size={19} />} label="Curriculum Hours" value={`${catalogStats.totalNotionalHours}h`} hint="Estimated learning content" loading={isLoading} />
+            </section>
 
-                    <div className="ca-field">
-                        <label>Framework</label>
-                        <div className="ca-seg" role="tablist" aria-label="Framework">
-                            <button type="button" role="tab" aria-selected={activeFramework === 'qcto'} title="Switch to QCTO occupational qualifications."
-                                className={`ca-seg__btn ${activeFramework === 'qcto' ? 'is-active' : ''}`} onClick={() => handleFrameworkChange('qcto')}>
-                                <GraduationCap size={14} /> QCTO Packages
-                            </button>
-                            <button type="button" role="tab" aria-selected={activeFramework === 'secam'} title="Switch to SECAM Agile bootcamp tracks."
-                                className={`ca-seg__btn ${activeFramework === 'secam' ? 'is-active' : ''}`} onClick={() => handleFrameworkChange('secam')}>
-                                <Zap size={14} /> SECAM Bootcamp
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
-                <div className="ca-toolbar__row" style={{ alignItems: 'flex-end' }}>
+            {/* ── LAYER 3 · MAIN CARD · filters → package details → results → table ── */}
+            <section ref={cardRef} className="ca-card">
+                <div className="ca-card__filters">
                     <div className="ca-field">
                         <label htmlFor="ca-package-select">Package</label>
                         <select id="ca-package-select" className="lfm-input lfm-select ca-select" value={selectedContainerId}
@@ -1473,7 +1726,7 @@ export const ContentAuthoring: React.FC = () => {
                         </select>
                     </div>
 
-                    <div className="ca-field" style={{ flex: 1, minWidth: 240 }}>
+                    <div className="ca-field" style={{ flex: 1, minWidth: 260 }}>
                         <label htmlFor="ca-search">Search lessons</label>
                         <div className="ca-search">
                             <Search size={15} className="ca-search__icon" />
@@ -1486,124 +1739,119 @@ export const ContentAuthoring: React.FC = () => {
                         </div>
                     </div>
                 </div>
-            </section>
 
-            {/* ── PACKAGE CONTEXT ── */}
-            {loadingContainers ? (
-                <div className="ca-context" aria-hidden>
-                    {[0, 1, 2, 3].map(i => (
-                        <div key={i} className="ca-context__item"><div style={{ flex: 1 }}><Skel w="50%" h={9} /><Skel w="80%" h={14} style={{ marginTop: 8 }} /></div></div>
-                    ))}
-                </div>
-            ) : showContext && (
-                <section className="ca-context">
-                    <div className="ca-context__item">
-                        <History size={16} className="ca-context__icon" />
-                        <div>
-                            <span className="ca-context__label">Version</span>
-                            <span className="ca-context__value">{activeContainer!.currentVersion || 'v1'}</span>
-                            {activeContainer!.lastVersionNote && <span className="ca-context__sub">{activeContainer!.lastVersionNote}</span>}
-                        </div>
+                {loadingContainers ? (
+                    <div className="ca-context" aria-hidden>
+                        {[0, 1, 2, 3].map(i => (
+                            <div key={i} className="ca-context__item"><div style={{ flex: 1 }}><Skel w="50%" h={9} /><Skel w="80%" h={14} style={{ marginTop: 8 }} /></div></div>
+                        ))}
                     </div>
-                    <div className="ca-context__item">
-                        <Award size={16} className="ca-context__icon" />
-                        <div>
-                            <span className="ca-context__label">Accreditation</span>
-                            <span className="ca-context__value">{accreditation}</span>
-                            <span className="ca-context__sub">
-                                {[activeContainer!.defaultAccreditation?.saqaId && `SAQA ${activeContainer!.defaultAccreditation.saqaId}`,
-                                activeContainer!.defaultAccreditation?.nqfLevel && `NQF ${activeContainer!.defaultAccreditation.nqfLevel}`].filter(Boolean).join(' • ') || 'No SAQA details'}
-                            </span>
-                        </div>
-                    </div>
-                    <div className="ca-context__item">
-                        <Clock size={16} className="ca-context__icon" />
-                        <div>
-                            <span className="ca-context__label">Workload</span>
-                            <span className="ca-context__value">
-                                {activeContainer!.courseworkHours && activeContainer!.courseworkHours > 0
-                                    ? `${activeContainer!.estimatedTotalHours || 0}h total`
-                                    : `${activeContainer!.estimatedTotalHours || unitHours} hours total`}
-                            </span>
-                            {activeContainer!.courseworkHours && activeContainer!.courseworkHours > 0 ? (
-                                <span className="ca-context__sub">{activeContainer!.contentHours || unitHours}h lessons + {activeContainer!.courseworkHours}h projects</span>
-                            ) : null}
-                        </div>
-                    </div>
-                    <div className="ca-context__item">
-                        <Calendar size={16} className="ca-context__icon" />
-                        <div>
-                            <span className="ca-context__label">Schedule</span>
-                            {tb?.isTimeBound ? (
-                                <>
-                                    <span className="ca-context__value">{tb.startDate || 'Start TBD'} → {tb.endDate || 'End TBD'}</span>
-                                    <span className="ca-context__sub">Default window</span>
-                                </>
-                            ) : (
-                                <span className="ca-context__value">Self-paced / flexible</span>
-                            )}
-                        </div>
-                    </div>
-                    {activeContainer!.createdByName && (
+                ) : showContext && (
+                    <div className="ca-context">
                         <div className="ca-context__item">
-                            <UserIcon size={16} className="ca-context__icon" />
+                            <History size={16} className="ca-context__icon" />
                             <div>
-                                <span className="ca-context__label">Author</span>
-                                <span className="ca-context__value">{activeContainer!.createdByName}</span>
+                                <span className="ca-context__label">Version</span>
+                                <span className="ca-context__value">{activeContainer!.currentVersion || 'v1'}</span>
+                                {activeContainer!.lastVersionNote && <span className="ca-context__sub">{activeContainer!.lastVersionNote}</span>}
                             </div>
                         </div>
-                    )}
-                </section>
-            )}
+                        <div className="ca-context__item">
+                            <Award size={16} className="ca-context__icon" />
+                            <div>
+                                <span className="ca-context__label">Accreditation</span>
+                                <span className="ca-context__value">{accreditation}</span>
+                                <span className="ca-context__sub">
+                                    {[activeContainer!.defaultAccreditation?.saqaId && `SAQA ${activeContainer!.defaultAccreditation.saqaId}`,
+                                    activeContainer!.defaultAccreditation?.nqfLevel && `NQF ${activeContainer!.defaultAccreditation.nqfLevel}`].filter(Boolean).join(' • ') || 'No SAQA details'}
+                                </span>
+                            </div>
+                        </div>
+                        <div className="ca-context__item">
+                            <Clock size={16} className="ca-context__icon" />
+                            <div>
+                                <span className="ca-context__label">Workload</span>
+                                <span className="ca-context__value">
+                                    {activeContainer!.courseworkHours && activeContainer!.courseworkHours > 0
+                                        ? `${activeContainer!.estimatedTotalHours || 0}h total`
+                                        : `${activeContainer!.estimatedTotalHours || unitHours} hours total`}
+                                </span>
+                                {activeContainer!.courseworkHours && activeContainer!.courseworkHours > 0 ? (
+                                    <span className="ca-context__sub">{activeContainer!.contentHours || unitHours}h lessons + {activeContainer!.courseworkHours}h projects</span>
+                                ) : null}
+                            </div>
+                        </div>
+                        <div className="ca-context__item">
+                            <Calendar size={16} className="ca-context__icon" />
+                            <div>
+                                <span className="ca-context__label">Schedule</span>
+                                {tb?.isTimeBound ? (
+                                    <>
+                                        <span className="ca-context__value">{tb.startDate || 'Start TBD'} → {tb.endDate || 'End TBD'}</span>
+                                        <span className="ca-context__sub">Default window</span>
+                                    </>
+                                ) : (
+                                    <span className="ca-context__value">Self-paced / flexible</span>
+                                )}
+                            </div>
+                        </div>
+                        {activeContainer!.createdByName && (
+                            <div className="ca-context__item">
+                                <UserIcon size={16} className="ca-context__icon" />
+                                <div>
+                                    <span className="ca-context__label">Author</span>
+                                    <span className="ca-context__value">{activeContainer!.createdByName}</span>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                )}
 
-            {showContext && !canEditActiveContainer && !loadingContainers && (
-                <div className="ca-banner" role="status">
-                    <Eye size={16} />
-                    <span><strong>View-only package.</strong> Duplicate it into My Packages if you want to edit or delete its lessons.</span>
-                    <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleClonePackage} disabled={isCloningPackage}>
-                        <Copy size={13} /> {isCloningPackage ? 'Cloning…' : 'Duplicate to My Packages'}
-                    </button>
-                </div>
-            )}
+                {showContext && !canEditActiveContainer && !loadingContainers && (
+                    <div className="ca-banner" role="status">
+                        <Eye size={16} />
+                        <span><strong>View-only package.</strong> Duplicate it into My Packages if you want to edit or delete its lessons.</span>
+                        <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleClonePackage} disabled={isCloningPackage}>
+                            <Copy size={13} /> {isCloningPackage ? 'Cloning…' : 'Duplicate to My Packages'}
+                        </button>
+                    </div>
+                )}
 
-            {/* ── KPIs ── */}
-            <section className="ca-kpis">
-                <Kpi icon={<Package size={20} />} label="Root Packages" value={catalogStats.totalPackages} hint="Across all frameworks" loading={loadingContainers} />
-                <Kpi icon={<Zap size={20} />} tone="green" label="SECAM Bootcamps" value={catalogStats.secamPackages} hint="Agile sprint programmes"
-                    loading={loadingContainers} active={activeFramework === 'secam'} onClick={() => handleFrameworkChange('secam')} />
-                <Kpi icon={<GraduationCap size={20} />} tone="dark" label="QCTO Qualifications" value={catalogStats.qctoPackages} hint="Structured SETA curricula"
-                    loading={loadingContainers} active={activeFramework === 'qcto'} onClick={() => handleFrameworkChange('qcto')} />
-                <Kpi icon={<Layers size={20} />} tone="green" label="Authored Units" value={catalogStats.totalUnitsCount} hint="In the current view" loading={isLoading} />
-                <Kpi icon={<Clock size={20} />} tone="amber" label="Curriculum Hours" value={`${catalogStats.totalNotionalHours}h`} hint="Estimated learning content" loading={isLoading} />
-            </section>
-
-            {/* ── CONTENT TABLE ── */}
-            <section className="ca-card">
-                <div className="ca-card__hdr">
-                    <h2 className="ca-card__title"><Layers size={16} /> {activeContainer?.title || 'Package Hierarchy'} [{activeFramework.toUpperCase()}]</h2>
-                    <span className="ca-card__count">{isLoading ? '…' : activeUnits.length} UNITS</span>
+                <div className="ca-resultsbar">
+                    <h2><Layers size={15} /> {activeContainer?.title || 'Package hierarchy'} · {activeFramework.toUpperCase()}</h2>
+                    <div className="ca-resultsbar__tools">
+                        {!isLoading && activeUnits.length > 0 && (
+                            <>
+                                <button type="button" className="ca-tool-btn" onClick={handleExpandAll}>
+                                    <ChevronsUpDown size={13} /> Expand all
+                                </button>
+                                <button type="button" className="ca-tool-btn" onClick={handleCollapseAll}>
+                                    <ChevronsDownUp size={13} /> Collapse all
+                                </button>
+                            </>
+                        )}
+                        <span className="ca-chip ca-chip--blue">{isLoading ? '…' : activeUnits.length} units</span>
+                    </div>
                 </div>
 
                 <div className="ca-table-wrap">
-                    <table className="ca-table">
-                        <thead>
-                            <tr>
-                                <th style={{ width: 90 }}>Order</th>
-                                <th>Lesson</th>
-                                <th>{activeFramework === 'qcto' ? 'Topic' : 'Day / Lesson group'}</th>
-                                <th>Format</th>
-                                <th>Verification</th>
-                                <th style={{ textAlign: 'right' }}>Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody>{renderTableBody()}</tbody>
-                    </table>
+                    <div className="ca-grid" role="table" aria-label="Curriculum hierarchy">
+                        <div className="ca-thead" role="row">
+                            <div role="columnheader" className="ca-th">Order</div>
+                            <div role="columnheader" className="ca-th">Lesson</div>
+                            <div role="columnheader" className="ca-th">{activeFramework === 'qcto' ? 'Topic' : 'Day / Lesson group'}</div>
+                            <div role="columnheader" className="ca-th">Format</div>
+                            <div role="columnheader" className="ca-th">Verification</div>
+                            <div role="columnheader" className="ca-th">Actions</div>
+                        </div>
+                        <div className="ca-tbody">{renderTableBody()}</div>
+                    </div>
                 </div>
             </section>
 
             {/* ── MODAL: NEW ROOT PACKAGE ── */}
             {showRootModal && createPortal(
-                <div className="lfm-overlay" style={{ zIndex: 9999 }}>
+                <div className="lfm-overlay ca-modal-scope" style={{ zIndex: 9999 }}>
                     <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 640 }}>
                         <div className="lfm-header">
                             <h2 className="lfm-header__title"><FolderPlus size={18} /> Provision New Root Content Package</h2>
@@ -1754,11 +2002,11 @@ export const ContentAuthoring: React.FC = () => {
                                 });
                             }
 
-                            toast.success("Curriculum Structure Saved to Firestore!");
+                            toast.success('Curriculum Structure Saved to Firestore!');
                             setShowBuilder(false);
                         } catch (err) {
-                            console.error("Failed to save curriculum batch:", err);
-                            toast.error("Failed to save curriculum structure.");
+                            console.error('Failed to save curriculum batch:', err);
+                            toast.error('Failed to save curriculum structure.');
                         }
                     }}
                 />,
@@ -1773,20 +2021,22 @@ export const ContentAuthoring: React.FC = () => {
                     run={launchModalRun}
                     containerTitle={activeContainer.title}
                     containerDefaultAccreditation={activeContainer.defaultAccreditation}
-                    units={activeUnits}
+                    units={launchTargetUnits}
                     cohorts={cohorts}
                     onClose={() => {
                         setShowLaunchCohortModal(false);
                         setLaunchModalRun(null);
                     }}
-                    onLaunched={() => { }}
+                    onLaunched={() => {
+                        toast.success('Cohort run launched and live!');
+                    }}
                 />,
                 document.body
             )}
 
             {/* ── MODAL: SHARE & COLLABORATE ── */}
             {showShareModal && activeContainer && activeContainer.id !== 'all' && createPortal(
-                <div className="lfm-overlay" onClick={() => setShowShareModal(false)} style={{ zIndex: 9999 }}>
+                <div className="lfm-overlay ca-modal-scope" onClick={() => setShowShareModal(false)} style={{ zIndex: 9999 }}>
                     <div className="lfm-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 620 }}>
                         <div className="lfm-header">
                             <h2 className="lfm-header__title"><Share2 size={18} /> Share &amp; Collaborate</h2>
@@ -1872,15 +2122,15 @@ export const ContentAuthoring: React.FC = () => {
                                                         <div className="ca-person__name">{c.fullName}</div>
                                                         {c.email && <div className="ca-person__email">{c.email}</div>}
                                                         <div style={{ marginTop: 4 }}>
-                                                            {pendingApproval ? <span className="ca-chip" style={{ background: '#fef3c7', color: '#b45309', borderColor: '#fcd34d' }}>Pending admin approval</span>
-                                                                : pendingAcceptance ? <span className="ca-chip" style={{ background: '#fef3c7', color: '#b45309', borderColor: '#fcd34d' }}>Pending — not yet accessed</span>
+                                                            {pendingApproval ? <span className="ca-chip ca-chip--amber">Pending admin approval</span>
+                                                                : pendingAcceptance ? <span className="ca-chip ca-chip--amber">Pending — not yet accessed</span>
                                                                     : <span className="ca-chip ca-chip--green">Active</span>}
                                                         </div>
                                                     </div>
                                                 </div>
                                                 <div className="ca-person__side">
                                                     <span className={`ca-chip ${c.role === 'viewer' ? '' : 'ca-chip--blue'}`}>{c.role === 'co_author' ? 'Co-Author' : c.role}</span>
-                                                    <button type="button" className="ca-iconbtn" onClick={() => handleRemoveCollaborator(c.uid)} title="Remove access" aria-label={`Remove ${c.fullName}`}>
+                                                    <button type="button" className="ca-iconbtn" onClick={() => handleRemoveCollaborator(c.uid)} aria-label={`Remove ${c.fullName}`}>
                                                         <Trash2 size={15} />
                                                     </button>
                                                 </div>

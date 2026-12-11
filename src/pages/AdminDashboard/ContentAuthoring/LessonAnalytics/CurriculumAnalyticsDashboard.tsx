@@ -4,7 +4,7 @@ import { useStore } from '../../../../store/useStore';
 import type { LearningUnit, ContentContainer } from '../../../../types/content.types';
 import type { ExtendedLearningUnit, EnrichedContentContainer } from '../ContentAuthoring';
 
-import './LessonAnalytics.css';
+import '../ContentAuthoring.css';
 import { LessonAnalyticsView } from './LessonAnalyticsView';
 import { PackageAnalyticsView } from './PackageAnalyticsView';
 
@@ -22,11 +22,7 @@ interface Props {
 export const CurriculumAnalyticsDashboard: React.FC<Props> = ({
     container, units, initialLesson, initialCohortId, onClose, onSelectLesson
 }) => {
-    const { cohorts = [], learners = [], fetchLearners } = useStore();
-
-    useEffect(() => {
-        if (learners.length === 0) fetchLearners();
-    }, [learners.length, fetchLearners]);
+    const { cohorts = [] } = useStore();
 
     const [viewMode, setViewMode] = useState<'package' | 'lesson'>(initialLesson || initialCohortId ? 'lesson' : 'package');
     const [currentLesson, setCurrentLesson] = useState<Unit | null>(initialLesson || (units.length > 0 ? units[0] : null));
@@ -47,7 +43,7 @@ export const CurriculumAnalyticsDashboard: React.FC<Props> = ({
     }, [cohorts]);
 
     return (
-        <div className="mlab-staff la">
+        <div className="mlab-staff">
             {viewMode === 'lesson' && currentLesson ? (
                 <LessonAnalyticsView
                     containerId={container.id}

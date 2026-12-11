@@ -996,7 +996,7 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
         const cleanUrl = currentActiveUnit.videoUrl.trim();
         const ytId = extractYouTubeId(cleanUrl);
         if (ytId) {
-            return `https://www.youtube.com/watch?v=${ytId}`;
+            return `https://www.youtube-nocookie.com/watch?v=${ytId}`;
         }
         return cleanUrl;
     }, [currentActiveUnit?.videoUrl]);
@@ -1878,6 +1878,59 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
         }
     };
 
+    useEffect(() => {
+        if (!formattedVideoUrl || currentActiveUnit?.unitType !== 'video') return;
+
+        const applyCredentiallessToYouTubeIframe = () => {
+            const stage = document.querySelector('.cpl-video__stage');
+            if (!stage) return false;
+
+            const directIframe = stage.querySelector('iframe');
+            const ytCustomEl = stage.querySelector('youtube-video, media-youtube-video') as (HTMLElement & { shadowRoot?: ShadowRoot | null }) | null;
+            const shadowIframe = ytCustomEl?.shadowRoot?.querySelector('iframe') || null;
+            const iframe = (shadowIframe || directIframe) as HTMLIFrameElement | null;
+
+            if (!iframe) return false;
+
+            if (!iframe.hasAttribute('credentialless')) {
+                iframe.setAttribute('credentialless', 'true');
+                if (iframe.src) {
+                    const currentSrc = iframe.src;
+                    iframe.src = 'about:blank';
+                    requestAnimationFrame(() => {
+                        iframe.src = currentSrc;
+                    });
+                }
+            }
+            return true;
+        };
+
+        if (applyCredentiallessToYouTubeIframe()) return;
+
+        const observer = new MutationObserver(() => {
+            if (applyCredentiallessToYouTubeIframe()) {
+                observer.disconnect();
+            }
+        });
+
+        const stageEl = document.querySelector('.cpl-video__stage');
+        if (stageEl) {
+            observer.observe(stageEl, { childList: true, subtree: true });
+        }
+
+        const interval = setInterval(() => {
+            if (applyCredentiallessToYouTubeIframe()) {
+                clearInterval(interval);
+                observer.disconnect();
+            }
+        }, 250);
+
+        return () => {
+            observer.disconnect();
+            clearInterval(interval);
+        };
+    }, [formattedVideoUrl, currentActiveUnit?.id, currentActiveUnit?.unitType]);
+
     const handleVideoPlay = () => {
         setIsPlayerReady(true);
         setIsPlaying(true);
@@ -2386,7 +2439,6 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
             resolvedAssessmentId: getUnitLinkedAssessmentId(u),
             interactiveCheckType: u.interactiveCheck?.checkType || 'none',
         }));
-        console.log('[AssessmentDebug] 📊 ALL UNITS ASSESSMENT MAP:', map);
     }, [courseUnits]);
 
     useEffect(() => {

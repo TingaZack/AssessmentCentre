@@ -1,10 +1,14 @@
 // src/components/views/LearnerDirectoryView/LearnerDirectoryView.tsx
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { Search, Mail, Phone, Eye, UserCheck, Users, ShieldAlert, GraduationCap, X, Filter, ChevronLeft, ChevronRight, Clock } from 'lucide-react';
+import {
+    Search, Mail, Phone, Eye, UserCheck, Users, ShieldAlert,
+    GraduationCap, X, Filter, ChevronLeft, ChevronRight, Clock,
+    CheckCircle2, Layers
+} from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { DashboardLearner } from '../../../types';
-import '../../admin/WorkplacesManager/WorkplacesManager.css';
+import '../DashboardOverview/DashboardOverview.css';
 import '../LearnersView/LearnersView.css';
 import './LearnerDirectoryView.css';
 
@@ -12,7 +16,8 @@ interface LearnerDirectoryViewProps {
     learners: DashboardLearner[];
 }
 
-const ITEMS_PER_PAGE = 50;
+const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
+const DEFAULT_PAGE_SIZE = 25;
 
 // Helper to convert Firestore Timestamps, ISO strings, or numbers safely to milliseconds
 const getTimestampMs = (val: any): number => {
@@ -38,6 +43,64 @@ const formatLastLogin = (lastLoginAt: any): string => {
     });
 };
 
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const DirectoryStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+    onClick?: () => void;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    const numericVal = typeof value === 'number' ? value : pct;
+
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`do-card do-t-${tone} ${onClick ? 'is-link' : ''}`}
+            style={{ ['--i' as any]: index }}
+        >
+            <span className="do-card__top">
+                <span className="do-card__icon">{icon}</span>
+                <span className="do-card__label">{label}</span>
+                <span className="do-status">{status}</span>
+            </span>
+
+            <span className="do-card__figure">
+                <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+                {ofText && <span className="do-card__of">{ofText}</span>}
+            </span>
+
+            <SegmentedMeter pct={pct} value={numericVal} />
+
+            <span className="do-card__foot">
+                <span>{hint}</span>
+            </span>
+        </Tag>
+    );
+};
+
 export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ learners }) => {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
@@ -45,18 +108,21 @@ export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ lear
     // ─── URL-BOUND VIEW & FILTER PARAMETERS ───
     const urlSearchTerm = searchParams.get('q') || '';
     const filterStatus = searchParams.get('status') || 'all';
-    const currentPage = parseInt(searchParams.get('page') || '1', 10);
+
+    const rawLimit = parseInt(searchParams.get('limit') || String(DEFAULT_PAGE_SIZE), 10);
+    const itemsPerPage = PAGE_SIZE_OPTIONS.includes(rawLimit as any) ? rawLimit : DEFAULT_PAGE_SIZE;
+
+    const rawPage = parseInt(searchParams.get('page') || '1', 10);
+    const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
 
     const [localSearch, setLocalSearch] = useState(urlSearchTerm);
 
-    // Sync URL changes to local state
     useEffect(() => {
         if (localSearch !== urlSearchTerm) {
             setLocalSearch(urlSearchTerm);
         }
     }, [urlSearchTerm]);
 
-    // Debounce search input to prevent lag on every keystroke
     useEffect(() => {
         const timer = setTimeout(() => {
             if (localSearch !== searchParams.get('q') && !(localSearch === '' && !searchParams.get('q'))) {
@@ -69,13 +135,12 @@ export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ lear
     const updateUrlParam = (key: string, value: string | number | null) => {
         const nextParams = new URLSearchParams(searchParams);
 
-        if (!value || value === 'all') {
+        if (!value || value === 'all' || (key === 'limit' && Number(value) === DEFAULT_PAGE_SIZE)) {
             nextParams.delete(key);
         } else {
             nextParams.set(key, String(value));
         }
 
-        // Always reset to page 1 when filters change
         if (key !== 'page') {
             nextParams.delete('page');
         }
@@ -93,17 +158,16 @@ export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ lear
     const hasActiveFilters = urlSearchTerm !== '' || filterStatus !== 'all';
 
     // ─── SMART GROUPING: EXTRACT UNIQUE HUMANS & RECENT LOGIN ───────────────────────────────
-    const directoryData = useMemo(() => {
+    const uniqueProfiles = useMemo(() => {
         const profileMap = new Map<string, any>();
 
         learners.forEach(l => {
-            // GHOST SHIELD: Ignore any learner record that has no full name or no ID number
             if (!l.fullName || l.fullName.trim() === '' || !l.idNumber || l.idNumber.trim() === '') {
                 return;
             }
 
             const humanId = l.learnerId || l.id;
-            const learnerLogin = (l as any).lastLoginAt || (l as any).lastLoginAt || null;
+            const learnerLogin = (l as any).lastLoginAt || null;
 
             if (!profileMap.has(humanId)) {
                 profileMap.set(humanId, {
@@ -123,16 +187,39 @@ export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ lear
                 existing.enrollmentCount += 1;
                 if (!l.isArchived) existing.isArchived = false;
 
-                // Pick the most recent login timestamp across duplicate/enrolment records
                 if (getTimestampMs(learnerLogin) > getTimestampMs(existing.lastLoginAt)) {
                     existing.lastLoginAt = learnerLogin;
                 }
             }
         });
 
-        let results = Array.from(profileMap.values());
+        return Array.from(profileMap.values()).sort((a, b) =>
+            String(a.fullName || '').localeCompare(String(b.fullName || ''))
+        );
+    }, [learners]);
 
-        // Apply Status Filter
+    const directoryStats = useMemo(() => {
+        const total = uniqueProfiles.length;
+        let activeAccounts = 0;
+        let pendingAccounts = 0;
+
+        uniqueProfiles.forEach(p => {
+            if (p.authStatus === 'active') activeAccounts++;
+            else pendingAccounts++;
+        });
+
+        return {
+            total,
+            activeAccounts,
+            pendingAccounts,
+            activePct: total > 0 ? Math.round((activeAccounts / total) * 100) : 0,
+            pendingPct: total > 0 ? Math.round((pendingAccounts / total) * 100) : 0,
+        };
+    }, [uniqueProfiles]);
+
+    const directoryData = useMemo(() => {
+        let results = uniqueProfiles;
+
         if (filterStatus !== 'all') {
             if (filterStatus === 'active') {
                 results = results.filter(p => p.authStatus === 'active');
@@ -141,7 +228,6 @@ export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ lear
             }
         }
 
-        // Apply Text Search
         if (urlSearchTerm.trim()) {
             const s = urlSearchTerm.toLowerCase();
             results = results.filter(p =>
@@ -151,808 +237,326 @@ export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ lear
             );
         }
 
-        // Robust Sorting
-        return results.sort((a, b) => {
-            const nameA = String(a.fullName || '');
-            const nameB = String(b.fullName || '');
-            return nameA.localeCompare(nameB);
-        });
-    }, [learners, urlSearchTerm, filterStatus]);
+        return results;
+    }, [uniqueProfiles, urlSearchTerm, filterStatus]);
 
     // ─── PAGINATION LOGIC ───
-    const totalPages = Math.ceil(directoryData.length / ITEMS_PER_PAGE);
+    const totalPages = Math.max(1, Math.ceil(directoryData.length / itemsPerPage));
+    const safePage = Math.min(currentPage, totalPages);
+
+    useEffect(() => {
+        if (currentPage > totalPages && directoryData.length > 0) {
+            updateUrlParam('page', totalPages);
+        }
+    }, [currentPage, totalPages, directoryData.length]);
+
     const paginatedData = useMemo(() => {
-        const startIdx = (currentPage - 1) * ITEMS_PER_PAGE;
-        return directoryData.slice(startIdx, startIdx + ITEMS_PER_PAGE);
-    }, [directoryData, currentPage]);
+        const startIdx = (safePage - 1) * itemsPerPage;
+        return directoryData.slice(startIdx, startIdx + itemsPerPage);
+    }, [directoryData, safePage, itemsPerPage]);
+
+    const rangeStart = directoryData.length === 0 ? 0 : (safePage - 1) * itemsPerPage + 1;
+    const rangeEnd = Math.min(safePage * itemsPerPage, directoryData.length);
+
+    const dateLabel = useMemo(
+        () => new Date().toLocaleDateString('en-ZA', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }),
+        []
+    );
 
     return (
-        <div className="wm-root animate-fade-in mlab-learners">
+        <div className="do-page do-dir-page" style={{ padding: 0 }}>
 
-            {/* 🚀 STRICT MLAB STYLING OVERRIDES FOR UI/UX ALIGNMENT */}
-            <style>{`
-                .mlab-learners .wm-search__input,
-                .mlab-learners .wm-btn,
-                .mlab-learners .mlab-btn,
-                .mlab-learners .mlab-table-wrap,
-                .mlab-learners .mlab-badge {
-                    border-radius: 0 !important;
-                }
-                .wm-btn, .mlab-btn { 
-                    text-transform: uppercase; font-family: var(--font-heading); 
-                    font-size: 0.75rem; font-weight: 700; letter-spacing: 0.05em; 
-                }
-            `}</style>
-
-            {/* ── PAGE HEADER ── */}
-            <div className="wm-page-header">
-                <div className="wm-page-header__left">
-                    <div className="wm-page-header__icon"><Users size={22} /></div>
+            {/* ── LAYER 1 · HERO ── */}
+            <header className="do-hero">
+                <div className="do-hero__left">
+                    <div className="do-hero__icon"><Users size={28} /></div>
                     <div>
-                        <h1 className="wm-page-header__title">Master Directory</h1>
-                        <p className="wm-page-header__desc">
-                            {directoryData.length} unique individual{directoryData.length !== 1 ? 's' : ''} registered on the platform.
+                        <span className="do-hero__eyebrow">People & Cohorts · Registry</span>
+                        <h1 className="do-hero__title">Master Directory</h1>
+                        <p className="do-hero__sub">
+                            {directoryStats.total.toLocaleString()} unique individual{directoryStats.total !== 1 ? 's' : ''} registered across all cohorts and programmes.
                         </p>
                     </div>
                 </div>
-            </div>
+
+                <div className="do-hero__right">
+                    <span className="do-hero__date">{dateLabel}</span>
+                    <span className={`do-pill ${directoryStats.pendingAccounts > 0 ? 'is-warn' : 'is-ok'}`}>
+                        {directoryStats.pendingAccounts > 0
+                            ? <><ShieldAlert size={13} /> {directoryStats.pendingAccounts} pending activation</>
+                            : <><CheckCircle2 size={13} /> All accounts activated</>}
+                    </span>
+                </div>
+            </header>
+
+            {/* ── LAYER 2 · FLOATING KPI CARDS ── */}
+            <section className="do-actions" aria-label="Directory Metrics">
+                <DirectoryStatCard
+                    index={0}
+                    tone="info"
+                    icon={<Users size={18} />}
+                    label="Unique Profiles"
+                    status="Deduplicated"
+                    value={directoryStats.total}
+                    pct={100}
+                    ofText="registered learners"
+                    hint="Consolidated across duplicate cohort enrolments"
+                    onClick={() => updateUrlParam('status', 'all')}
+                />
+                <DirectoryStatCard
+                    index={1}
+                    tone="ok"
+                    icon={<UserCheck size={18} />}
+                    label="Active Portals"
+                    status={`${directoryStats.activePct}% active`}
+                    value={directoryStats.activeAccounts}
+                    pct={directoryStats.activePct}
+                    ofText={`of ${directoryStats.total} learners`}
+                    hint="Learners with activated portal credentials"
+                    onClick={() => updateUrlParam('status', 'active')}
+                />
+                <DirectoryStatCard
+                    index={2}
+                    tone={directoryStats.pendingAccounts > 0 ? 'warn' : 'neutral'}
+                    icon={<ShieldAlert size={18} />}
+                    label="Pending / Invited"
+                    status={directoryStats.pendingAccounts > 0 ? 'Awaiting setup' : 'All clear'}
+                    value={directoryStats.pendingAccounts}
+                    pct={directoryStats.pendingPct}
+                    ofText="unactivated accounts"
+                    hint="Invited learners yet to set portal passwords"
+                    onClick={() => updateUrlParam('status', 'pending')}
+                />
+            </section>
 
             {/* ── TOOLBAR ── */}
-            <div className="wm-toolbar" style={{ flexWrap: 'wrap', marginTop: '1rem', alignItems: 'center' }}>
-                {/* Search Bar */}
-                <div className="wm-search" style={{ flex: '1 1 250px' }}>
-                    <Search size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-                    <input
-                        type="text"
-                        className="wm-search__input"
-                        placeholder="Search by name, ID or email…"
-                        value={localSearch}
-                        onChange={e => setLocalSearch(e.target.value)}
-                    />
-                    {localSearch && (
-                        <button className="wm-search__clear" onClick={() => updateUrlParam('q', '')}><X size={13} color="var(--mlab-grey)" /></button>
-                    )}
-                </div>
-
-                {/* Status Filter */}
-                <div className="wm-search" style={{ flex: 'none', minWidth: '180px' }}>
-                    <Filter size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-                    <select
-                        className="wm-search__input"
-                        value={filterStatus}
-                        onChange={e => updateUrlParam('status', e.target.value)}
-                        style={{ cursor: 'pointer' }}
-                    >
-                        <option value="all">All Statuses</option>
-                        <option value="active">Active</option>
-                        <option value="pending">Pending / Invited</option>
-                    </select>
-                </div>
-
-                {hasActiveFilters && (
-                    <button
-                        className="mlab-btn mlab-btn--ghost"
-                        onClick={handleClearFilters}
-                        title="Clear all filters"
-                        style={{ padding: '0.4rem 0.75rem', background: '#fef2f2', color: '#ef4444', border: '1px solid #fca5a5', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.75rem', fontWeight: 600 }}
-                    >
-                        <X size={14} /> Clear
-                    </button>
-                )}
-
-                <div className="wm-toolbar__count" style={{ marginLeft: 'auto' }}>
-                    {directoryData.length} learner{directoryData.length !== 1 ? 's' : ''}
-                </div>
-            </div>
-
-            {/* ── TABLE ── */}
-            <div className="mlab-table-wrap">
-                <table className="mlab-table">
-                    <thead>
-                        <tr>
-                            <th>Learner Identity</th>
-                            <th>Contact Info</th>
-                            <th>Auth Status</th>
-                            <th>Last Active</th>
-                            <th>History</th>
-                            <th style={{ textAlign: 'right' }}>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {paginatedData.length > 0 ? paginatedData.map(profile => (
-                            <tr key={profile.learnerId} className="animate-fade-in" style={{ transition: 'all 0.2s' }}>
-
-                                {/* Identity */}
-                                <td>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                        <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.9rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase' }}>
-                                            {profile.fullName}
-                                        </span>
-                                        <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.75rem', color: 'var(--mlab-grey)', marginTop: '2px' }}>
-                                            ID: {profile.idNumber}
-                                        </span>
-                                    </div>
-                                </td>
-
-                                {/* Contact */}
-                                <td>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: 'var(--mlab-midnight)' }}>
-                                            <Mail size={12} color="var(--mlab-grey)" />
-                                            <span>{profile.email || <em style={{ color: 'var(--mlab-grey-light)' }}>No email</em>}</span>
-                                        </div>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: 'var(--mlab-midnight)' }}>
-                                            <Phone size={12} color="var(--mlab-grey)" />
-                                            <span>{profile.phone || <em style={{ color: 'var(--mlab-grey-light)' }}>No phone</em>}</span>
-                                        </div>
-                                    </div>
-                                </td>
-
-                                {/* Auth Status */}
-                                <td>
-                                    {profile.authStatus === 'active' ? (
-                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: 'var(--mlab-light-blue)', color: 'var(--mlab-blue)', border: '1px solid #bae6fd', borderRadius: 0 }}>
-                                            <UserCheck size={12} /> Active
-                                        </span>
-                                    ) : (
-                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', borderRadius: 0 }}>
-                                            <ShieldAlert size={12} /> Pending / Invited
-                                        </span>
-                                    )}
-                                </td>
-
-                                {/* 🚀 LAST ACTIVE COLUMN */}
-                                <td>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: profile.lastLoginAt ? 'var(--mlab-midnight)' : 'var(--mlab-grey-light)' }}>
-                                        <Clock size={12} color={profile.lastLoginAt ? "var(--mlab-blue)" : "var(--mlab-grey-light)"} />
-                                        <span style={{ fontFamily: 'var(--font-body)', fontWeight: profile.lastLoginAt ? 500 : 400 }}>
-                                            {formatLastLogin(profile.lastLoginAt)}
-                                        </span>
-                                    </div>
-                                </td>
-
-                                {/* Enrollments */}
-                                <td>
-                                    <span style={{
-                                        display: 'inline-flex', alignItems: 'center', gap: '6px',
-                                        fontSize: '0.7rem', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase',
-                                        background: profile.enrollmentCount > 1 ? '#eff6ff' : 'var(--mlab-bg)',
-                                        color: profile.enrollmentCount > 1 ? '#1d4ed8' : 'var(--mlab-grey)',
-                                        padding: '4px 8px', borderRadius: 0, border: `1px solid ${profile.enrollmentCount > 1 ? '#bfdbfe' : 'var(--mlab-border)'}`
-                                    }}>
-                                        <GraduationCap size={14} />
-                                        {profile.enrollmentCount} {profile.enrollmentCount === 1 ? 'Enrollment' : 'Enrollments'}
-                                    </span>
-                                </td>
-
-                                {/* Actions */}
-                                <td style={{ textAlign: 'right' }}>
-                                    <button
-                                        className="mlab-btn mlab-btn--ghost"
-                                        onClick={() => navigate(`/admin/learners/${profile.learnerId}`)}
-                                        style={{ fontSize: '0.7rem', padding: '6px 12px', color: 'var(--mlab-blue)', borderColor: 'var(--mlab-border)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                                    >
-                                        <Eye size={13} /> View 360° Profile
-                                    </button>
-                                </td>
-                            </tr>
-                        )) : (
-                            <tr>
-                                <td colSpan={6} style={{ padding: '4rem 2rem', textAlign: 'center', color: 'var(--mlab-grey)', background: 'var(--mlab-white)' }}>
-                                    <Users size={36} color="var(--mlab-grey)" style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
-                                    <p style={{ fontFamily: 'var(--font-heading)', fontSize: '1.1rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase', marginBottom: '4px' }}>
-                                        {urlSearchTerm || filterStatus !== 'all' ? 'No matches found' : 'No Learners Found'}
-                                    </p>
-                                    <p style={{ fontFamily: 'var(--font-body)', fontSize: '0.85rem' }}>
-                                        {urlSearchTerm || filterStatus !== 'all'
-                                            ? 'Try adjusting your search or filter criteria.'
-                                            : 'No learners have registered on the platform yet.'}
-                                    </p>
-                                </td>
-                            </tr>
+            <div className="do-toolbar">
+                <div className="do-toolbar__left" style={{ flex: 1 }}>
+                    <div className="do-field" style={{ flex: 1, minWidth: 260, maxWidth: 420 }}>
+                        <Search size={14} />
+                        <input
+                            type="text"
+                            placeholder="Search by name, ID or email…"
+                            value={localSearch}
+                            onChange={e => setLocalSearch(e.target.value)}
+                            style={{ width: '100%' }}
+                        />
+                        {localSearch && (
+                            <button
+                                type="button"
+                                onClick={() => updateUrlParam('q', '')}
+                                aria-label="Clear search"
+                                style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
+                            >
+                                <X size={13} color="var(--do-muted)" />
+                            </button>
                         )}
-                    </tbody>
-                </table>
+                    </div>
+
+                    <div className="do-field">
+                        <Filter size={13} />
+                        <span>Auth Status:</span>
+                        <select
+                            value={filterStatus}
+                            onChange={e => updateUrlParam('status', e.target.value)}
+                        >
+                            <option value="all">All Statuses</option>
+                            <option value="active">Active</option>
+                            <option value="pending">Pending / Invited</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div className="do-toolbar__right">
+                    {hasActiveFilters && (
+                        <button
+                            type="button"
+                            className="do-btn do-btn--crit"
+                            onClick={handleClearFilters}
+                            title="Clear all filters"
+                        >
+                            <X size={13} /> Clear Filters
+                        </button>
+                    )}
+
+                    <div className="do-field">
+                        <span>Rows:</span>
+                        <select
+                            value={itemsPerPage}
+                            onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                            aria-label="Rows per page"
+                        >
+                            {PAGE_SIZE_OPTIONS.map(opt => (
+                                <option key={opt} value={opt}>{opt} / page</option>
+                            ))}
+                        </select>
+                    </div>
+
+                    <span className="do-chip">
+                        {directoryData.length.toLocaleString()} learner{directoryData.length !== 1 ? 's' : ''}
+                    </span>
+                </div>
             </div>
 
-            {/* ── PAGINATION PANEL CONTROLS ── */}
-            {totalPages > 1 && (
-                <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.5rem', padding: '1.5rem', borderTop: '1px solid var(--mlab-border)', background: 'var(--mlab-white)' }}>
-                    <button className="mlab-btn mlab-btn--ghost" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => updateUrlParam('page', currentPage - 1)} disabled={currentPage === 1}>
-                        <ChevronLeft size={16} /> Prev
-                    </button>
-                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.85rem', color: 'var(--mlab-blue)', fontWeight: 600, padding: '0 10px' }}>
-                        Page {currentPage} of {totalPages} (Total: {directoryData.length})
+            {/* ── DIRECTORY LEDGER PANEL ── */}
+            <div className="do-panel">
+                <div className="do-panel__head">
+                    <h3><Layers size={16} /> Registered Learner Profiles</h3>
+                    <span className="do-chip">
+                        Showing {rangeStart}–{rangeEnd} of {directoryData.length.toLocaleString()}
                     </span>
-                    <button className="mlab-btn mlab-btn--ghost" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => updateUrlParam('page', currentPage + 1)} disabled={currentPage === totalPages}>
-                        Next <ChevronRight size={16} />
-                    </button>
                 </div>
-            )}
+
+                <div className="mlab-table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+                    <table className="mlab-table">
+                        <thead>
+                            <tr>
+                                <th>Learner Identity</th>
+                                <th>Contact Info</th>
+                                <th>Auth Status</th>
+                                <th>Last Active</th>
+                                <th>History</th>
+                                <th style={{ textAlign: 'right' }}>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {paginatedData.length > 0 ? paginatedData.map(profile => {
+                                const isActive = profile.authStatus === 'active';
+                                const rowTone = isActive ? 'do-t-ok' : 'do-t-warn';
+
+                                return (
+                                    <tr key={profile.learnerId} className={`do-reg-row ${rowTone}`}>
+                                        {/* Identity */}
+                                        <td>
+                                            <div className="do-reg-learner">
+                                                <span className="do-reg-avatar">
+                                                    {profile.fullName.charAt(0)}
+                                                </span>
+                                                <div className="do-reg-learner__meta">
+                                                    <strong>{profile.fullName}</strong>
+                                                    <span style={{ fontFamily: 'monospace' }}>ID: {profile.idNumber}</span>
+                                                </div>
+                                            </div>
+                                        </td>
+
+                                        {/* Contact */}
+                                        <td>
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--do-ink)' }}>
+                                                    <Mail size={12} color="var(--do-muted)" />
+                                                    <span>{profile.email || <em style={{ color: 'var(--do-muted)' }}>No email</em>}</span>
+                                                </div>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--do-ink)' }}>
+                                                    <Phone size={12} color="var(--do-muted)" />
+                                                    <span>{profile.phone || <em style={{ color: 'var(--do-muted)' }}>No phone</em>}</span>
+                                                </div>
+                                            </div>
+                                        </td>
+
+                                        {/* Auth Status */}
+                                        <td>
+                                            {isActive ? (
+                                                <span className="do-status do-t-ok">
+                                                    <UserCheck size={11} /> Active
+                                                </span>
+                                            ) : (
+                                                <span className="do-status do-t-warn">
+                                                    <ShieldAlert size={11} /> Pending / Invited
+                                                </span>
+                                            )}
+                                        </td>
+
+                                        {/* Last Active */}
+                                        <td>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: profile.lastLoginAt ? 'var(--do-ink)' : 'var(--do-muted)' }}>
+                                                <Clock size={12} color={profile.lastLoginAt ? 'var(--do-ink)' : 'var(--do-muted)'} />
+                                                <span style={{ fontWeight: profile.lastLoginAt ? 600 : 400 }}>
+                                                    {formatLastLogin(profile.lastLoginAt)}
+                                                </span>
+                                            </div>
+                                        </td>
+
+                                        {/* Enrollments */}
+                                        <td>
+                                            <span className={`do-status ${profile.enrollmentCount > 1 ? 'do-t-info' : 'do-t-neutral'}`}>
+                                                <GraduationCap size={12} />
+                                                {profile.enrollmentCount} {profile.enrollmentCount === 1 ? 'Enrollment' : 'Enrollments'}
+                                            </span>
+                                        </td>
+
+                                        {/* Actions */}
+                                        <td style={{ textAlign: 'right' }}>
+                                            <button
+                                                type="button"
+                                                className="do-btn do-btn--outline do-btn--xs"
+                                                onClick={() => navigate(`/admin/learners/${profile.learnerId}`)}
+                                            >
+                                                <Eye size={12} /> View 360° Profile
+                                            </button>
+                                        </td>
+                                    </tr>
+                                );
+                            }) : (
+                                <tr>
+                                    <td colSpan={6}>
+                                        <div className="do-empty">
+                                            {urlSearchTerm || filterStatus !== 'all'
+                                                ? 'No learner profiles match your search or filter criteria.'
+                                                : 'No learners have registered on the platform yet.'}
+                                        </div>
+                                    </td>
+                                </tr>
+                            )}
+                        </tbody>
+                    </table>
+                </div>
+
+                {/* ── PAGINATION FOOTER (Always visible when records exist so page size can be changed anytime) ── */}
+                {directoryData.length > 0 && (
+                    <div className="do-pagination">
+                        <span>
+                            Showing <strong>{rangeStart}</strong>–<strong>{rangeEnd}</strong> of <strong>{directoryData.length.toLocaleString()}</strong> unique learners
+                        </span>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <div className="do-field" style={{ height: 32 }}>
+                                <span>Per page:</span>
+                                <select
+                                    value={itemsPerPage}
+                                    onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                                    aria-label="Select items per page"
+                                >
+                                    {PAGE_SIZE_OPTIONS.map(opt => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <button
+                                type="button"
+                                className="do-btn do-btn--outline"
+                                onClick={() => updateUrlParam('page', safePage - 1)}
+                                disabled={safePage <= 1}
+                            >
+                                <ChevronLeft size={14} /> Prev
+                            </button>
+
+                            <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.78rem', fontWeight: 700, padding: '0 6px', color: 'var(--do-ink)' }}>
+                                Page {safePage} of {totalPages}
+                            </span>
+
+                            <button
+                                type="button"
+                                className="do-btn do-btn--outline"
+                                onClick={() => updateUrlParam('page', safePage + 1)}
+                                disabled={safePage >= totalPages}
+                            >
+                                Next <ChevronRight size={14} />
+                            </button>
+                        </div>
+                    </div>
+                )}
+            </div>
         </div>
     );
 };
-
-
-// // src/components/views/LearnerDirectoryView/LearnerDirectoryView.tsx
-
-// import React, { useState, useMemo, useEffect } from 'react';
-// import { Search, Mail, Phone, Eye, UserCheck, Users, ShieldAlert, GraduationCap, X, Filter, ChevronLeft, ChevronRight } from 'lucide-react';
-// import { useNavigate, useSearchParams } from 'react-router-dom';
-// import type { DashboardLearner } from '../../../types';
-// import '../../admin/WorkplacesManager/WorkplacesManager.css';
-// import '../LearnersView/LearnersView.css';
-// import './LearnerDirectoryView.css';
-
-// interface LearnerDirectoryViewProps {
-//     learners: DashboardLearner[];
-// }
-
-// const ITEMS_PER_PAGE = 50;
-
-// export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ learners }) => {
-//     const navigate = useNavigate();
-//     const [searchParams, setSearchParams] = useSearchParams();
-
-//     // ─── URL-BOUND VIEW & FILTER PARAMETERS ───
-//     const urlSearchTerm = searchParams.get('q') || '';
-//     const filterStatus = searchParams.get('status') || 'all';
-//     const currentPage = parseInt(searchParams.get('page') || '1', 10);
-
-//     const [localSearch, setLocalSearch] = useState(urlSearchTerm);
-
-//     // Sync URL changes to local state
-//     useEffect(() => {
-//         if (localSearch !== urlSearchTerm) {
-//             setLocalSearch(urlSearchTerm);
-//         }
-//     }, [urlSearchTerm]);
-
-//     // Debounce search input to prevent lag on every keystroke
-//     useEffect(() => {
-//         const timer = setTimeout(() => {
-//             if (localSearch !== searchParams.get('q') && !(localSearch === '' && !searchParams.get('q'))) {
-//                 updateUrlParam('q', localSearch);
-//             }
-//         }, 300);
-//         return () => clearTimeout(timer);
-//     }, [localSearch]);
-
-//     const updateUrlParam = (key: string, value: string | number | null) => {
-//         const nextParams = new URLSearchParams(searchParams);
-
-//         if (!value || value === 'all') {
-//             nextParams.delete(key);
-//         } else {
-//             nextParams.set(key, String(value));
-//         }
-
-//         // Always reset to page 1 when filters change
-//         if (key !== 'page') {
-//             nextParams.delete('page');
-//         }
-
-//         setSearchParams(nextParams, { replace: true });
-//     };
-
-//     const handleClearFilters = () => {
-//         const nextParams = new URLSearchParams(searchParams);
-//         ['q', 'status', 'page'].forEach(k => nextParams.delete(k));
-//         setLocalSearch('');
-//         setSearchParams(nextParams, { replace: true });
-//     };
-
-//     const hasActiveFilters = urlSearchTerm !== '' || filterStatus !== 'all';
-
-//     // ─── SMART GROUPING: EXTRACT UNIQUE HUMANS ───────────────────────────────
-//     const directoryData = useMemo(() => {
-//         const profileMap = new Map<string, any>();
-
-//         learners.forEach(l => {
-//             // GHOST SHIELD: Ignore any learner record that has no full name or no ID number
-//             if (!l.fullName || l.fullName.trim() === '' || !l.idNumber || l.idNumber.trim() === '') {
-//                 return;
-//             }
-
-//             const humanId = l.learnerId || l.id;
-
-//             if (!profileMap.has(humanId)) {
-//                 profileMap.set(humanId, {
-//                     learnerId: humanId,
-//                     fullName: l.fullName,
-//                     idNumber: l.idNumber,
-//                     email: l.email,
-//                     phone: l.phone || l.mobile,
-//                     authStatus: l.authStatus || 'pending',
-//                     isArchived: l.isArchived,
-//                     enrollmentCount: 1,
-//                     latestCohort: l.cohortId,
-//                 });
-//             } else {
-//                 const existing = profileMap.get(humanId);
-//                 existing.enrollmentCount += 1;
-//                 if (!l.isArchived) existing.isArchived = false;
-//             }
-//         });
-
-//         let results = Array.from(profileMap.values());
-
-//         // Apply Status Filter
-//         if (filterStatus !== 'all') {
-//             if (filterStatus === 'active') {
-//                 results = results.filter(p => p.authStatus === 'active');
-//             } else if (filterStatus === 'pending') {
-//                 results = results.filter(p => p.authStatus !== 'active');
-//             }
-//         }
-
-//         // Apply Text Search
-//         if (urlSearchTerm.trim()) {
-//             const s = urlSearchTerm.toLowerCase();
-//             results = results.filter(p =>
-//                 (p.fullName && p.fullName.toLowerCase().includes(s)) ||
-//                 (p.idNumber && p.idNumber.includes(s)) ||
-//                 (p.email && p.email.toLowerCase().includes(s))
-//             );
-//         }
-
-//         // Robust Sorting
-//         return results.sort((a, b) => {
-//             const nameA = String(a.fullName || '');
-//             const nameB = String(b.fullName || '');
-//             return nameA.localeCompare(nameB);
-//         });
-//     }, [learners, urlSearchTerm, filterStatus]);
-
-//     // ─── PAGINATION LOGIC ───
-//     const totalPages = Math.ceil(directoryData.length / ITEMS_PER_PAGE);
-//     const paginatedData = useMemo(() => {
-//         const startIdx = (currentPage - 1) * ITEMS_PER_PAGE;
-//         return directoryData.slice(startIdx, startIdx + ITEMS_PER_PAGE);
-//     }, [directoryData, currentPage]);
-
-//     return (
-//         <div className="wm-root animate-fade-in mlab-learners">
-
-//             {/* 🚀 STRICT MLAB STYLING OVERRIDES FOR UI/UX ALIGNMENT */}
-//             <style>{`
-//                 .mlab-learners .wm-search__input,
-//                 .mlab-learners .wm-btn,
-//                 .mlab-learners .mlab-btn,
-//                 .mlab-learners .mlab-table-wrap,
-//                 .mlab-learners .mlab-badge {
-//                     border-radius: 0 !important;
-//                 }
-//                 .wm-btn, .mlab-btn { 
-//                     text-transform: uppercase; font-family: var(--font-heading); 
-//                     font-size: 0.75rem; font-weight: 700; letter-spacing: 0.05em; 
-//                 }
-//             `}</style>
-
-//             {/* ── PAGE HEADER ── */}
-//             <div className="wm-page-header">
-//                 <div className="wm-page-header__left">
-//                     <div className="wm-page-header__icon"><Users size={22} /></div>
-//                     <div>
-//                         <h1 className="wm-page-header__title">Master Directory</h1>
-//                         <p className="wm-page-header__desc">
-//                             {directoryData.length} unique individual{directoryData.length !== 1 ? 's' : ''} registered on the platform.
-//                         </p>
-//                     </div>
-//                 </div>
-//             </div>
-
-//             {/* ── TOOLBAR ── */}
-//             <div className="wm-toolbar" style={{ flexWrap: 'wrap', marginTop: '1rem', alignItems: 'center' }}>
-//                 {/* Search Bar */}
-//                 <div className="wm-search" style={{ flex: '1 1 250px' }}>
-//                     <Search size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-//                     <input
-//                         type="text"
-//                         className="wm-search__input"
-//                         placeholder="Search by name, ID or email…"
-//                         value={localSearch}
-//                         onChange={e => setLocalSearch(e.target.value)}
-//                     />
-//                     {localSearch && (
-//                         <button className="wm-search__clear" onClick={() => updateUrlParam('q', '')}><X size={13} color="var(--mlab-grey)" /></button>
-//                     )}
-//                 </div>
-
-//                 {/* Status Filter */}
-//                 <div className="wm-search" style={{ flex: 'none', minWidth: '180px' }}>
-//                     <Filter size={15} className="wm-search__icon" color="var(--mlab-grey)" />
-//                     <select
-//                         className="wm-search__input"
-//                         value={filterStatus}
-//                         onChange={e => updateUrlParam('status', e.target.value)}
-//                         style={{ cursor: 'pointer' }}
-//                     >
-//                         <option value="all">All Statuses</option>
-//                         <option value="active">Active</option>
-//                         <option value="pending">Pending / Invited</option>
-//                     </select>
-//                 </div>
-
-//                 {hasActiveFilters && (
-//                     <button
-//                         className="mlab-btn mlab-btn--ghost"
-//                         onClick={handleClearFilters}
-//                         title="Clear all filters"
-//                         style={{ padding: '0.4rem 0.75rem', background: '#fef2f2', color: '#ef4444', border: '1px solid #fca5a5', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.75rem', fontWeight: 600 }}
-//                     >
-//                         <X size={14} /> Clear
-//                     </button>
-//                 )}
-
-//                 <div className="wm-toolbar__count" style={{ marginLeft: 'auto' }}>
-//                     {directoryData.length} learner{directoryData.length !== 1 ? 's' : ''}
-//                 </div>
-//             </div>
-
-//             {/* ── TABLE ── */}
-//             <div className="mlab-table-wrap">
-//                 {/* <table className="mlab-table">
-//                     <thead style={{ background: 'var(--mlab-light-blue)' }}>
-//                         <tr>
-//                             <th style={{ color: 'var(--mlab-grey)', borderTop: 'none', borderBottom: '2px solid var(--mlab-border)' }}>Learner Identity</th>
-//                             <th style={{ color: 'var(--mlab-grey)', borderTop: 'none', borderBottom: '2px solid var(--mlab-border)' }}>Contact Info</th>
-//                             <th style={{ color: 'var(--mlab-grey)', borderTop: 'none', borderBottom: '2px solid var(--mlab-border)' }}>Auth Status</th>
-//                             <th style={{ color: 'var(--mlab-grey)', borderTop: 'none', borderBottom: '2px solid var(--mlab-border)' }}>History</th>
-//                             <th style={{ textAlign: 'right', color: 'var(--mlab-grey)', borderTop: 'none', borderBottom: '2px solid var(--mlab-border)' }}>Actions</th>
-//                         </tr>
-//                     </thead> */}
-//                 <table className="mlab-table">
-//                     <thead>
-//                         <tr>
-//                             <th>Learner Identity</th>
-//                             <th>Contact Info</th>
-//                             <th>Auth Status</th>
-//                             <th>History</th>
-//                             <th style={{ textAlign: 'right' }}>Actions</th>
-//                         </tr>
-//                     </thead>
-//                     <tbody>
-//                         {paginatedData.length > 0 ? paginatedData.map(profile => (
-//                             <tr key={profile.learnerId} className="animate-fade-in" style={{ transition: 'all 0.2s' }}>
-
-//                                 {/* Identity */}
-//                                 <td>
-//                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-//                                         <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.9rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase' }}>
-//                                             {profile.fullName}
-//                                         </span>
-//                                         <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.75rem', color: 'var(--mlab-grey)', marginTop: '2px' }}>
-//                                             ID: {profile.idNumber}
-//                                         </span>
-//                                     </div>
-//                                 </td>
-
-//                                 {/* Contact */}
-//                                 <td>
-//                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-//                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: 'var(--mlab-midnight)' }}>
-//                                             <Mail size={12} color="var(--mlab-grey)" />
-//                                             <span>{profile.email || <em style={{ color: 'var(--mlab-grey-light)' }}>No email</em>}</span>
-//                                         </div>
-//                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: 'var(--mlab-midnight)' }}>
-//                                             <Phone size={12} color="var(--mlab-grey)" />
-//                                             <span>{profile.phone || <em style={{ color: 'var(--mlab-grey-light)' }}>No phone</em>}</span>
-//                                         </div>
-//                                     </div>
-//                                 </td>
-
-//                                 {/* Auth Status */}
-//                                 <td>
-//                                     {profile.authStatus === 'active' ? (
-//                                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: 'var(--mlab-light-blue)', color: 'var(--mlab-blue)', border: '1px solid #bae6fd', borderRadius: 0 }}>
-//                                             <UserCheck size={12} /> Active
-//                                         </span>
-//                                     ) : (
-//                                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', borderRadius: 0 }}>
-//                                             <ShieldAlert size={12} /> Pending / Invited
-//                                         </span>
-//                                     )}
-//                                 </td>
-
-//                                 {/* Enrollments */}
-//                                 <td>
-//                                     <span style={{
-//                                         display: 'inline-flex', alignItems: 'center', gap: '6px',
-//                                         fontSize: '0.7rem', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase',
-//                                         background: profile.enrollmentCount > 1 ? '#eff6ff' : 'var(--mlab-bg)',
-//                                         color: profile.enrollmentCount > 1 ? '#1d4ed8' : 'var(--mlab-grey)',
-//                                         padding: '4px 8px', borderRadius: 0, border: `1px solid ${profile.enrollmentCount > 1 ? '#bfdbfe' : 'var(--mlab-border)'}`
-//                                     }}>
-//                                         <GraduationCap size={14} />
-//                                         {profile.enrollmentCount} {profile.enrollmentCount === 1 ? 'Enrollment' : 'Enrollments'}
-//                                     </span>
-//                                 </td>
-
-//                                 {/* Actions */}
-//                                 <td style={{ textAlign: 'right' }}>
-//                                     <button
-//                                         className="mlab-btn mlab-btn--ghost"
-//                                         onClick={() => navigate(`/admin/learners/${profile.learnerId}`)}
-//                                         style={{ fontSize: '0.7rem', padding: '6px 12px', color: 'var(--mlab-blue)', borderColor: 'var(--mlab-border)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-//                                     >
-//                                         <Eye size={13} /> View 360° Profile
-//                                     </button>
-//                                 </td>
-//                             </tr>
-//                         )) : (
-//                             <tr>
-//                                 <td colSpan={5} style={{ padding: '4rem 2rem', textAlign: 'center', color: 'var(--mlab-grey)', background: 'var(--mlab-white)' }}>
-//                                     <Users size={36} color="var(--mlab-grey)" style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
-//                                     <p style={{ fontFamily: 'var(--font-heading)', fontSize: '1.1rem', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase', marginBottom: '4px' }}>
-//                                         {urlSearchTerm || filterStatus !== 'all' ? 'No matches found' : 'No Learners Found'}
-//                                     </p>
-//                                     <p style={{ fontFamily: 'var(--font-body)', fontSize: '0.85rem' }}>
-//                                         {urlSearchTerm || filterStatus !== 'all'
-//                                             ? 'Try adjusting your search or filter criteria.'
-//                                             : 'No learners have registered on the platform yet.'}
-//                                     </p>
-//                                 </td>
-//                             </tr>
-//                         )}
-//                     </tbody>
-//                 </table>
-//             </div>
-
-//             {/* ── PAGINATION PANEL CONTROLS ── */}
-//             {totalPages > 1 && (
-//                 <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.5rem', padding: '1.5rem', borderTop: '1px solid var(--mlab-border)', background: 'var(--mlab-white)' }}>
-//                     <button className="mlab-btn mlab-btn--ghost" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => updateUrlParam('page', currentPage - 1)} disabled={currentPage === 1}>
-//                         <ChevronLeft size={16} /> Prev
-//                     </button>
-//                     <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.85rem', color: 'var(--mlab-blue)', fontWeight: 600, padding: '0 10px' }}>
-//                         Page {currentPage} of {totalPages} (Total: {directoryData.length})
-//                     </span>
-//                     <button className="mlab-btn mlab-btn--ghost" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => updateUrlParam('page', currentPage + 1)} disabled={currentPage === totalPages}>
-//                         Next <ChevronRight size={16} />
-//                     </button>
-//                 </div>
-//             )}
-//         </div>
-//     );
-// };
-
-
-
-// // // src/components/views/LearnerDirectoryView/LearnerDirectoryView.tsx
-
-// // import React, { useState, useMemo } from 'react';
-// // import { Search, Mail, Phone, Eye, UserCheck, Users, ShieldAlert, GraduationCap, X, Filter } from 'lucide-react';
-// // import { useNavigate } from 'react-router-dom';
-// // import type { DashboardLearner } from '../../../types';
-// // import '../../admin/WorkplacesManager/WorkplacesManager.css';
-// // import '../LearnersView/LearnersView.css';
-// // import './LearnerDirectoryView.css';
-
-// // interface LearnerDirectoryViewProps {
-// //     learners: DashboardLearner[];
-// // }
-
-// // export const LearnerDirectoryView: React.FC<LearnerDirectoryViewProps> = ({ learners }) => {
-// //     const navigate = useNavigate();
-// //     const [searchTerm, setSearchTerm] = useState('');
-// //     const [filterStatus, setFilterStatus] = useState('all'); // 'all', 'active', 'pending'
-
-// //     // ─── SMART GROUPING: EXTRACT UNIQUE HUMANS ───────────────────────────────
-// //     const directoryData = useMemo(() => {
-// //         const profileMap = new Map<string, any>();
-
-// //         learners.forEach(l => {
-// //             //  GHOST SHIELD
-// //             // Completely ignore any learner record that has no full name or no ID number
-// //             if (!l.fullName || l.fullName.trim() === '' || !l.idNumber || l.idNumber.trim() === '') {
-// //                 return;
-// //             }
-
-// //             const humanId = l.learnerId || l.id;
-
-// //             if (!profileMap.has(humanId)) {
-// //                 profileMap.set(humanId, {
-// //                     learnerId: humanId,
-// //                     fullName: l.fullName,
-// //                     idNumber: l.idNumber,
-// //                     email: l.email,
-// //                     phone: l.phone || l.mobile,
-// //                     authStatus: l.authStatus || 'pending',
-// //                     isArchived: l.isArchived,
-// //                     enrollmentCount: 1,
-// //                     latestCohort: l.cohortId,
-// //                 });
-// //             } else {
-// //                 const existing = profileMap.get(humanId);
-// //                 existing.enrollmentCount += 1;
-// //                 if (!l.isArchived) existing.isArchived = false;
-// //             }
-// //         });
-
-// //         let results = Array.from(profileMap.values());
-
-// //         // Apply Status Filter
-// //         if (filterStatus !== 'all') {
-// //             if (filterStatus === 'active') {
-// //                 results = results.filter(p => p.authStatus === 'active');
-// //             } else if (filterStatus === 'pending') {
-// //                 results = results.filter(p => p.authStatus !== 'active');
-// //             }
-// //         }
-
-// //         // Apply Text Search
-// //         if (searchTerm.trim()) {
-// //             const s = searchTerm.toLowerCase();
-// //             results = results.filter(p =>
-// //                 (p.fullName && p.fullName.toLowerCase().includes(s)) ||
-// //                 (p.idNumber && p.idNumber.includes(s)) ||
-// //                 (p.email && p.email.toLowerCase().includes(s))
-// //             );
-// //         }
-
-// //         //  Robust Sorting. Falls back to empty string if undefined to prevent localeCompare crash
-// //         return results.sort((a, b) => {
-// //             const nameA = String(a.fullName || '');
-// //             const nameB = String(b.fullName || '');
-// //             return nameA.localeCompare(nameB);
-// //         });
-// //     }, [learners, searchTerm, filterStatus]);
-
-// //     return (
-// //         <div className="wm-root animate-fade-in">
-
-// //             {/* ── PAGE HEADER (Reusing wm-page-header styling) ── */}
-// //             <div className="wm-page-header">
-// //                 <div className="wm-page-header__left">
-// //                     <div className="wm-page-header__icon"><Users size={22} /></div>
-// //                     <div>
-// //                         <h1 className="wm-page-header__title">Master Directory</h1>
-// //                         <p className="wm-page-header__desc">
-// //                             {directoryData.length} unique individual{directoryData.length !== 1 ? 's' : ''} registered on the platform.
-// //                         </p>
-// //                     </div>
-// //                 </div>
-// //             </div>
-
-// //             {/* ── TOOLBAR (Reusing wm-toolbar styling) ── */}
-// //             <div className="wm-toolbar" style={{ flexWrap: 'wrap' }}>
-// //                 {/* Search Bar */}
-// //                 <div className="wm-search" style={{ flex: '1 1 250px' }}>
-// //                     <Search size={15} className="wm-search__icon" />
-// //                     <input
-// //                         type="text"
-// //                         className="wm-search__input"
-// //                         placeholder="Search by name, ID or email…"
-// //                         value={searchTerm}
-// //                         onChange={e => setSearchTerm(e.target.value)}
-// //                     />
-// //                     {searchTerm && (
-// //                         <button className="wm-search__clear" onClick={() => setSearchTerm('')}><X size={13} /></button>
-// //                     )}
-// //                 </div>
-
-// //                 {/* Status Filter */}
-// //                 <div className="wm-search" style={{ flex: 'none', minWidth: '180px' }}>
-// //                     <Filter size={15} className="wm-search__icon" />
-// //                     <select
-// //                         className="wm-search__input"
-// //                         value={filterStatus}
-// //                         onChange={e => setFilterStatus(e.target.value)}
-// //                         style={{ cursor: 'pointer' }}
-// //                     >
-// //                         <option value="all">All Statuses</option>
-// //                         <option value="active">Active</option>
-// //                         <option value="pending">Pending / Invited</option>
-// //                     </select>
-// //                 </div>
-
-// //                 <div className="wm-toolbar__count">
-// //                     {directoryData.length} learner{directoryData.length !== 1 ? 's' : ''}
-// //                 </div>
-// //             </div>
-
-// //             {/* ── TABLE (Restored original mlab-table structure) ── */}
-// //             <div className="mlab-table-wrap">
-// //                 <table className="mlab-table">
-// //                     <thead>
-// //                         <tr>
-// //                             <th>Learner Identity</th>
-// //                             <th>Contact Info</th>
-// //                             <th>Auth Status</th>
-// //                             <th>History</th>
-// //                             <th style={{ textAlign: 'right' }}>Actions</th>
-// //                         </tr>
-// //                     </thead>
-// //                     <tbody>
-// //                         {directoryData.length > 0 ? directoryData.map(profile => (
-// //                             <tr key={profile.learnerId}>
-
-// //                                 {/* Identity */}
-// //                                 <td>
-// //                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-// //                                         <span style={{ fontWeight: 'bold', color: 'var(--mlab-blue)', fontSize: '0.95rem' }}>
-// //                                             {profile.fullName}
-// //                                         </span>
-// //                                         <span style={{ fontSize: '0.8rem', color: 'var(--mlab-grey)' }}>
-// //                                             ID: {profile.idNumber}
-// //                                         </span>
-// //                                     </div>
-// //                                 </td>
-
-// //                                 {/* Contact */}
-// //                                 <td>
-// //                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-// //                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', color: 'var(--mlab-blue)' }}>
-// //                                             <Mail size={12} color="var(--mlab-grey-light)" />
-// //                                             <span>{profile.email || <em style={{ color: 'var(--mlab-grey-light)' }}>No email</em>}</span>
-// //                                         </div>
-// //                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', color: 'var(--mlab-grey)' }}>
-// //                                             <Phone size={12} color="var(--mlab-grey-light)" />
-// //                                             <span>{profile.phone || <em style={{ color: 'var(--mlab-grey-light)' }}>No phone</em>}</span>
-// //                                         </div>
-// //                                     </div>
-// //                                 </td>
-
-// //                                 {/* Auth Status */}
-// //                                 <td>
-// //                                     {profile.authStatus === 'active' ? (
-// //                                         <span className="mlab-badge mlab-badge--active" style={{ padding: '4px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 'bold' }}>
-// //                                             <UserCheck size={12} /> Active
-// //                                         </span>
-// //                                     ) : (
-// //                                         <span className="mlab-badge mlab-badge--draft" style={{ padding: '4px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 'bold' }}>
-// //                                             <ShieldAlert size={12} /> Pending / Invited
-// //                                         </span>
-// //                                     )}
-// //                                 </td>
-
-// //                                 {/* Enrollments */}
-// //                                 <td>
-// //                                     <span style={{
-// //                                         display: 'inline-flex', alignItems: 'center', gap: '6px',
-// //                                         fontSize: '0.75rem', fontWeight: 'bold', textTransform: 'uppercase',
-// //                                         background: profile.enrollmentCount > 1 ? '#e0e7ff' : '#f1f5f9',
-// //                                         color: profile.enrollmentCount > 1 ? '#3730a3' : '#475569',
-// //                                         padding: '4px 8px', borderRadius: '4px', border: `1px solid ${profile.enrollmentCount > 1 ? '#c7d2fe' : '#e2e8f0'}`
-// //                                     }}>
-// //                                         <GraduationCap size={14} />
-// //                                         {profile.enrollmentCount} {profile.enrollmentCount === 1 ? 'Enrollment' : 'Enrollments'}
-// //                                     </span>
-// //                                 </td>
-
-// //                                 {/* Actions */}
-// //                                 <td style={{ textAlign: 'right' }}>
-// //                                     <button
-// //                                         className="wm-btn wm-btn--ghost"
-// //                                         onClick={() => navigate(`/admin/learners/${profile.learnerId}`)}
-// //                                         style={{ fontSize: '0.7rem', padding: '4px 10px' }}
-// //                                     >
-// //                                         <Eye size={13} /> View 360° Profile
-// //                                     </button>
-// //                                 </td>
-// //                             </tr>
-// //                         )) : (
-// //                             <tr>
-// //                                 <td colSpan={5} style={{ padding: 0 }}>
-// //                                     {/* ── EMPTY STATE (Reusing wm-empty styling) ── */}
-// //                                     <div className="wm-empty" style={{ margin: '2rem', border: 'none', background: 'transparent' }}>
-// //                                         <div className="wm-empty__icon"><Users size={36} /></div>
-// //                                         <p className="wm-empty__title">
-// //                                             {searchTerm || filterStatus !== 'all' ? 'No matches found' : 'No Learners Found'}
-// //                                         </p>
-// //                                         <p className="wm-empty__desc">
-// //                                             {searchTerm || filterStatus !== 'all'
-// //                                                 ? 'Try adjusting your search or filter criteria.'
-// //                                                 : 'No learners have registered on the platform yet.'}
-// //                                         </p>
-// //                                     </div>
-// //                                 </td>
-// //                             </tr>
-// //                         )}
-// //                     </tbody>
-// //                 </table>
-// //             </div>
-// //         </div>
-// //     );
-// // };

@@ -9,18 +9,16 @@ import {
     Clock, X, FileText, Search,
     Trash2, UserX, Loader2, Info,
     Plus, Link, Edit3, ShieldAlert,
-    Save, ExternalLink, CheckCircle2, AlertCircle
+    Save, AlertCircle, User, Tag, Layers
 } from 'lucide-react';
 import { useToast, ToastContainer } from '../../common/Toast/Toast';
 import { createPortal } from 'react-dom';
 import moment from 'moment';
 import { StatusModal, type StatusModalProps } from '../../common/StatusModal/StatusModal';
-
-// --- STYLES ---
-import '../../../components/admin/LearnerFormModal/LearnerFormModal.css';
-import '../../admin/WorkplacesManager/WorkplacesManager.css';
-import '../CohortsView/CohortsView.css';
+import { useStickyDockOffset } from '../../../hooks/useStickyDockOffset';
 import Loader from '../../common/Loader/Loader';
+
+import '../DashboardOverview/DashboardOverview.css';
 
 // --- Interfaces ---
 interface CoachingSession {
@@ -50,6 +48,64 @@ interface CoachingSession {
     systemNote?: string;
     cohortId?: string;
 }
+
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const CoachingStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+    onClick?: () => void;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    const numericVal = typeof value === 'number' ? value : pct;
+
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`do-card do-t-${tone} ${onClick ? 'is-link' : ''}`}
+            style={{ ['--i' as any]: index }}
+        >
+            <span className="do-card__top">
+                <span className="do-card__icon">{icon}</span>
+                <span className="do-card__label">{label}</span>
+                <span className="do-status">{status}</span>
+            </span>
+
+            <span className="do-card__figure">
+                <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+                {ofText && <span className="do-card__of">{ofText}</span>}
+            </span>
+
+            <SegmentedMeter pct={pct} value={numericVal} />
+
+            <span className="do-card__foot">
+                <span>{hint}</span>
+            </span>
+        </Tag>
+    );
+};
 
 // ─── MANAGE SESSION MODAL (Notes & Link Editor for Staff) ───
 const ManageSessionModal: React.FC<{
@@ -85,7 +141,7 @@ const ManageSessionModal: React.FC<{
 
             await updateDoc(doc(db, 'coaching_sessions', session.id), payload);
 
-            // 🚀 BIDIRECTIONAL SYNC: AUTO-UNLOCK LINKED ASSESSMENT WITH COMPLETE REMEDIATION PAYLOAD
+            // BIDIRECTIONAL SYNC: AUTO-UNLOCK LINKED ASSESSMENT WITH COMPLETE REMEDIATION PAYLOAD
             if (markComplete && session.assessmentId) {
                 try {
                     const subQ = query(
@@ -132,7 +188,6 @@ const ManageSessionModal: React.FC<{
                             learnerDeclaration: deleteField(),
                             coachingRequested: deleteField(),
                             coachingRequestedAt: deleteField(),
-                            // Clear termination & breach flags from previous attempt
                             isTerminated: deleteField(),
                             terminatedAt: deleteField(),
                             terminationReason: deleteField(),
@@ -179,74 +234,74 @@ const ManageSessionModal: React.FC<{
     };
 
     return createPortal(
-        <div className="lfm-overlay" onClick={onClose} style={{ zIndex: 99999 }}>
-            <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', width: '90%' }}>
-                <div className="lfm-header">
-                    <h2 className="lfm-header__title"><Edit3 size={16} /> Manage Support Session</h2>
-                    <button className="lfm-close-btn" type="button" onClick={onClose} disabled={isSaving}><X size={20} /></button>
+        <div className="do-page do-modal-overlay" onClick={onClose}>
+            <div className="do-modal do-t-info" onClick={e => e.stopPropagation()} style={{ maxWidth: 580 }}>
+                <div className="do-modal__head">
+                    <div className="do-card__icon"><Edit3 size={18} /></div>
+                    <div className="do-modal__titles">
+                        <h2>Manage Support Session</h2>
+                        <p>{session.learnerName} · {moment(session.dateTime).format('DD MMM YYYY, HH:mm')}</p>
+                    </div>
+                    <button type="button" className="do-modal__close" onClick={onClose} disabled={isSaving}>
+                        <X size={16} />
+                    </button>
                 </div>
 
-                <div className="lfm-body">
+                <div className="do-modal__body" style={{ maxHeight: '75vh', overflowY: 'auto' }}>
                     {session.requiresManualLink && !session.meetLink && (
-                        <div style={{ background: '#fff1f2', borderLeft: '4px solid #e11d48', padding: '10px 12px', marginBottom: '1rem', borderRadius: '4px', fontSize: '0.8rem', color: '#be123c', display: 'flex', gap: '8px', alignItems: 'center' }}>
-                            <ShieldAlert size={16} /> <span><strong>Action Required:</strong> Please attach a Google Meet or Zoom link below to schedule this session.</span>
+                        <div className="do-status do-t-crit" style={{ width: '100%', whiteSpace: 'normal', padding: '8px 12px', lineHeight: 1.45 }}>
+                            <ShieldAlert size={15} style={{ flexShrink: 0 }} />
+                            <span><strong>Action Required:</strong> Please attach a Google Meet or Zoom link below to schedule this session.</span>
                         </div>
                     )}
 
-                    <div className="lfm-section-hdr"><Info size={13} /> Session Details</div>
-                    <div className="lfm-grid">
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Learner</label>
-                            <div className="lfm-input" style={{ background: '#f8fafc', color: 'var(--mlab-blue)', fontWeight: 600, border: '1px solid var(--mlab-border)' }}>
-                                {session.learnerName}
-                            </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                        <div className="do-modal__subject">
+                            <span>Learner</span>
+                            <strong>{session.learnerName}</strong>
                         </div>
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Topic</label>
-                            <div className="lfm-input" style={{ background: '#f1f5f9', color: 'var(--mlab-grey)', border: '1px solid var(--mlab-border)', cursor: 'not-allowed' }}>
-                                {session.topic}
-                            </div>
-                        </div>
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Meeting Link (Google Meet / Zoom)</label>
-                            <div style={{ position: 'relative' }}>
-                                <Link size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--mlab-grey)' }} />
-                                <input
-                                    type="url"
-                                    className="lfm-input"
-                                    placeholder="Paste https://meet.google.com/... link here"
-                                    value={meetLink}
-                                    onChange={e => setMeetLink(e.target.value)}
-                                    style={{ paddingLeft: '32px', borderColor: (!meetLink && session.requiresManualLink) ? '#fca5a5' : 'var(--mlab-border)' }}
-                                />
-                            </div>
+                        <div className="do-modal__subject">
+                            <span>Topic</span>
+                            <strong>{session.topic}</strong>
                         </div>
                     </div>
 
-                    <div className="lfm-section-hdr" style={{ marginTop: '0.5rem' }}><FileText size={13} /> Post-Session Documentation</div>
-                    <div className="lfm-grid">
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Coaching Notes</label>
-                            <textarea
-                                className="lfm-input"
-                                rows={6}
-                                placeholder="Detail what was discussed, what the learner struggled with, and agreed next steps..."
-                                value={notes}
-                                onChange={e => setNotes(e.target.value)}
-                                style={{ resize: 'vertical' }}
+                    <div className="do-modal__field">
+                        <label>Meeting Link (Google Meet / Zoom)</label>
+                        <div className="do-field" style={{ width: '100%', height: 38 }}>
+                            <Link size={14} />
+                            <input
+                                type="url"
+                                placeholder="Paste https://meet.google.com/... link here"
+                                value={meetLink}
+                                onChange={e => setMeetLink(e.target.value)}
+                                style={{ width: '100%' }}
                             />
                         </div>
                     </div>
+
+                    <div className="do-modal__field">
+                        <label>Post-Session Coaching Notes</label>
+                        <textarea
+                            rows={5}
+                            placeholder="Detail what was discussed, what the learner struggled with, and agreed next steps..."
+                            value={notes}
+                            onChange={e => setNotes(e.target.value)}
+                            style={{ resize: 'vertical' }}
+                        />
+                    </div>
                 </div>
 
-                <div className="lfm-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <button type="button" className="lfm-btn lfm-btn--ghost" onClick={onClose} disabled={isSaving}>Cancel</button>
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                        <button type="button" className="lfm-btn lfm-btn--outline" style={{ color: 'var(--mlab-blue)' }} onClick={() => handleSaveUpdates(false)} disabled={isSaving}>
-                            {isSaving ? <Loader2 size={13} className="lfm-spin" /> : <Save size={13} />} Save Link & Details
+                <div className="do-modal__foot" style={{ justifyContent: 'space-between' }}>
+                    <button type="button" className="do-btn do-btn--outline" onClick={onClose} disabled={isSaving}>
+                        Cancel
+                    </button>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                        <button type="button" className="do-btn do-btn--outline" onClick={() => handleSaveUpdates(false)} disabled={isSaving}>
+                            {isSaving ? <Loader2 size={13} className="spin" /> : <Save size={13} />} Save Details
                         </button>
-                        <button type="button" className="lfm-btn lfm-btn--primary" onClick={() => handleSaveUpdates(true)} disabled={isSaving}>
-                            {isSaving ? <Loader2 size={13} className="lfm-spin" /> : <CheckCircle size={13} />} Mark as Completed
+                        <button type="button" className="do-btn do-btn--accent" onClick={() => handleSaveUpdates(true)} disabled={isSaving}>
+                            {isSaving ? <Loader2 size={13} className="spin" /> : <CheckCircle size={13} />} Mark Completed
                         </button>
                     </div>
                 </div>
@@ -308,58 +363,61 @@ const LearnerRequestModal: React.FC<{
     };
 
     return createPortal(
-        <div className="lfm-overlay" onClick={onClose} style={{ zIndex: 99999 }}>
-            <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '520px', width: '90%' }}>
-                <div className="lfm-header">
-                    <h2 className="lfm-header__title"><MessageSquare size={16} /> Request 1-on-1 Coaching</h2>
-                    <button className="lfm-close-btn" type="button" onClick={onClose} disabled={isSubmitting}><X size={20} /></button>
+        <div className="do-page do-modal-overlay" onClick={onClose}>
+            <div className="do-modal do-t-ok" onClick={e => e.stopPropagation()} style={{ maxWidth: 500 }}>
+                <div className="do-modal__head">
+                    <div className="do-card__icon"><MessageSquare size={18} /></div>
+                    <div className="do-modal__titles">
+                        <h2>Request 1-on-1 Coaching</h2>
+                        <p>Schedule an academic or remediation session with a facilitator.</p>
+                    </div>
+                    <button type="button" className="do-modal__close" onClick={onClose} disabled={isSubmitting}>
+                        <X size={16} />
+                    </button>
                 </div>
 
-                <div className="lfm-body">
-                    <p style={{ margin: '0 0 1rem 0', fontSize: '0.85rem', color: 'var(--mlab-grey)', lineHeight: 1.5 }}>
-                        Request a 1-on-1 academic or remediation session with a facilitator. Your request will be reviewed and assigned.
-                    </p>
+                <div className="do-modal__body">
+                    <div className="do-modal__field">
+                        <label>Session Topic / Subject <em>*</em></label>
+                        <input
+                            type="text"
+                            className="do-field"
+                            style={{ width: '100%', height: 38 }}
+                            value={topic}
+                            onChange={e => setTopic(e.target.value)}
+                            placeholder="e.g. Guidance on Module 2 Practical Assessment"
+                        />
+                    </div>
 
-                    <div className="lfm-grid">
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Session Topic / Subject *</label>
-                            <input
-                                type="text"
-                                className="lfm-input"
-                                value={topic}
-                                onChange={e => setTopic(e.target.value)}
-                                placeholder="e.g. Guidance on Module 2 Practical Assessment"
-                            />
-                        </div>
+                    <div className="do-modal__field">
+                        <label>Specific Questions / Reasons</label>
+                        <textarea
+                            rows={3}
+                            value={reason}
+                            onChange={e => setReason(e.target.value)}
+                            placeholder="Explain what concepts or topics you would like assistance with..."
+                            style={{ resize: 'vertical' }}
+                        />
+                    </div>
 
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Specific Questions / Reasons</label>
-                            <textarea
-                                className="lfm-input"
-                                rows={3}
-                                value={reason}
-                                onChange={e => setReason(e.target.value)}
-                                placeholder="Explain what concepts or topics you would like assistance with..."
-                                style={{ resize: 'vertical' }}
-                            />
-                        </div>
-
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Preferred Date & Time</label>
-                            <input
-                                type="datetime-local"
-                                className="lfm-input"
-                                value={preferredDate}
-                                onChange={e => setPreferredDate(e.target.value)}
-                            />
-                        </div>
+                    <div className="do-modal__field">
+                        <label>Preferred Date &amp; Time</label>
+                        <input
+                            type="datetime-local"
+                            className="do-field"
+                            style={{ width: '100%', height: 38 }}
+                            value={preferredDate}
+                            onChange={e => setPreferredDate(e.target.value)}
+                        />
                     </div>
                 </div>
 
-                <div className="lfm-footer" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <button type="button" className="lfm-btn lfm-btn--ghost" onClick={onClose} disabled={isSubmitting}>Cancel</button>
-                    <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleLearnerSubmit} disabled={isSubmitting}>
-                        {isSubmitting ? <><Loader2 size={13} className="lfm-spin" /> Submitting…</> : <><CheckCircle size={13} /> Submit Request</>}
+                <div className="do-modal__foot">
+                    <button type="button" className="do-btn do-btn--outline" onClick={onClose} disabled={isSubmitting}>
+                        Cancel
+                    </button>
+                    <button type="button" className="do-btn do-btn--accent" onClick={handleLearnerSubmit} disabled={isSubmitting}>
+                        {isSubmitting ? <><Loader2 size={13} className="spin" /> Submitting…</> : <><CheckCircle size={13} /> Submit Request</>}
                     </button>
                 </div>
             </div>
@@ -433,56 +491,87 @@ const StaffCreateSessionModal: React.FC<{
     };
 
     return createPortal(
-        <div className="lfm-overlay" onClick={onClose} style={{ zIndex: 99999 }}>
-            <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', width: '90%' }}>
-                <div className="lfm-header">
-                    <h2 className="lfm-header__title"><Calendar size={16} /> Schedule Session</h2>
-                    <button className="lfm-close-btn" type="button" onClick={onClose} disabled={isSaving}><X size={20} /></button>
+        <div className="do-page do-modal-overlay" onClick={onClose}>
+            <div className="do-modal do-t-info" onClick={e => e.stopPropagation()} style={{ maxWidth: 560 }}>
+                <div className="do-modal__head">
+                    <div className="do-card__icon"><Calendar size={18} /></div>
+                    <div className="do-modal__titles">
+                        <h2>Schedule Support Session</h2>
+                        <p>Allocate a 1-on-1 coaching or remediation meeting with a learner.</p>
+                    </div>
+                    <button type="button" className="do-modal__close" onClick={onClose} disabled={isSaving}>
+                        <X size={16} />
+                    </button>
                 </div>
 
-                <div className="lfm-body">
-                    <div className="lfm-grid">
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Learner *</label>
-                            <select className="lfm-input" value={selectedLearnerId} onChange={e => setSelectedLearnerId(e.target.value)}>
-                                <option value="">-- Select Learner --</option>
-                                {activeLearners.map(l => (
-                                    <option key={l.id} value={l.id}>{l.fullName} ({l.idNumber || l.email})</option>
-                                ))}
+                <div className="do-modal__body">
+                    <div className="do-modal__field">
+                        <label>Learner <em>*</em></label>
+                        <select value={selectedLearnerId} onChange={e => setSelectedLearnerId(e.target.value)}>
+                            <option value="">-- Select Learner --</option>
+                            {activeLearners.map(l => (
+                                <option key={l.id} value={l.id}>{l.fullName} ({l.idNumber || l.email})</option>
+                            ))}
+                        </select>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                        <div className="do-modal__field">
+                            <label>Category <em>*</em></label>
+                            <select value={category} onChange={e => setCategory(e.target.value)}>
+                                <option value="Academic Support & Remediation">Academic Support &amp; Remediation</option>
+                                <option value="Missed Assessment Re-schedule Request">Missed Assessment Re-schedule</option>
+                                <option value="Career Guidance & Placement">Career Guidance &amp; Placement</option>
+                                <option value="Wellness & Personal Support">Wellness &amp; Personal Support</option>
+                                <option value="General Check-in">General Check-in</option>
                             </select>
                         </div>
-                        <div className="lfm-fg">
-                            <label>Category *</label>
-                            <select className="lfm-input" value={category} onChange={e => setCategory(e.target.value)}>
-                                <option value="Academic Support & Remediation">📚 Academic Support & Remediation</option>
-                                <option value="Missed Assessment Re-schedule Request">⚠️ Missed Assessment Re-schedule</option>
-                                <option value="Career Guidance & Placement">💼 Career Guidance & Placement</option>
-                                <option value="Wellness & Personal Support">🧠 Wellness & Personal Support</option>
-                                <option value="General Check-in">💬 General Check-in</option>
-                            </select>
+
+                        <div className="do-modal__field">
+                            <label>Date &amp; Time <em>*</em></label>
+                            <input
+                                type="datetime-local"
+                                className="do-field"
+                                style={{ width: '100%', height: 38 }}
+                                value={dateTime}
+                                onChange={e => setDateTime(e.target.value)}
+                            />
                         </div>
-                        <div className="lfm-fg">
-                            <label>Date & Time *</label>
-                            <input type="datetime-local" className="lfm-input" value={dateTime} onChange={e => setDateTime(e.target.value)} />
+                    </div>
+
+                    <div className="do-modal__field">
+                        <label>Meeting Link (Google Meet / Zoom)</label>
+                        <div className="do-field" style={{ width: '100%', height: 38 }}>
+                            <Link size={14} />
+                            <input
+                                type="url"
+                                placeholder="https://meet.google.com/..."
+                                value={meetLink}
+                                onChange={e => setMeetLink(e.target.value)}
+                                style={{ width: '100%' }}
+                            />
                         </div>
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Meeting Link (Google Meet / Zoom)</label>
-                            <div style={{ position: 'relative' }}>
-                                <Link size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--mlab-grey)' }} />
-                                <input type="url" className="lfm-input" placeholder="https://meet.google.com/..." value={meetLink} onChange={e => setMeetLink(e.target.value)} style={{ paddingLeft: '32px' }} />
-                            </div>
-                        </div>
-                        <div className="lfm-fg lfm-fg--full">
-                            <label>Topic / Reason *</label>
-                            <input type="text" className="lfm-input" placeholder="What will this session cover?" value={topic} onChange={e => setTopic(e.target.value)} />
-                        </div>
+                    </div>
+
+                    <div className="do-modal__field">
+                        <label>Topic / Reason <em>*</em></label>
+                        <input
+                            type="text"
+                            className="do-field"
+                            style={{ width: '100%', height: 38 }}
+                            placeholder="What will this session cover?"
+                            value={topic}
+                            onChange={e => setTopic(e.target.value)}
+                        />
                     </div>
                 </div>
 
-                <div className="lfm-footer">
-                    <button type="button" className="lfm-btn lfm-btn--ghost" onClick={onClose} disabled={isSaving}>Cancel</button>
-                    <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleSubmit} disabled={isSaving}>
-                        {isSaving ? <><Loader2 size={13} className="lfm-spin" /> Saving…</> : <><CheckCircle size={13} /> Schedule Session</>}
+                <div className="do-modal__foot">
+                    <button type="button" className="do-btn do-btn--outline" onClick={onClose} disabled={isSaving}>
+                        Cancel
+                    </button>
+                    <button type="button" className="do-btn do-btn--accent" onClick={handleSubmit} disabled={isSaving}>
+                        {isSaving ? <><Loader2 size={13} className="spin" /> Saving…</> : <><CheckCircle size={13} /> Schedule Session</>}
                     </button>
                 </div>
             </div>
@@ -495,6 +584,8 @@ const StaffCreateSessionModal: React.FC<{
 export const CoachingScheduleView: React.FC = () => {
     const { user, learners = [], fetchLearners, cohorts = [], staff = [], fetchStaff, fetchCohorts } = useStore() as any;
     const toast = useToast();
+    const { dockRef } = useStickyDockOffset();
+
     const [sessions, setSessions] = useState<CoachingSession[]>([]);
     const [loading, setLoading] = useState(true);
     const [filter, setFilter] = useState<'upcoming' | 'pending_notes' | 'completed' | 'cancelled' | 'all'>('all');
@@ -516,7 +607,6 @@ export const CoachingScheduleView: React.FC = () => {
         if (cohorts.length === 0 && fetchCohorts) fetchCohorts();
     }, [isLearner, learners, fetchLearners, staff.length, fetchStaff, cohorts.length, fetchCohorts]);
 
-    // RESOLVE ALL LEARNER IDENTIFIERS (UID, SA ID, EMAIL, DOC ID)
     const myLearnerDoc = useMemo(() => {
         return learners.find((l: any) => l.authUid === user?.uid || l.email === user?.email || l.id === user?.uid);
     }, [learners, user]);
@@ -548,7 +638,7 @@ export const CoachingScheduleView: React.FC = () => {
             .map((c: any) => c.id);
     }, [cohorts, user?.uid, myStaffId]);
 
-    // REAL-TIME FIRESTORE LISTENER (Client-side matching for multi-ID robustness)
+    // REAL-TIME FIRESTORE LISTENER
     useEffect(() => {
         if (!user?.uid) return;
 
@@ -626,7 +716,7 @@ export const CoachingScheduleView: React.FC = () => {
                 status: 'cancelled'
             });
             toast.success(isPast ? "Session marked as missed." : "Session cancelled.");
-        } catch (err: any) {
+        } catch {
             toast.error("Failed to update session.");
         }
     };
@@ -661,11 +751,11 @@ export const CoachingScheduleView: React.FC = () => {
     }, [sessions]);
 
     const tabConfigs = [
-        { id: 'all', label: 'All', count: stats.all, alert: false },
+        { id: 'all', label: 'All Sessions', count: stats.all, alert: false },
         { id: 'upcoming', label: 'Upcoming / Requested', count: stats.upcoming, alert: false },
         { id: 'pending_notes', label: 'Pending Notes', count: stats.pending_notes, alert: stats.pending_notes > 0 },
         { id: 'completed', label: 'Completed', count: stats.completed, alert: false },
-        { id: 'cancelled', label: 'Cancelled', count: stats.cancelled, alert: false }
+        { id: 'cancelled', label: 'Missed / Cancelled', count: stats.cancelled, alert: false }
     ];
 
     const filteredSessions = useMemo(() => {
@@ -680,14 +770,14 @@ export const CoachingScheduleView: React.FC = () => {
                 if (st === 'completed' || st === 'cancelled' || st === 'declined' || st === 'missed') return false;
                 if (st === 'pending_notes') return false;
                 if (st === 'scheduled' && isPast) return false;
-                return true;
-            }
-            if (filter === 'pending_notes') {
+            } else if (filter === 'pending_notes') {
                 if (st === 'completed' || st === 'cancelled' || st === 'declined' || st === 'missed') return false;
-                return st === 'pending_notes' || (st === 'scheduled' && isPast);
+                if (!(st === 'pending_notes' || (st === 'scheduled' && isPast))) return false;
+            } else if (filter === 'completed') {
+                if (st !== 'completed') return false;
+            } else if (filter === 'cancelled') {
+                if (!(st === 'cancelled' || st === 'declined' || st === 'missed')) return false;
             }
-            if (filter === 'completed') return st === 'completed';
-            if (filter === 'cancelled') return st === 'cancelled' || st === 'declined' || st === 'missed';
 
             if (searchTerm.trim()) {
                 const term = searchTerm.toLowerCase().trim();
@@ -707,8 +797,12 @@ export const CoachingScheduleView: React.FC = () => {
         });
     }, [sessions, filter, searchTerm]);
 
+    const upcomingPct = stats.all > 0 ? Math.round((stats.upcoming / stats.all) * 100) : 0;
+    const pendingNotesPct = stats.all > 0 ? Math.round((stats.pending_notes / stats.all) * 100) : 0;
+    const completedPct = stats.all > 0 ? Math.round((stats.completed / stats.all) * 100) : 0;
+
     return (
-        <div className="wm-root animate-fade-in">
+        <div className="do-page do-reg-page" style={{ padding: 0 }}>
             <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
 
             {statusModal && createPortal(
@@ -750,268 +844,342 @@ export const CoachingScheduleView: React.FC = () => {
                 />
             )}
 
-            {/* ── PAGE HEADER ── */}
-            <div className="wm-page-header">
-                <div className="wm-page-header__left">
-                    <div className="wm-page-header__icon"><Video size={22} /></div>
+            {/* ── LAYER 1 · HERO ── */}
+            <header className="do-hero">
+                <div className="do-hero__left">
+                    <div className="do-hero__icon"><Video size={28} /></div>
                     <div>
-                        <h1 className="wm-page-header__title">Coaching & Support Schedule</h1>
-                        <p className="wm-page-header__desc">
-                            {isLearner ? 'Track your requested 1-on-1 sessions, scheduled meetings, and facilitator notes.' : 'Manage 1-on-1 sessions, notes, and upcoming student meetings.'}
+                        <span className="do-hero__eyebrow">
+                            {isLearner ? 'Academic Support · 1-on-1 Coaching' : 'Workplace & Support · Coaching Ledger'}
+                        </span>
+                        <h1 className="do-hero__title">Coaching &amp; Support Schedule</h1>
+                        <p className="do-hero__sub">
+                            {isLearner
+                                ? 'Track your requested 1-on-1 sessions, scheduled meetings, and facilitator notes.'
+                                : 'Manage 1-on-1 remediation sessions, meeting links, and post-session documentation.'}
                         </p>
                     </div>
                 </div>
-                <div style={{ display: 'flex', gap: '10px' }}>
+
+                <div className="do-hero__right">
+                    <span className={`do-pill ${stats.pending_notes > 0 ? 'is-warn' : 'is-ok'}`}>
+                        {stats.pending_notes > 0
+                            ? <><Clock size={12} /> {stats.pending_notes} Pending Note{stats.pending_notes !== 1 ? 's' : ''}</>
+                            : <><CheckCircle size={12} /> {stats.all} Total Session{stats.all !== 1 ? 's' : ''}</>}
+                    </span>
+
                     <button
                         type="button"
-                        className="wm-btn wm-btn--primary"
+                        className="do-btn do-btn--accent"
                         onClick={() => isLearner ? setShowLearnerModal(true) : setShowStaffModal(true)}
-                        style={{ background: 'var(--mlab-green)', color: 'var(--mlab-blue)', border: 'none', fontWeight: 800, padding: '10px 16px', fontSize: '0.85rem', display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}
                     >
-                        <Plus size={16} /> {isLearner ? 'Request 1-on-1 Session' : 'Schedule Session'}
+                        <Plus size={14} /> {isLearner ? 'Request 1-on-1 Session' : 'Schedule Session'}
                     </button>
                 </div>
-            </div>
+            </header>
 
-            {/* ── TOP STATS ROW ── */}
-            <div style={{ padding: '0 1.5rem', marginBottom: '1.5rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
-                    <div className="mlab-cohort-card" onClick={() => setFilter('upcoming')} style={{ padding: '1.25rem', borderTopColor: '#0ea5e9', display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '1rem', marginBottom: 0, cursor: 'pointer' }}>
-                        <div style={{ background: '#e0f2fe', padding: '12px', borderRadius: '8px', color: '#0ea5e9' }}><Calendar size={24} /></div>
-                        <div>
-                            <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--mlab-grey)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{isLearner ? 'Upcoming & Requested' : 'Upcoming'}</p>
-                            <h3 style={{ margin: 0, fontSize: '1.5rem', color: 'var(--mlab-blue)' }}>{stats.upcoming}</h3>
-                        </div>
-                    </div>
-                    <div className="mlab-cohort-card" onClick={() => setFilter('pending_notes')} style={{ padding: '1.25rem', borderTopColor: '#ea580c', display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '1rem', marginBottom: 0, cursor: 'pointer' }}>
-                        <div style={{ background: '#ffedd5', padding: '12px', borderRadius: '8px', color: '#ea580c' }}><Clock size={24} /></div>
-                        <div>
-                            <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--mlab-grey)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Pending Notes</p>
-                            <h3 style={{ margin: 0, fontSize: '1.5rem', color: 'var(--mlab-blue)' }}>{stats.pending_notes}</h3>
-                        </div>
-                    </div>
-                    <div className="mlab-cohort-card" onClick={() => setFilter('completed')} style={{ padding: '1.25rem', borderTopColor: '#16a34a', display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '1rem', marginBottom: 0, cursor: 'pointer' }}>
-                        <div style={{ background: '#dcfce7', padding: '12px', borderRadius: '8px', color: '#16a34a' }}><CheckCircle size={24} /></div>
-                        <div>
-                            <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--mlab-grey)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Completed</p>
-                            <h3 style={{ margin: 0, fontSize: '1.5rem', color: 'var(--mlab-blue)' }}>{stats.completed}</h3>
-                        </div>
-                    </div>
-                    <div className="mlab-cohort-card" onClick={() => setFilter('cancelled')} style={{ padding: '1.25rem', borderTopColor: '#e11d48', display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '1rem', marginBottom: 0, cursor: 'pointer' }}>
-                        <div style={{ background: '#ffe4e6', padding: '12px', borderRadius: '8px', color: '#e11d48' }}><UserX size={24} /></div>
-                        <div>
-                            <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--mlab-grey)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Missed / Cancelled</p>
-                            <h3 style={{ margin: 0, fontSize: '1.5rem', color: 'var(--mlab-blue)' }}>{stats.cancelled}</h3>
-                        </div>
-                    </div>
+            {/* ── LAYER 2 · FLOATING KPI CARDS ── */}
+            <section className="do-actions" aria-label="Coaching Schedule Metrics">
+                <CoachingStatCard
+                    index={0}
+                    tone="info"
+                    icon={<Calendar size={18} />}
+                    label={isLearner ? 'Upcoming & Requested' : 'Upcoming Sessions'}
+                    status={`${upcomingPct}% of total`}
+                    value={stats.upcoming}
+                    pct={upcomingPct}
+                    ofText={`of ${stats.all} sessions`}
+                    hint="Scheduled & newly requested meetings"
+                    onClick={() => setFilter('upcoming')}
+                />
+                <CoachingStatCard
+                    index={1}
+                    tone={stats.pending_notes > 0 ? 'warn' : 'ok'}
+                    icon={<Clock size={18} />}
+                    label="Pending Notes"
+                    status={stats.pending_notes > 0 ? 'Action needed' : 'Up to date'}
+                    value={stats.pending_notes}
+                    pct={pendingNotesPct}
+                    ofText="awaiting log"
+                    hint="Past sessions awaiting facilitator notes"
+                    onClick={() => setFilter('pending_notes')}
+                />
+                <CoachingStatCard
+                    index={2}
+                    tone="ok"
+                    icon={<CheckCircle size={18} />}
+                    label="Completed Sessions"
+                    status={`${completedPct}% resolved`}
+                    value={stats.completed}
+                    pct={completedPct}
+                    ofText={`(${stats.cancelled} missed/cancelled)`}
+                    hint="Documented & closed support sessions"
+                    onClick={() => setFilter('completed')}
+                />
+            </section>
+
+            {/* ── LAYER 3 · STICKY CONTROL DOCK (Tabs + Search Toolbar) ── */}
+            <div ref={dockRef} className="do-sticky-dock">
+                <div className="do-att-tabs" role="tablist">
+                    {tabConfigs.map(f => (
+                        <button
+                            key={f.id}
+                            type="button"
+                            className={`do-att-tab ${filter === f.id ? 'is-active' : ''}`}
+                            onClick={() => setFilter(f.id as any)}
+                        >
+                            <span>{f.label}</span>
+                            {f.alert ? (
+                                <span className="do-att-badge">{f.count}</span>
+                            ) : (
+                                <span className="do-chip">{f.count}</span>
+                            )}
+                        </button>
+                    ))}
                 </div>
 
-                {/* ── TOOLBAR WITH INDICATORS ── */}
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', justifyContent: 'space-between', alignItems: 'center', background: 'var(--mlab-white)', padding: '1rem', border: '1px solid var(--mlab-border)', borderRadius: 'var(--radius-sm)' }}>
-                    <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                        {tabConfigs.map(f => (
-                            <button
-                                key={f.id}
-                                onClick={() => setFilter(f.id as any)}
-                                className={`wm-btn ${filter === f.id ? 'wm-btn--primary' : 'wm-btn--ghost'}`}
-                                style={{
-                                    padding: '0.4rem 0.8rem',
-                                    fontSize: '0.75rem',
-                                    background: filter === f.id ? 'var(--mlab-blue)' : 'transparent',
-                                    color: filter === f.id ? 'white' : 'var(--mlab-grey)',
-                                    borderColor: filter === f.id ? 'var(--mlab-blue)' : 'var(--mlab-border)',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '6px'
-                                }}
-                            >
-                                {f.label}
-                                {f.count > 0 && (
-                                    <span style={{
-                                        background: f.alert ? '#ef4444' : (filter === f.id ? 'rgba(255,255,255,0.2)' : 'var(--mlab-bg)'),
-                                        color: f.alert ? 'white' : (filter === f.id ? 'white' : 'var(--mlab-blue)'),
-                                        padding: '2px 6px',
-                                        borderRadius: '12px',
-                                        fontSize: '0.65rem',
-                                        fontWeight: 'bold',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        minWidth: '20px'
-                                    }}>
-                                        {f.count}
-                                    </span>
-                                )}
+                <div className="do-toolbar">
+                    <div className="do-toolbar__left" style={{ flex: 1 }}>
+                        <div className="do-field" style={{ flex: '1 1 260px', maxWidth: 380 }}>
+                            <Search size={14} />
+                            <input
+                                type="text"
+                                placeholder="Search by topic, category or participant…"
+                                value={searchTerm}
+                                onChange={(e) => setSearchTerm(e.target.value)}
+                                style={{ width: '100%' }}
+                            />
+                            {searchTerm && (
+                                <button
+                                    type="button"
+                                    onClick={() => setSearchTerm('')}
+                                    aria-label="Clear search"
+                                    style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
+                                >
+                                    <X size={13} color="var(--do-muted)" />
+                                </button>
+                            )}
+                        </div>
+                    </div>
+
+                    <div className="do-toolbar__right">
+                        {searchTerm && (
+                            <button type="button" className="do-btn do-btn--crit" onClick={() => setSearchTerm('')}>
+                                <X size={13} /> Clear
                             </button>
-                        ))}
-                    </div>
-
-                    <div style={{ height: '36px', border: '1px solid var(--mlab-border)', borderRadius: 'var(--radius-sm)', background: 'white', display: 'flex', alignItems: 'center', minWidth: '250px', overflow: 'hidden' }}>
-                        <Search size={14} color="var(--mlab-grey)" style={{ marginLeft: '12px', flexShrink: 0 }} />
-                        <input
-                            type="text"
-                            placeholder="Search by topic or participant..."
-                            value={searchTerm}
-                            onChange={(e) => setSearchTerm(e.target.value)}
-                            style={{ height: '100%', border: 'none', background: 'transparent', outline: 'none', padding: '0 10px', color: 'var(--mlab-blue)', width: '100%', fontSize: '0.8rem', fontFamily: 'var(--font-body)' }}
-                        />
+                        )}
+                        <span className="do-chip">
+                            Showing {filteredSessions.length} of {stats.all}
+                        </span>
                     </div>
                 </div>
             </div>
 
-            {/* ── SESSIONS LIST ── */}
-            {loading ? (
-                <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--mlab-grey)' }}>
-                    <Loader />
-                </div>
-            ) : filteredSessions.length === 0 ? (
-                <div className="mlab-cohort-empty" style={{ margin: '0 1.5rem' }}>
-                    <Calendar size={44} color="var(--mlab-green)" style={{ opacity: 0.5 }} />
-                    <p className="mlab-cohort-empty__title">No Sessions Found</p>
-                    <p className="mlab-cohort-empty__desc">There are no sessions matching your current filter criteria.</p>
-                </div>
-            ) : (
-                <div className="mlab-cohort-grid" style={{ padding: '0 1.5rem', paddingBottom: '2rem' }}>
-                    {filteredSessions.map(session => {
-                        const nowMs = Date.now();
-                        const sessionTime = new Date(session.dateTime || session.createdAt || 0).getTime();
-                        const isPast = sessionTime <= nowMs;
-                        const isCompleted = session.status === 'completed';
-                        const isCancelled = session.status === 'cancelled' || session.status === 'declined' || session.status === 'missed';
-                        const isPendingNotes = session.status === 'pending_notes' || (session.status === 'scheduled' && isPast);
-                        const isRequested = session.status === 'requested';
-                        const needsLink = !session.meetLink || session.requiresManualLink;
+            {/* ── LAYER 4 · SESSIONS GRID ── */}
+            <div style={{ marginTop: '1.25rem' }}>
+                {loading ? (
+                    <div className="do-panel">
+                        <div className="do-empty" style={{ padding: '3rem' }}>
+                            <Loader />
+                        </div>
+                    </div>
+                ) : filteredSessions.length === 0 ? (
+                    <div className="do-panel">
+                        <div className="do-empty" style={{ flexDirection: 'column', gap: '0.65rem', padding: '3.5rem 1.5rem' }}>
+                            <Calendar size={38} color="var(--do-ink)" />
+                            <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.95rem', letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--do-ink)', fontStyle: 'normal' }}>
+                                No Sessions Found
+                            </strong>
+                            <span>There are no coaching or support sessions matching your current filter criteria.</span>
+                        </div>
+                    </div>
+                ) : (
+                    <div
+                        style={{
+                            display: 'grid',
+                            width: '100%',
+                            gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))',
+                            gap: '1.15rem'
+                        }}
+                    >
+                        {filteredSessions.map(session => {
+                            const nowMs = Date.now();
+                            const sessionTime = new Date(session.dateTime || session.createdAt || 0).getTime();
+                            const isPast = sessionTime <= nowMs;
+                            const isCompleted = session.status === 'completed';
+                            const isCancelled = session.status === 'cancelled' || session.status === 'declined' || session.status === 'missed';
+                            const isPendingNotes = session.status === 'pending_notes' || (session.status === 'scheduled' && isPast);
+                            const isRequested = session.status === 'requested';
+                            const needsLink = !session.meetLink || session.requiresManualLink;
 
-                        return (
-                            <div key={session.id} className="mlab-cohort-card animate-fade-in" style={{ borderLeftColor: needsLink && !isCompleted && !isCancelled ? '#fca5a5' : undefined }}>
-                                <div className="mlab-cohort-card__header">
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
-                                        <h3 className="mlab-cohort-card__name" title={session.learnerName}>{session.learnerName}</h3>
+                            const cardTone: Tone = isCompleted
+                                ? 'ok'
+                                : isCancelled
+                                    ? 'crit'
+                                    : isPendingNotes || (needsLink && !isLearner)
+                                        ? 'warn'
+                                        : 'info';
 
-                                        {isRequested && (
-                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#fef3c7', color: '#b45309', border: '1px solid #fde68a', padding: '2px 6px', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 800, textTransform: 'uppercase', flexShrink: 0 }}>
-                                                <AlertCircle size={10} /> Requested
-                                            </span>
-                                        )}
-                                        {isPendingNotes && (
-                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#ffedd5', color: '#ea580c', padding: '2px 6px', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 800, textTransform: 'uppercase', flexShrink: 0 }}>
-                                                <Clock size={10} /> Pending Notes
-                                            </span>
-                                        )}
-                                        {needsLink && !isLearner && !isCompleted && !isCancelled && (
-                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#fff1f2', color: '#e11d48', padding: '2px 6px', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 800, textTransform: 'uppercase', flexShrink: 0 }}>
-                                                <ShieldAlert size={10} /> Missing Link
-                                            </span>
-                                        )}
-                                    </div>
+                            return (
+                                <div
+                                    key={session.id}
+                                    className={`do-panel do-t-${cardTone}`}
+                                    style={{
+                                        borderTop: '3px solid var(--t)',
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        justifyContent: 'space-between'
+                                    }}
+                                >
+                                    <div>
+                                        {/* Card Header */}
+                                        <div className="do-panel__head" style={{ alignItems: 'flex-start', gap: 10 }}>
+                                            <div className="do-reg-learner" style={{ minWidth: 0, flex: 1 }}>
+                                                <span className="do-reg-avatar">
+                                                    {(session.learnerName || 'L').charAt(0).toUpperCase()}
+                                                </span>
+                                                <div className="do-reg-learner__meta" style={{ minWidth: 0 }}>
+                                                    <strong title={session.learnerName}>{session.learnerName}</strong>
+                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                        <Clock size={10} /> {moment(session.dateTime).format('DD MMM YYYY, HH:mm')}
+                                                    </span>
+                                                </div>
+                                            </div>
 
-                                    <div className="mlab-cohort-card__actions">
-                                        {!isCompleted && !isCancelled && (
-                                            <button
-                                                className="mlab-icon-btn"
-                                                style={{ color: 'var(--mlab-red)', borderColor: 'var(--mlab-red)' }}
-                                                onClick={() => handleCancelClick(session, isPast)}
-                                                title={isPast ? "Mark as No-Show / Missed" : "Cancel Session"}
-                                            >
-                                                <X size={15} />
-                                            </button>
-                                        )}
-                                    </div>
-                                </div>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                                {isCompleted && (
+                                                    <span className="do-status do-t-ok"><CheckCircle size={10} /> Completed</span>
+                                                )}
+                                                {isCancelled && (
+                                                    <span className="do-status do-t-crit"><Trash2 size={10} /> {isPast ? 'Missed' : 'Cancelled'}</span>
+                                                )}
+                                                {isPendingNotes && (
+                                                    <span className="do-status do-t-warn"><Clock size={10} /> Pending Notes</span>
+                                                )}
+                                                {isRequested && (
+                                                    <span className="do-status do-t-warn"><AlertCircle size={10} /> Requested</span>
+                                                )}
+                                                {!isCompleted && !isCancelled && !isPendingNotes && !isRequested && (
+                                                    <span className="do-status do-t-info"><Calendar size={10} /> Scheduled</span>
+                                                )}
 
-                                <div className="mlab-cohort-card__dates">
-                                    <Clock size={14} />
-                                    <span>{moment(session.dateTime).format('DD MMM YYYY, HH:mm')}</span>
-                                </div>
-
-                                <div className="mlab-role-row-stack">
-                                    {session.sessionCategory && (
-                                        <div className="mlab-role-row">
-                                            <div className="mlab-role-dot mlab-role-dot--blue" />
-                                            <span className="mlab-role-label">Category:</span>
-                                            <span className="mlab-role-name">{session.sessionCategory}</span>
+                                                {!isCompleted && !isCancelled && (
+                                                    <button
+                                                        type="button"
+                                                        className="do-btn do-btn--crit do-btn--xs"
+                                                        style={{ width: 26, padding: 0, justifyContent: 'center' }}
+                                                        onClick={() => handleCancelClick(session, isPast)}
+                                                        title={isPast ? "Mark as No-Show / Missed" : "Cancel Session"}
+                                                    >
+                                                        <X size={13} />
+                                                    </button>
+                                                )}
+                                            </div>
                                         </div>
-                                    )}
-                                    <div className="mlab-role-row">
-                                        <div className="mlab-role-dot mlab-role-dot--red" />
-                                        <span className="mlab-role-label">Topic:</span>
-                                        <span className="mlab-role-name" title={session.topic}>{session.topic}</span>
-                                    </div>
-                                    {session.reason && (
-                                        <div className="mlab-role-row">
-                                            <div className="mlab-role-dot" style={{ background: '#0284c7' }} />
-                                            <span className="mlab-role-label">Notes/Questions:</span>
-                                            <span className="mlab-role-name" title={session.reason}>{session.reason}</span>
+
+                                        {/* Card Body */}
+                                        <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                                            {needsLink && !isLearner && !isCompleted && !isCancelled && (
+                                                <div className="do-status do-t-crit" style={{ width: '100%', padding: '5px 8px' }}>
+                                                    <ShieldAlert size={11} /> Missing Meeting Link
+                                                </div>
+                                            )}
+
+                                            <div className="do-modal__subject">
+                                                <span>Session Topic</span>
+                                                <strong style={{ fontSize: '0.86rem' }}>{session.topic}</strong>
+                                            </div>
+
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: '0.78rem' }}>
+                                                {session.sessionCategory && (
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--do-muted)' }}>
+                                                        <Layers size={12} color="var(--do-ink)" style={{ flexShrink: 0 }} />
+                                                        <strong style={{ color: 'var(--do-ink)' }}>Category:</strong>
+                                                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{session.sessionCategory}</span>
+                                                    </div>
+                                                )}
+
+                                                {!isLearner && (
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--do-muted)' }}>
+                                                        <User size={12} color="var(--do-accent-deep)" style={{ flexShrink: 0 }} />
+                                                        <strong style={{ color: 'var(--do-ink)' }}>Staff Host:</strong>
+                                                        <span>{session.assessorName || session.facilitatorName || 'Assigned Educator'}</span>
+                                                    </div>
+                                                )}
+
+                                                {session.reason && (
+                                                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--do-muted)', marginTop: 2 }}>
+                                                        <Tag size={12} color="var(--do-ink)" style={{ flexShrink: 0, marginTop: 3 }} />
+                                                        <span style={{ lineHeight: 1.45 }}>{session.reason}</span>
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            {isCompleted && session.notes && (
+                                                <div className="do-modal__subject" style={{ borderLeftColor: 'var(--do-accent-deep)', background: 'var(--do-accent-bg)' }}>
+                                                    <span style={{ color: 'var(--do-accent-deep)', display: 'flex', alignItems: 'center', gap: 4 }}>
+                                                        <FileText size={11} /> Facilitator Session Notes
+                                                    </span>
+                                                    <div style={{ whiteSpace: 'pre-wrap', maxHeight: 72, overflowY: 'auto', fontSize: '0.78rem', color: 'var(--do-ink)', marginTop: 3 }}>
+                                                        {session.notes}
+                                                    </div>
+                                                </div>
+                                            )}
                                         </div>
-                                    )}
-                                    {!isLearner && (
-                                        <div className="mlab-role-row">
-                                            <div className="mlab-role-dot mlab-role-dot--green" />
-                                            <span className="mlab-role-label">Staff Host:</span>
-                                            <span className="mlab-role-name">{session.assessorName || session.facilitatorName || 'Assigned Educator'}</span>
+                                    </div>
+
+                                    {/* Card Footer */}
+                                    <div
+                                        style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'space-between',
+                                            gap: 8,
+                                            padding: '0.7rem 1.25rem',
+                                            background: 'var(--do-canvas)',
+                                            borderTop: '1px solid var(--do-line)'
+                                        }}
+                                    >
+                                        <span style={{ fontSize: '0.72rem', color: 'var(--do-muted)', fontWeight: 600 }}>
+                                            {session.assessmentId ? 'Assessment Remediation' : 'General Support'}
+                                        </span>
+
+                                        <div className="do-act-row">
+                                            {session.meetLink && !isCancelled && !isCompleted && (
+                                                <a
+                                                    href={session.meetLink}
+                                                    target="_blank"
+                                                    rel="noreferrer"
+                                                    className="do-btn do-btn--accent"
+                                                    style={{ textDecoration: 'none' }}
+                                                >
+                                                    <Video size={12} /> Join
+                                                </a>
+                                            )}
+
+                                            {isLearner && needsLink && !isCompleted && !isCancelled && (
+                                                <span className="do-status do-t-warn">
+                                                    <Clock size={11} /> Awaiting Link
+                                                </span>
+                                            )}
+
+                                            {!isLearner && !isCompleted && !isCancelled && (
+                                                <button
+                                                    type="button"
+                                                    className={`do-btn ${needsLink ? 'do-btn--warn' : 'do-btn--outline'}`}
+                                                    onClick={() => setSelectedSession(session)}
+                                                >
+                                                    {needsLink ? <><Link size={12} /> Add Link</> : isPast ? <><FileText size={12} /> Notes</> : <><Edit3 size={12} /> Edit</>}
+                                                </button>
+                                            )}
                                         </div>
-                                    )}
-                                </div>
-
-                                {isCompleted && session.notes && (
-                                    <div style={{ marginTop: '0.75rem', padding: '0.75rem', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '4px', fontSize: '0.8rem', color: '#166534' }}>
-                                        <strong style={{ color: '#15803d', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '4px' }}>
-                                            <FileText size={13} /> Facilitator Session Notes:
-                                        </strong>
-                                        <div style={{ whiteSpace: 'pre-wrap', maxHeight: '70px', overflowY: 'auto' }}>{session.notes}</div>
-                                    </div>
-                                )}
-
-                                <div className="mlab-cohort-card__footer" style={{ marginTop: 'auto', paddingTop: '1rem' }}>
-                                    <div className="mlab-cohort-card__learner-count">
-                                        {isCompleted ? (
-                                            <span style={{ color: 'var(--mlab-green)' }}><CheckCircle size={14} /> <strong>Completed</strong></span>
-                                        ) : isCancelled ? (
-                                            <span style={{ color: 'var(--mlab-red)' }}><Trash2 size={14} /> <strong>{isPast ? 'Missed' : 'Cancelled'}</strong></span>
-                                        ) : isPendingNotes ? (
-                                            <span style={{ color: '#ea580c' }}><Clock size={14} /> <strong>Pending Notes</strong></span>
-                                        ) : isRequested ? (
-                                            <span style={{ color: '#b45309' }}><AlertCircle size={14} /> <strong>Requested</strong></span>
-                                        ) : (
-                                            <span style={{ color: 'var(--mlab-blue)' }}><Calendar size={14} /> <strong>Scheduled</strong></span>
-                                        )}
-                                    </div>
-
-                                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                                        {session.meetLink && !isCancelled && !isCompleted && (
-                                            <a href={session.meetLink} target="_blank" rel="noreferrer" className="wm-btn wm-btn--ghost" style={{ padding: '0.4rem 0.75rem', fontSize: '0.72rem', borderColor: 'var(--mlab-border)', color: 'var(--mlab-blue)' }}>
-                                                <Video size={13} /> Join
-                                            </a>
-                                        )}
-
-                                        {isLearner && needsLink && !isCompleted && !isCancelled && (
-                                            <span style={{ fontSize: '0.7rem', color: '#ea580c', display: 'flex', alignItems: 'center', gap: '4px', background: '#ffedd5', padding: '4px 8px', borderRadius: '4px', border: '1px solid #fed7aa' }}>
-                                                <Clock size={12} /> Awaiting Link
-                                            </span>
-                                        )}
-
-                                        {!isLearner && !isCompleted && !isCancelled && (
-                                            <button
-                                                className={`wm-btn ${needsLink ? 'wm-btn--warning' : 'wm-btn--ghost'}`}
-                                                style={{
-                                                    padding: '0.4rem 0.75rem',
-                                                    fontSize: '0.72rem',
-                                                    background: needsLink ? '#ffedd5' : '#f8fafc',
-                                                    color: needsLink ? '#ea580c' : 'var(--mlab-blue)',
-                                                    border: `1px solid ${needsLink ? '#fed7aa' : 'var(--mlab-border)'}`
-                                                }}
-                                                onClick={() => setSelectedSession(session)}
-                                            >
-                                                {needsLink ? <><Link size={13} /> Add Link</> : isPast ? <><FileText size={13} /> Notes</> : <><Edit3 size={13} /> Edit</>}
-                                            </button>
-                                        )}
                                     </div>
                                 </div>
-                            </div>
-                        );
-                    })}
-                </div>
-            )}
+                            );
+                        })}
+                    </div>
+                )}
+            </div>
         </div>
     );
 };

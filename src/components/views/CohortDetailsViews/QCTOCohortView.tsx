@@ -12,12 +12,11 @@ import {
     Loader2, RefreshCcw, BookOpen, Filter,
     ChevronRight, History, Award, ShieldCheck,
     HelpCircle, Star, Eye, MapPin, Link as LinkIcon,
-    Trash2,
-    UserCheck,
-    MessagesSquare
+    Trash2, UserCheck, MessagesSquare
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { collection, query, where, onSnapshot, doc, getDocs, writeBatch, increment, getDoc, deleteDoc, limit } from 'firebase/firestore';
+import moment from 'moment';
 import { db } from '../../../lib/firebase';
 import { useStore } from '../../../store/useStore';
 import { Sidebar } from '../../../components/dashboard/Sidebar/Sidebar';
@@ -27,14 +26,131 @@ import { WorkplacePlacementModal } from '../../../components/admin/WorkplacePlac
 import { NotificationBell } from '../../../components/common/NotificationBell/NotificationBell';
 import { CurriculumTraceabilityCard } from '../../../components/admin/facilitator/CurriculumTraceabilityCard';
 import type { DashboardLearner } from '../../../types';
+import { useStickyDockOffset } from '../../../hooks/useStickyDockOffset';
 
-import { ModuleProgressCard } from '../../../components/common/ModuleProgressCard/ModuleProgressCard';
 import { LearnerDropoutModal } from './LearnerDropoutModal';
 import { AILessonPlanModal } from './AILessonPlanModal';
-import moment from 'moment';
 import { StipendExportModal } from '../../common/StipendExportModal/StipendExportModal';
 import { ZoomAttendanceDropZone } from '../attendance/ZoomAttendanceDropZone';
 import { CommunityHub } from '../../../pages/Portfolio/CommunityHub';
+
+import '../DashboardOverview/DashboardOverview.css';
+import '../LearnersView/LearnersView.css';
+
+const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
+const DEFAULT_PAGE_SIZE = 10;
+
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const CohortStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint }) => {
+    const numericVal = typeof value === 'number' ? value : pct;
+
+    return (
+        <div className={`do-card do-t-${tone}`} style={{ ['--i' as any]: index }}>
+            <span className="do-card__top">
+                <span className="do-card__icon">{icon}</span>
+                <span className="do-card__label">{label}</span>
+                <span className="do-status">{status}</span>
+            </span>
+
+            <span className="do-card__figure">
+                <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+                {ofText && <span className="do-card__of">{ofText}</span>}
+            </span>
+
+            <SegmentedMeter pct={pct} value={numericVal} />
+
+            <span className="do-card__foot">
+                <span>{hint}</span>
+            </span>
+        </div>
+    );
+};
+
+const TablePaginationBar: React.FC<{
+    totalItems: number;
+    currentPage: number;
+    itemsPerPage: number;
+    onPageChange: (page: number) => void;
+    onPageSizeChange: (size: number) => void;
+    itemLabel?: string;
+}> = ({ totalItems, currentPage, itemsPerPage, onPageChange, onPageSizeChange, itemLabel = 'records' }) => {
+    if (totalItems === 0) return null;
+
+    const totalPages = Math.max(1, Math.ceil(totalItems / itemsPerPage));
+    const safePage = Math.min(Math.max(1, currentPage), totalPages);
+    const rangeStart = (safePage - 1) * itemsPerPage + 1;
+    const rangeEnd = Math.min(safePage * itemsPerPage, totalItems);
+
+    return (
+        <div className="do-pagination">
+            <span>
+                Showing <strong>{rangeStart}</strong>–<strong>{rangeEnd}</strong> of <strong>{totalItems.toLocaleString()}</strong> {itemLabel}
+            </span>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div className="do-field" style={{ height: 32 }}>
+                    <span>Per page:</span>
+                    <select
+                        value={itemsPerPage}
+                        onChange={e => onPageSizeChange(Number(e.target.value))}
+                        aria-label="Select items per page"
+                    >
+                        {PAGE_SIZE_OPTIONS.map(opt => (
+                            <option key={opt} value={opt}>{opt}</option>
+                        ))}
+                    </select>
+                </div>
+
+                <button
+                    type="button"
+                    className="do-btn do-btn--outline"
+                    onClick={() => onPageChange(safePage - 1)}
+                    disabled={safePage <= 1}
+                >
+                    <ChevronLeft size={14} /> Prev
+                </button>
+
+                <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.78rem', fontWeight: 700, padding: '0 6px', color: 'var(--do-ink)' }}>
+                    Page {safePage} of {totalPages}
+                </span>
+
+                <button
+                    type="button"
+                    className="do-btn do-btn--outline"
+                    onClick={() => onPageChange(safePage + 1)}
+                    disabled={safePage >= totalPages}
+                >
+                    Next <ChevronRight size={14} />
+                </button>
+            </div>
+        </div>
+    );
+};
 
 const formatQCTODate = (d?: string) => {
     if (!d) return '';
@@ -78,35 +194,57 @@ const formatLastLogin = (lastLoginAt: any): string => {
     });
 };
 
-export const ModuleChip: React.FC<{ label: string, count: number, variant: 'k' | 'p' | 'w' }> = ({ label, count, variant }) => (
-    <span className={`cdp-chip cdp-chip--${variant}`} style={{ borderRadius: 0 }}>{label}: {count}</span>
-);
+export const ModuleChip: React.FC<{ label: string, count: number, variant: 'k' | 'p' | 'w' }> = ({ label, count, variant }) => {
+    const tone = variant === 'k' ? 'do-t-ok' : variant === 'p' ? 'do-t-info' : 'do-t-warn';
+    return <span className={`do-status ${tone}`}>{label}: {count}</span>;
+};
 
-// 🚀 IN-MEMORY CACHE TO KEEP DATA INSTANTLY VISIBLE WHEN NAVIGATING BACK
+// IN-MEMORY CACHE TO KEEP DATA INSTANTLY VISIBLE WHEN NAVIGATING BACK
 const qctoDataCache = new Map<string, any>();
 
 export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const toast = useToast();
+    const { dockRef } = useStickyDockOffset();
 
     const { user, learners, programmes, settings, employers } = useStore();
 
-    // 🚀 SYNC TABS SAFELY USING 'VIEW' PARAMETER
+    // SYNC TABS SAFELY USING 'VIEW' PARAMETER
     const urlView = searchParams.get('view');
     const activeTab = (urlView === 'curriculum' || urlView === 'calendar' || urlView === 'tracker' || urlView === 'surveys' || urlView === 'community')
         ? urlView
         : 'learners';
 
-    const setActiveTab = (view: 'learners' | 'curriculum' | 'calendar' | 'tracker' | 'surveys' | 'community') => {
+    // URL-SYNCED PAGINATION PARAMETERS
+    const rawLimit = parseInt(searchParams.get('limit') || String(DEFAULT_PAGE_SIZE), 10);
+    const itemsPerPage = PAGE_SIZE_OPTIONS.includes(rawLimit as any) ? rawLimit : DEFAULT_PAGE_SIZE;
+    const rawPage = parseInt(searchParams.get('page') || '1', 10);
+    const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+
+    const updatePaginationParams = (nextPage: number, nextLimit = itemsPerPage) => {
         setSearchParams((prev) => {
-            prev.set('view', view);
-            prev.delete('expanded');
-            return prev;
+            const next = new URLSearchParams(prev);
+            if (nextPage <= 1) next.delete('page');
+            else next.set('page', String(nextPage));
+
+            if (nextLimit === DEFAULT_PAGE_SIZE) next.delete('limit');
+            else next.set('limit', String(nextLimit));
+            return next;
         }, { replace: true });
     };
 
-    // 🚀 PERSIST UI STATES & SCROLL POSITION TO SESSION STORAGE
+    const setActiveTab = (view: 'learners' | 'curriculum' | 'calendar' | 'tracker' | 'surveys' | 'community') => {
+        setSearchParams((prev) => {
+            const next = new URLSearchParams(prev);
+            next.set('view', view);
+            next.delete('expanded');
+            next.delete('page');
+            return next;
+        }, { replace: true });
+    };
+
+    // PERSIST UI STATES & SCROLL POSITION TO SESSION STORAGE
     const [curriculumViewMode, setCurriculumViewMode] = useState<'blueprint' | 'history'>(() => (sessionStorage.getItem(`qcto_curr_${cohort?.id}`) as any) || 'blueprint');
 
     const [isSyncing, setIsSyncing] = useState(false);
@@ -131,195 +269,9 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
     useEffect(() => { if (cohort?.id) sessionStorage.setItem(`qcto_status_${cohort.id}`, statusFilter); }, [statusFilter, cohort?.id]);
     useEffect(() => { if (cohort?.id) sessionStorage.setItem(`qcto_att_${cohort.id}`, attendanceFilter); }, [attendanceFilter, cohort?.id]);
 
-    useEffect(() => {
-        const scrollKey = `qcto_scroll_${cohort?.id}`;
-        const savedScroll = sessionStorage.getItem(scrollKey);
-        const targetY = savedScroll ? parseInt(savedScroll, 10) : 0;
-
-        // ─── DETECT THE ACTUAL SCROLL CONTAINER ───
-        // The page uses a dashboard layout. We need to find which element
-        // ACTUALLY scrolls (has content overflow + actually changes scrollTop).
-        // Just checking `overflow: auto` in CSS is NOT enough — an element
-        // can have `overflow: auto` but not be height-constrained, in which
-        // case it never scrolls and the real scroll happens on window.
-        //
-        // Strategy: check candidates by verifying scrollHeight > clientHeight
-        // (i.e., the element has actual overflow content). Also attach a
-        // capture-phase listener on window/document to catch scroll events
-        // from ANY element as a fallback.
-        const findScrollContainer = (): HTMLElement | Window => {
-            // Helper: check if an element actually has scrollable overflow
-            const hasScrollOverflow = (el: HTMLElement): boolean => {
-                const style = getComputedStyle(el);
-                const overflowY = style.overflowY;
-                if (overflowY !== 'auto' && overflowY !== 'scroll') return false;
-                // Must have content taller than its own height
-                return el.scrollHeight > el.clientHeight + 10;
-            };
-
-            // Try .cdp-main
-            const main = document.querySelector('.cdp-main') as HTMLElement;
-            if (main && hasScrollOverflow(main)) return main;
-
-            // Try .cdp-content
-            const content = document.querySelector('.cdp-content') as HTMLElement;
-            if (content && hasScrollOverflow(content)) return content;
-
-            // Try any element with cdp- prefix that scrolls
-            const cdpElements = Array.from(document.querySelectorAll('[class*="cdp-"]')) as HTMLElement[];
-            for (const el of cdpElements) {
-                if (hasScrollOverflow(el)) return el;
-            }
-
-            // Fallback: if the document itself is scrollable, use window
-            if (document.documentElement.scrollHeight > window.innerHeight + 10) {
-                return window;
-            }
-            if (document.scrollingElement) {
-                return document.scrollingElement as HTMLElement;
-            }
-            return window;
-        };
-
-        const getScrollTop = (el: HTMLElement | Window): number => {
-            if (el === window) {
-                return Math.round(window.scrollY || window.pageYOffset || 0);
-            }
-            return Math.round((el as HTMLElement).scrollTop);
-        };
-
-        const setScrollTop = (el: HTMLElement | Window, y: number) => {
-            if (el === window) {
-                window.scrollTo({ top: y, behavior: 'instant' as ScrollBehavior });
-            } else {
-                (el as HTMLElement).scrollTo({ top: y, behavior: 'instant' as ScrollBehavior });
-            }
-        };
-
-        const getScrollHeight = (el: HTMLElement | Window): number => {
-            if (el === window) {
-                return document.documentElement.scrollHeight;
-            }
-            return (el as HTMLElement).scrollHeight;
-        };
-
-        let scrollContainer: HTMLElement | Window = window;
-        scrollContainer = findScrollContainer();
-
-        // DISABLE BROWSER'S NATIVE SCROLL RESTORATION
-        // Modern browsers try to restore scroll position automatically on
-        // back/forward navigation. This competes with our manual restoration
-        // and often wins (restoring to 0 / top). Setting to 'manual' gives
-        // us full control.
-        if ('scrollRestoration' in history) {
-            history.scrollRestoration = 'manual';
-        }
-
-        // ROBUST SCROLL RESTORATION with retry polling.
-        // Polls every animation frame until the document is tall enough to
-        // reach the saved position (or 120 frames / ~2s elapses), then scrolls.
-        if (savedScroll && targetY > 0) {
-            let attempts = 0;
-            const maxAttempts = 120;
-            const tryScroll = () => {
-                attempts++;
-                scrollContainer = findScrollContainer();
-                const docHeight = getScrollHeight(scrollContainer);
-                const viewportHeight = scrollContainer === window
-                    ? window.innerHeight
-                    : (scrollContainer as HTMLElement).clientHeight;
-                const reachable = docHeight >= targetY + viewportHeight - 50;
-
-                if (reachable || attempts >= maxAttempts) {
-                    setScrollTop(scrollContainer, targetY);
-                    // ALSO scroll window as a fallback in case the real
-                    // scroller is window (not the detected container)
-                    if (scrollContainer !== window) {
-                        window.scrollTo({ top: targetY, behavior: 'instant' as ScrollBehavior });
-                    }
-                } else {
-                    requestAnimationFrame(tryScroll);
-                }
-            };
-            requestAnimationFrame(tryScroll);
-        }
-
-        // ─── SCROLL POSITION SAVING ───
-        // Track the last NON-ZERO scroll position. The scroll container may
-        // be reset to 0 by a ScrollToTop component during navigation, so we
-        // only save non-zero values and persist the last good one on cleanup.
-        let lastGoodScrollY = 0;
-        let ticking = false;
-
-        const handleScroll = (e?: Event) => {
-            if (!ticking) {
-                requestAnimationFrame(() => {
-                    // Re-detect container in case the DOM changed
-                    scrollContainer = findScrollContainer();
-                    // If this is a capture-phase event from a different element,
-                    // use that element's scrollTop instead
-                    let y: number;
-                    if (e && e.target && e.target !== document && e.target !== window && (e.target as HTMLElement).scrollTop !== undefined) {
-                        y = Math.round((e.target as HTMLElement).scrollTop);
-                    } else {
-                        y = getScrollTop(scrollContainer);
-                    }
-                    if (y > 0) {
-                        lastGoodScrollY = y;
-                        sessionStorage.setItem(scrollKey, y.toString());
-                    }
-                    ticking = false;
-                });
-                ticking = true;
-            }
-        };
-
-        // Attach to the detected container
-        const scrollTarget: HTMLElement | Window = scrollContainer;
-        scrollTarget.addEventListener('scroll', handleScroll, { passive: true } as any);
-
-        // ALSO attach a capture-phase listener on window/document to catch
-        // scroll events from ANY element. Scroll events don't bubble, but
-        // the capture phase traverses from root to target, so a capture-phase
-        // listener on window catches scroll events from all descendant elements.
-        // This is our safety net in case the detected container is wrong.
-        const captureHandler = (e: Event) => handleScroll(e);
-        window.addEventListener('scroll', captureHandler, { passive: true, capture: true } as any);
-
-        // Safety nets for full page reloads.
-        const saveOnExit = () => {
-            // Check both the detected container AND window.scrollY
-            const containerY = getScrollTop(scrollContainer);
-            const windowY = Math.round(window.scrollY || window.pageYOffset || 0);
-            const y = Math.max(containerY, windowY);
-            const saveY = y > 0 ? y : lastGoodScrollY;
-            if (saveY > 0) {
-                sessionStorage.setItem(scrollKey, saveY.toString());
-            }
-        };
-        window.addEventListener('pagehide', saveOnExit);
-        window.addEventListener('beforeunload', saveOnExit);
-
-        return () => {
-            // CRITICAL: Save scroll on unmount. Check BOTH the detected
-            // container AND window.scrollY, since we may have guessed the
-            // container wrong (it had overflow:auto but wasn't scrolling).
-            const containerY = getScrollTop(scrollContainer);
-            const windowY = Math.round(window.scrollY || window.pageYOffset || 0);
-            const bestY = Math.max(containerY, windowY, lastGoodScrollY);
-            if (bestY > 0) {
-                sessionStorage.setItem(scrollKey, bestY.toString());
-            }
-            scrollTarget.removeEventListener('scroll', handleScroll as any);
-            window.removeEventListener('scroll', captureHandler, true as any);
-            window.removeEventListener('pagehide', saveOnExit);
-            window.removeEventListener('beforeunload', saveOnExit);
-        };
-    }, [cohort?.id, activeTab]);
-
     const [ledgerDates, setLedgerDates] = useState<string[]>([]);
 
-    // 🚀 INITIALIZE STATES FROM IN-MEMORY CACHE
+    // INITIALIZE STATES FROM IN-MEMORY CACHE
     const cached = qctoDataCache.get(cohort?.id) || {};
 
     const [submissions, setSubmissions] = useState<any[]>(cached.submissions || []);
@@ -519,6 +471,7 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
     });
     useEffect(() => { if (cohort?.id) sessionStorage.setItem(`qcto_assess_exp_${cohort.id}`, JSON.stringify(isAssessmentsExpanded)); }, [isAssessmentsExpanded, cohort?.id]);
     const [assessmentFilter, setAssessmentFilter] = useState<'all' | 'writing' | 'pending'>('all');
+    const [assessmentSearch, setAssessmentSearch] = useState('');
     const [expandedAssessments, setExpandedAssessments] = useState<Set<string>>(() => {
         const saved = sessionStorage.getItem(`qcto_exp_assess_${cohort?.id}`);
         if (saved) {
@@ -601,7 +554,7 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
         return stats;
     }, [groupedCurriculum, curriculumLogs]);
 
-    // 🚀 RESOLVED MERGE LOGIC: Ensures case-insensitive 'dropped' or 'withdrawn' status takes precedence
+    // RESOLVED MERGE LOGIC: Ensures case-insensitive 'dropped' or 'withdrawn' status takes precedence
     const enrolledLearners = useMemo(() => {
         const merged: DashboardLearner[] = [];
 
@@ -637,7 +590,7 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
         return st !== 'dropped' && st !== 'withdrawn' && !l.isArchived;
     }).length;
 
-    // 🚀 UNIVERSAL ATTENDANCE ENGINE
+    // UNIVERSAL ATTENDANCE ENGINE
     useEffect(() => {
         if (!cohort?.id) return;
         const updateCache = (key: string, data: any[]) => {
@@ -806,7 +759,7 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
         return { high, mid, low, total: enrolledLearners.length };
     }, [enrolledLearners, rosterAttendanceMap]);
 
-    // 🚀 RESOLVED CASE-INSENSITIVE STATUS FILTERING
+    // RESOLVED CASE-INSENSITIVE STATUS FILTERING
     const filteredLearners = useMemo(() => {
         return enrolledLearners.filter(learner => {
             const searchLower = searchTerm.toLowerCase().trim();
@@ -842,11 +795,13 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
         const date = e.target.value;
         if (date && !ledgerDates.includes(date)) {
             setLedgerDates([...ledgerDates, date]);
+            updatePaginationParams(1);
         }
     };
 
     const removeLedgerDate = (dateToRemove: string) => {
         setLedgerDates(ledgerDates.filter(d => d !== dateToRemove));
+        updatePaginationParams(1);
     };
 
     const fetchSubmissions = async () => {
@@ -887,6 +842,28 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
             (r.learnerEmail || '').toLowerCase().includes(lower)
         );
     }, [cohortSurveyResponses, surveySearchQuery]);
+
+    // PAGINATED SLICES FOR ALL 3 TABLES
+    const paginatedLearners = useMemo(() => {
+        const totalPages = Math.max(1, Math.ceil(filteredLearners.length / itemsPerPage));
+        const safePage = Math.min(currentPage, totalPages);
+        const start = (safePage - 1) * itemsPerPage;
+        return filteredLearners.slice(start, start + itemsPerPage);
+    }, [filteredLearners, currentPage, itemsPerPage]);
+
+    const paginatedDailyRegisters = useMemo(() => {
+        const totalPages = Math.max(1, Math.ceil(filteredDailyRegisters.length / itemsPerPage));
+        const safePage = Math.min(currentPage, totalPages);
+        const start = (safePage - 1) * itemsPerPage;
+        return filteredDailyRegisters.slice(start, start + itemsPerPage);
+    }, [filteredDailyRegisters, currentPage, itemsPerPage]);
+
+    const paginatedSurveyResponses = useMemo(() => {
+        const totalPages = Math.max(1, Math.ceil(filteredSurveyResponses.length / itemsPerPage));
+        const safePage = Math.min(currentPage, totalPages);
+        const start = (safePage - 1) * itemsPerPage;
+        return filteredSurveyResponses.slice(start, start + itemsPerPage);
+    }, [filteredSurveyResponses, currentPage, itemsPerPage]);
 
     const cohortSurveyMetrics = useMemo(() => {
         const totalSubmissions = cohortSurveyResponses.length;
@@ -1210,9 +1187,6 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
         return 'Unassigned';
     };
 
-    // Hydrate staff names from cache so they don't flash 'Loading...'
-    // on every back-navigation. The useEffect below re-validates
-    // them against Firestore in case the assignment changed.
     const [facName, setFacName] = useState(cached.facName || 'Loading...');
     const [assName, setAssName] = useState(cached.assName || 'Loading...');
     const [modName, setModName] = useState(cached.modName || 'Loading...');
@@ -1290,7 +1264,14 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
     const pendingTotal = submissions.filter(s => s.status === 'submitted').length;
     const selectedTopicCount = Object.keys(selectedTopics).length;
 
-    // ─── CALENDAR GENERATOR LOGIC ───
+    const activeRetentionPct = cohortDemographics.total > 0 ? Math.round((activeCount / cohortDemographics.total) * 100) : 0;
+    const highAttendancePct = attendanceHealth.total > 0 ? Math.round((attendanceHealth.high / attendanceHealth.total) * 100) : 0;
+    const youthPct = cohortDemographics.total > 0 ? Math.round((cohortDemographics.youthCount / cohortDemographics.total) * 100) : 0;
+    const placementPct = activeCount > 0 ? Math.round((placedCount / activeCount) * 100) : 0;
+    const aciCount = cohortDemographics.blackCount + cohortDemographics.colouredCount + cohortDemographics.indianCount;
+    const aciPct = cohortDemographics.total > 0 ? Math.round((aciCount / cohortDemographics.total) * 100) : 0;
+
+    // CALENDAR GENERATOR LOGIC
     const calendarGrid = useMemo(() => {
         const startDay = calendarMonth.day();
         const diff = startDay === 0 ? 6 : startDay - 1;
@@ -1362,75 +1343,6 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
 
     return (
         <div className="cdp-layout">
-
-            {/* SVG DEFINITIONS FOR PROGRESS CARD GRADIENTS */}
-            <svg width="0" height="0" style={{ position: 'absolute' }}>
-                <defs>
-                    <linearGradient id="gK" x1="0%" y1="0%" x2="100%" y2="0%">
-                        <stop offset="0%" stopColor="var(--mlab-green)" />
-                        <stop offset="100%" stopColor="var(--mlab-green-dark)" />
-                    </linearGradient>
-                    <linearGradient id="gP" x1="0%" y1="0%" x2="100%" y2="0%">
-                        <stop offset="0%" stopColor="#38bdf8" />
-                        <stop offset="100%" stopColor="#0284c7" />
-                    </linearGradient>
-                    <linearGradient id="gW" x1="0%" y1="0%" x2="100%" y2="0%">
-                        <stop offset="0%" stopColor="#f59e0b" />
-                        <stop offset="100%" stopColor="#d97706" />
-                    </linearGradient>
-                    <linearGradient id="gA" x1="0%" y1="0%" x2="100%" y2="0%">
-                        <stop offset="0%" stopColor="#38bdf8" />
-                        <stop offset="100%" stopColor="#0284c7" />
-                    </linearGradient>
-                    <linearGradient id="gD" x1="0%" y1="0%" x2="100%" y2="0%">
-                        <stop offset="0%" stopColor="#94a3b8" />
-                        <stop offset="100%" stopColor="#475569" />
-                    </linearGradient>
-                </defs>
-            </svg>
-
-            {/* STRICT MLAB STYLING OVERRIDES FOR CARDS & MODULES */}
-            <style>{`
-                .mc { background: var(--mlab-white); border: 1px solid var(--mlab-border); border-radius: 0; padding: 1.5rem; position: relative; overflow: hidden; display: flex; flex-direction: column; gap: 1rem; transition: transform .2s ease; cursor: default; }
-                .mc:hover { transform: translateY(-4px); }
-                .mc-orb { display: none; }
-                
-                .mc-hdr { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; position: relative; border-bottom: 2px solid var(--mlab-border); padding-bottom: 0.75rem; }
-                .mc-icon { width: 32px; height: 32px; display: flex; align-items: center; justify-content: flex-start; flex-shrink: 0; color: var(--mlab-blue); }
-                .mc-label { font-family: var(--font-heading); font-size: 0.65rem; font-weight: 700; letter-spacing: .15em; text-transform: uppercase; color: var(--mlab-grey); margin-bottom: 4px; }
-                .mc-title { font-family: var(--font-heading); font-size: 1.1rem; font-weight: 700; color: var(--mlab-blue); letter-spacing: 0.05em; text-transform: uppercase; line-height: 1.2; }
-                .mc-pct { font-family: var(--font-heading); font-size: 1.5rem; font-weight: 700; flex-shrink: 0; margin-top: 1px; color: var(--mlab-blue); }
-                
-                .mc-ring-wrap { display: flex; align-items: center; justify-content: center; position: relative; padding: 1rem 0; }
-                .mc-ring-svg { transform: rotate(-90deg); }
-                .mc-ring-track { fill: none; stroke: var(--mlab-border); stroke-width: 8px; }
-                .mc-ring-fill { fill: none; stroke-width: 8px; stroke-linecap: butt; stroke-dasharray: 282.6; transition: stroke-dashoffset 1.5s cubic-bezier(.4,0,.2,1) .15s; }
-                .mc-ring-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; }
-                .mc-ring-num { font-family: var(--font-heading); font-size: 1.5rem; font-weight: 700; line-height: 1; color: var(--mlab-blue); }
-                .mc-ring-denom { font-family: var(--font-heading); text-transform: uppercase; font-size: 0.65rem; font-weight: 700; color: var(--mlab-grey); }
-                
-                .mc-bars { display: flex; flex-direction: column; gap: 8px; }
-                .mc-bar-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
-                .mc-bar-lbl { font-family: var(--font-heading); font-size: 0.65rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--mlab-grey); }
-                .mc-bar-val { font-family: var(--font-heading); font-size: 0.75rem; font-weight: 700; color: var(--mlab-blue); }
-                .mc-track { width: 100%; height: 6px; background: var(--mlab-border); border-radius: 0; overflow: hidden; }
-                .mc-fill { height: 100%; border-radius: 0; transition: width 1.4s cubic-bezier(.4,0,.2,1) .35s; }
-                
-                .mc-footer { display: flex; align-items: center; justify-content: space-between; padding-top: 1rem; border-top: 2px solid var(--mlab-border); }
-                .mc-total { font-family: var(--font-body); font-size: 0.75rem; color: var(--mlab-grey); }
-                .mc-total strong { font-weight: 700; color: var(--mlab-blue); }
-                .mc-status { display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-heading); font-size: 0.65rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--mlab-blue); }
-                .mc-dot { width: 6px; height: 6px; border-radius: 0; flex-shrink: 0; background: var(--mlab-blue); }
-                
-                .mc-k .mc-ring-fill { stroke: url(#gK); } .mc-k .mc-fill-primary { background: var(--mlab-green); } .mc-k .mc-fill-secondary { background: var(--mlab-green-bg); }
-                .mc-p .mc-ring-fill { stroke: url(#gP); } .mc-p .mc-fill-primary { background: #0ea5e9; } .mc-p .mc-fill-secondary { background: #e0f2fe; }
-                .mc-w .mc-ring-fill { stroke: url(#gW); } .mc-w .mc-fill-primary { background: #d97706; } .mc-w .mc-fill-secondary { background: #fef3c7; }
-                .mc-a .mc-ring-fill { stroke: url(#gA); } .mc-a .mc-fill-primary { background: #0ea5e9; } .mc-a .mc-fill-secondary { background: #e0f2fe; }
-                .mc-d .mc-ring-fill { stroke: url(#gD); } .mc-d .mc-fill-primary { background: #64748b; } .mc-d .mc-fill-secondary { background: #f1f5f9; }
-
-                .mlab-table-wrap { border-radius: 0 !important; border: none !important; }
-            `}</style>
-
             <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
 
             {modalConfig.isOpen && createPortal(
@@ -1493,545 +1405,712 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
 
             <Sidebar role={user?.role} currentNav="cohorts" setCurrentNav={nav => navigate(isAdmin ? `/admin?tab=${nav}` : `/${user?.role}`)} onLogout={() => navigate('/login')} />
 
-            <main className="cdp-main">
-                <header className="cdp-header" style={{ borderBottom: '3px solid var(--mlab-green)' }}>
-                    <div className="cdp-header__left">
-                        <button className="cdp-header__back" style={{ color: 'white' }} onClick={handleBack}>
-                            <ChevronLeft size={14} /> {isAdmin ? 'Back to Dashboard' : 'Back'}
-                        </button>
-                        <div className="cdp-header__eyebrow"><Users size={12} /> Cohort Overview</div>
-                        <h1 className="cdp-header__title">{cohort.name}</h1>
-                        <p className="cdp-header__sub">
-                            <Calendar size={12} className="cdp-header__sub-icon" /> {cohort.startDate} — {cohort.endDate}
-                            <span className={`cdp-header__status ${cohort.isArchived ? '' : 'cdp-header__status--active'}`}>
-                                {cohort.isArchived ? 'Archived' : 'Active Class'}
+            <main className="cdp-main" style={{ background: 'var(--do-canvas)' }}>
+                <div className="do-page do-reg-page" style={{ padding: '1.5rem 2rem 3rem' }}>
+
+                    {/* ── LAYER 1 · HERO ── */}
+                    <header className="do-hero">
+                        <div className="do-hero__left">
+                            <div className="do-hero__icon"><Users size={28} /></div>
+                            <div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
+                                    <button type="button" onClick={handleBack} className="do-hero__back">
+                                        <ChevronLeft size={13} /> {isAdmin ? 'Back to Dashboard' : 'Back'}
+                                    </button>
+                                    <span className="do-hero__eyebrow" style={{ margin: 0 }}>Cohort Overview · QCTO</span>
+                                </div>
+                                <h1 className="do-hero__title">{cohort.name}</h1>
+                                <p className="do-hero__sub">
+                                    {cohort.startDate} — {cohort.endDate} · {activeProgramme?.name || 'Accredited QCTO Qualification'}
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="do-hero__right">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                                {(isAdmin || isFacilitator) && (
+                                    <>
+                                        <button type="button" className="do-btn do-btn--hero-ghost" onClick={handleQCTOExport} disabled={isExporting}>
+                                            {isExporting ? <Loader2 size={13} className="spin" /> : <DownloadCloud size={13} />} Export LEISA
+                                        </button>
+                                        <button type="button" className="do-btn do-btn--accent" onClick={syncLearnerWorkbooks} disabled={isSyncing}>
+                                            {isSyncing ? <Loader2 size={13} className="spin" /> : <RefreshCcw size={13} />} Sync Workbooks
+                                        </button>
+                                    </>
+                                )}
+                                <NotificationBell />
+                            </div>
+                            <span className={`do-pill ${cohort.isArchived ? '' : 'is-ok'}`}>
+                                {cohort.isArchived ? 'Archived' : <><CheckCircle2 size={12} /> Active Class ({activeCount} Learners)</>}
                             </span>
-                        </p>
-                    </div>
-                    <div className="cdp-header__right" style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                        {(isAdmin || isFacilitator) && (
-                            <div style={{ display: 'flex', gap: '0.5rem' }}>
-                                <button className="cdp-btn cdp-btn--outline" style={{ borderRadius: 0 }} onClick={handleQCTOExport} disabled={isExporting}>
-                                    {isExporting ? <Loader2 size={13} className="lfm-spin" /> : <DownloadCloud size={13} />} Export LEISA
-                                </button>
-                                <button className="cdp-btn cdp-btn--primary" style={{ borderRadius: 0 }} onClick={syncLearnerWorkbooks} disabled={isSyncing}>
-                                    {isSyncing ? <Loader2 size={13} className="lfm-spin" /> : <RefreshCcw size={13} />} Sync Workbooks
-                                </button>
-                            </div>
-                        )}
-                        <NotificationBell />
-                    </div>
-                </header>
+                        </div>
+                    </header>
 
-                <div className="cdp-content" style={{ padding: '2rem' }}>
-
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: showKPIs ? '1rem' : '2rem' }}>
+                    {/* ── TOGGLE PERFORMANCE INSIGHTS ── */}
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '-1rem', marginBottom: showKPIs ? '0.75rem' : '1.25rem', position: 'relative', zIndex: 4 }}>
                         <button
+                            type="button"
+                            className="do-btn do-btn--outline do-btn--xs"
                             onClick={() => setShowKPIs(!showKPIs)}
-                            style={{
-                                display: 'flex', alignItems: 'center', gap: '6px',
-                                background: 'transparent', border: 'none', color: 'var(--mlab-grey)',
-                                fontFamily: 'var(--font-heading)', fontSize: '0.75rem', fontWeight: 700,
-                                textTransform: 'uppercase', letterSpacing: '0.05em', cursor: 'pointer', transition: 'color 0.2s'
-                            }}
-                            onMouseOver={(e) => e.currentTarget.style.color = 'var(--mlab-blue)'}
-                            onMouseOut={(e) => e.currentTarget.style.color = 'var(--mlab-grey)'}
                         >
-                            {showKPIs ? <><ChevronUp size={14} /> Hide Performance Insights</> : <><ChevronDown size={14} /> Show Performance Insights</>}
+                            {showKPIs ? <><ChevronUp size={13} /> Hide Performance Insights</> : <><ChevronDown size={13} /> Show Performance Insights</>}
                         </button>
                     </div>
 
-                    {/* TOP KPIs CONVERTED TO PROGRESS CARDS (COLLAPSIBLE) */}
+                    {/* ── LAYER 2 · KPI CARDS ── */}
                     {showKPIs && (
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.25rem', marginBottom: '2rem' }} className="animate-slide-down">
-                            <ModuleProgressCard
-                                type="Active Learners"
-                                data={{ total: cohortDemographics.total, logged: activeCount }}
+                        <section className="do-actions" style={{ marginTop: 0 }} aria-label="Cohort Performance Insights">
+                            <CohortStatCard
+                                index={0}
+                                tone="ok"
+                                icon={<Users size={18} />}
+                                label="Active Learners"
+                                status={`${activeRetentionPct}% retention`}
+                                value={activeCount}
+                                pct={activeRetentionPct}
+                                ofText={`of ${cohortDemographics.total} enrolled`}
+                                hint={`${cohortDemographics.total - activeCount} withdrawn / archived`}
                             />
-
-                            <ModuleProgressCard
-                                type="Active Attendance"
-                                data={{
-                                    total: attendanceHealth.total,
-                                    logged: attendanceHealth.high,
-                                    segments: [
-                                        { label: 'High (75%+)', value: attendanceHealth.high, color: '#16a34a' },
-                                        { label: 'At-Risk (40-74%)', value: attendanceHealth.mid, color: '#f59e0b' },
-                                        { label: 'Critical (<40%)', value: attendanceHealth.low, color: '#dc2626' }
-                                    ]
-                                }}
+                            <CohortStatCard
+                                index={1}
+                                tone={highAttendancePct >= 75 ? 'ok' : highAttendancePct >= 40 ? 'warn' : 'crit'}
+                                icon={<UserCheck size={18} />}
+                                label="Attendance Health"
+                                status={`${highAttendancePct}% high`}
+                                value={attendanceHealth.high}
+                                pct={highAttendancePct}
+                                ofText="learners ≥ 75%"
+                                hint={`${attendanceHealth.mid} moderate · ${attendanceHealth.low} critical (<40%)`}
                             />
-
-                            <ModuleProgressCard
-                                type="ACI Demographics"
-                                data={{
-                                    total: cohortDemographics.total,
-                                    logged: cohortDemographics.blackCount + cohortDemographics.colouredCount + cohortDemographics.indianCount,
-                                    segments: [
-                                        { label: 'Black African', value: cohortDemographics.blackCount, color: '#16a34a' },
-                                        { label: 'Coloured', value: cohortDemographics.colouredCount, color: '#0ea5e9' },
-                                        { label: 'Indian/Asian', value: cohortDemographics.indianCount, color: '#d97706' },
-                                        { label: 'White', value: cohortDemographics.whiteCount, color: '#94a3b8' },
-                                        { label: 'Other', value: cohortDemographics.otherCount, color: '#cbd5e1' }
-                                    ]
-                                }}
+                            <CohortStatCard
+                                index={2}
+                                tone="info"
+                                icon={<Briefcase size={18} />}
+                                label="Workplace Placements"
+                                status={`${placementPct}% placed`}
+                                value={placedCount}
+                                pct={placementPct}
+                                ofText={`of ${activeCount} active`}
+                                hint={`${aciPct}% ACI · ${youthPct}% Youth (<35 yrs)`}
                             />
-
-                            <ModuleProgressCard
-                                type="Youth Representation"
-                                data={{
-                                    total: cohortDemographics.total,
-                                    logged: cohortDemographics.youthCount,
-                                    lines: [
-                                        { label: 'Youth (< 35 Years)', value: cohortDemographics.youthCount, total: cohortDemographics.total, color: '#4d7c0f', bg: '#ecfccb' },
-                                        { label: 'Adults (35+ Years)', value: cohortDemographics.total - cohortDemographics.youthCount, total: cohortDemographics.total, color: '#ca8a04', bg: '#fef3c7' }
-                                    ]
-                                }}
-                            />
-
-                            <ModuleProgressCard
-                                type="Workplace Placements"
-                                data={{ total: activeCount > 0 ? activeCount : 1, logged: placedCount }}
-                            />
-                            <ModuleProgressCard
-                                type="Pending Marking"
-                                data={{ total: submissions.length > 0 ? submissions.length : 1, logged: pendingTotal }}
-                            />
-                        </div>
+                        </section>
                     )}
 
-                    {/* PERMANENTLY VISIBLE COHORT META DATA */}
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.5rem', marginBottom: '2rem' }}>
-
-                        {/* Timeline Card */}
-                        <div className="mc">
-                            <div className="mc-hdr">
-                                <div>
-                                    <div className="mc-label">Duration</div>
-                                    <div className="mc-title">Cohort Timeline</div>
-                                </div>
-                                <Calendar size={20} color="var(--mlab-blue)" />
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: 'auto' }}>
-                                <div style={{ background: 'var(--mlab-bg)', border: '1px solid var(--mlab-border)', padding: '10px', flex: 1 }}>
-                                    <div style={{ fontFamily: 'var(--font-heading)', fontSize: '0.65rem', color: 'var(--mlab-grey)', fontWeight: 700, textTransform: 'uppercase', marginBottom: '4px' }}>Start Date</div>
-                                    <div style={{ fontFamily: 'var(--font-body)', fontSize: '0.9rem', color: 'var(--mlab-blue)', fontWeight: 600 }}>{cohort.startDate}</div>
-                                </div>
-                                <div style={{ background: 'var(--mlab-bg)', border: '1px solid var(--mlab-border)', padding: '10px', flex: 1 }}>
-                                    <div style={{ fontFamily: 'var(--font-heading)', fontSize: '0.65rem', color: 'var(--mlab-grey)', fontWeight: 700, textTransform: 'uppercase', marginBottom: '4px' }}>End Date</div>
-                                    <div style={{ fontFamily: 'var(--font-body)', fontSize: '0.9rem', color: 'var(--mlab-blue)', fontWeight: 600 }}>{cohort.endDate}</div>
-                                </div>
-                            </div>
+                    {/* ── DELIVERY TEAM & TIMELINE STRIP ── */}
+                    <div className="do-strip" style={{ marginBottom: '1.25rem' }}>
+                        <div className="do-cell do-t-info">
+                            <span className="do-cell__icon"><Calendar size={18} /></span>
+                            <span className="do-cell__body">
+                                <span className="do-cell__label">Cohort Timeline</span>
+                                <span className="do-cell__figure"><span className="do-cell__value" style={{ fontSize: '0.95rem' }}>{cohort.startDate}</span></span>
+                                <span className="do-cell__hint">Ends {cohort.endDate}</span>
+                            </span>
                         </div>
-
-                        {/* Facilitator Card */}
-                        <div className="mc">
-                            <div className="mc-hdr">
-                                <div>
-                                    <div className="mc-label">Assigned Staff</div>
-                                    <div className="mc-title">Facilitator</div>
-                                </div>
-                                <Users size={20} color="var(--mlab-blue)" />
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: 'auto', background: 'var(--mlab-bg)', border: '1px solid var(--mlab-border)', padding: '12px' }}>
-                                <div style={{ width: '36px', height: '36px', background: 'var(--mlab-white)', color: 'var(--mlab-blue)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font-heading)', fontWeight: 'bold', fontSize: '1rem', border: '2px solid var(--mlab-blue)', flexShrink: 0 }}>
-                                    {facName === 'Unassigned' || facName === 'Loading...' ? '?' : facName.charAt(0)}
-                                </div>
-                                <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.9rem', fontWeight: 700, color: 'var(--mlab-blue)' }}>{facName}</span>
-                                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.65rem', textTransform: 'uppercase', color: 'var(--mlab-grey)' }}>Primary Instructor</span>
-                                </div>
-                            </div>
+                        <div className="do-cell do-t-ok">
+                            <span className="do-cell__icon"><Users size={18} /></span>
+                            <span className="do-cell__body">
+                                <span className="do-cell__label">Facilitator</span>
+                                <span className="do-cell__figure"><span className="do-cell__value" style={{ fontSize: '0.95rem' }}>{facName}</span></span>
+                                <span className="do-cell__hint">Primary Instructor</span>
+                            </span>
                         </div>
-
-                        {/* Assessor Card */}
-                        <div className="mc">
-                            <div className="mc-hdr">
-                                <div>
-                                    <div className="mc-label">Assigned Staff</div>
-                                    <div className="mc-title">Assessor</div>
-                                </div>
-                                <Award size={20} color="var(--mlab-blue)" />
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: 'auto', background: 'var(--mlab-bg)', border: '1px solid var(--mlab-border)', padding: '12px' }}>
-                                <div style={{ width: '36px', height: '36px', background: 'var(--mlab-white)', color: 'var(--mlab-blue)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font-heading)', fontWeight: 'bold', fontSize: '1rem', border: '2px solid var(--mlab-blue)', flexShrink: 0 }}>
-                                    {assName === 'Unassigned' || assName === 'Loading...' ? '?' : assName.charAt(0)}
-                                </div>
-                                <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.9rem', fontWeight: 700, color: 'var(--mlab-blue)' }}>{assName}</span>
-                                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.65rem', textTransform: 'uppercase', color: 'var(--mlab-grey)' }}>Grading & Evaluation</span>
-                                </div>
-                            </div>
+                        <div className="do-cell do-t-warn">
+                            <span className="do-cell__icon"><Award size={18} /></span>
+                            <span className="do-cell__body">
+                                <span className="do-cell__label">Assessor</span>
+                                <span className="do-cell__figure"><span className="do-cell__value" style={{ fontSize: '0.95rem' }}>{assName}</span></span>
+                                <span className="do-cell__hint">Grading & Evaluation · {pendingTotal} pending</span>
+                            </span>
                         </div>
-
-                        {/* Moderator Card */}
-                        <div className="mc">
-                            <div className="mc-hdr">
-                                <div>
-                                    <div className="mc-label">Assigned Staff</div>
-                                    <div className="mc-title">Moderator</div>
-                                </div>
-                                <ShieldCheck size={20} color="var(--mlab-blue)" />
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: 'auto', background: 'var(--mlab-bg)', border: '1px solid var(--mlab-border)', padding: '12px' }}>
-                                <div style={{ width: '36px', height: '36px', background: 'var(--mlab-white)', color: 'var(--mlab-blue)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font-heading)', fontWeight: 'bold', fontSize: '1rem', border: '2px solid var(--mlab-blue)', flexShrink: 0 }}>
-                                    {modName === 'Unassigned' || modName === 'Loading...' ? '?' : modName.charAt(0)}
-                                </div>
-                                <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.9rem', fontWeight: 700, color: modName === 'Unassigned' ? 'var(--mlab-grey)' : 'var(--mlab-blue)' }}>{modName}</span>
-                                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.65rem', textTransform: 'uppercase', color: 'var(--mlab-grey)' }}>Internal Quality Assurance</span>
-                                </div>
-                            </div>
+                        <div className="do-cell do-t-violet">
+                            <span className="do-cell__icon"><ShieldCheck size={18} /></span>
+                            <span className="do-cell__body">
+                                <span className="do-cell__label">Moderator</span>
+                                <span className="do-cell__figure"><span className="do-cell__value" style={{ fontSize: '0.95rem' }}>{modName}</span></span>
+                                <span className="do-cell__hint">Internal Quality Assurance</span>
+                            </span>
                         </div>
                     </div>
 
-                    {/* MASTER ASSESSMENTS ACCORDION */}
-                    {assessmentStatsMap.length > 0 && (
-                        <div style={{ border: '2px solid var(--mlab-blue)', background: 'var(--mlab-white)', marginBottom: '2rem' }}>
-                            <div className="lfm-header" style={{ cursor: 'pointer', borderBottom: isAssessmentsExpanded ? '2px solid var(--mlab-border)' : 'none' }} onClick={() => setIsAssessmentsExpanded(!isAssessmentsExpanded)}>
-                                <h2 className="lfm-header__title"><BookOpen size={16} /> Assessment Operations Center</h2>
+                    {/* ── ASSESSMENT OPERATIONS COMMAND DOCK ── */}
+                    {assessmentStatsMap.length > 0 && (() => {
+                        const liveExams = assessmentStatsMap.filter(a => a.writing.length > 0);
+                        const pendingExams = assessmentStatsMap.filter(a => a.pending.length > 0);
+                        const displayedExams = filteredAssessments.filter(a =>
+                            !assessmentSearch.trim() ||
+                            a.title.toLowerCase().includes(assessmentSearch.toLowerCase().trim())
+                        );
 
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                                        <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, background: 'rgba(255,255,255,0.1)', color: 'var(--mlab-white)', padding: '4px 10px', border: '1px solid rgba(255,255,255,0.2)', textTransform: 'uppercase' }}>{assessmentStatsMap.length} Active</span>
-                                        <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, background: 'var(--mlab-white)', color: 'var(--mlab-red)', padding: '4px 10px', border: '1px solid var(--mlab-red)', textTransform: 'uppercase' }}>
-                                            {totalWriting > 0 && <span style={{ width: '6px', height: '6px', background: 'var(--mlab-red)', borderRadius: '0', animation: 'live-dot-ping 1.5s infinite' }} />}
-                                            {totalWriting} Writing
+                        return (
+                            <div
+                                className={`do-acc-panel ${totalWriting > 0 ? 'do-t-crit' : 'do-t-warn'}`}
+                                style={{ marginBottom: '1.25rem' }}
+                            >
+                                <button
+                                    type="button"
+                                    className="do-acc-trigger"
+                                    aria-expanded={isAssessmentsExpanded}
+                                    onClick={() => setIsAssessmentsExpanded(!isAssessmentsExpanded)}
+                                >
+                                    <div className="do-acc-trigger__left">
+                                        <span className="do-card__icon">
+                                            <BookOpen size={17} />
                                         </span>
-                                        <span style={{ display: 'flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, background: '#fffbeb', color: '#b45309', padding: '4px 10px', border: '1px solid #fde68a', textTransform: 'uppercase' }}>
-                                            <Clock size={10} /> {totalPending} Pending Marking
-                                        </span>
-                                    </div>
-                                    <div style={{ color: 'var(--mlab-white)' }}>
-                                        {isAssessmentsExpanded ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
-                                    </div>
-                                </div>
-                            </div>
-
-                            {isAssessmentsExpanded && (
-                                <div className="lfm-body animate-slide-down">
-                                    <div style={{ display: 'flex', gap: '10px', marginBottom: '1.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                                        <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.75rem', fontWeight: 700, color: 'var(--mlab-grey)', textTransform: 'uppercase', marginRight: '10px' }}><Filter size={14} style={{ display: 'inline', verticalAlign: 'text-bottom' }} /> Filter Views:</span>
-                                        <button onClick={() => setAssessmentFilter('all')} className={`lfm-btn ${assessmentFilter === 'all' ? 'lfm-btn--primary' : 'lfm-btn--ghost'}`}>All Operations</button>
-                                        <button onClick={() => setAssessmentFilter('writing')} className={`lfm-btn ${assessmentFilter === 'writing' ? 'lfm-btn--primary' : 'lfm-btn--ghost'}`}>Live Sessions Only</button>
-                                        <button onClick={() => setAssessmentFilter('pending')} className={`lfm-btn ${assessmentFilter === 'pending' ? 'lfm-btn--primary' : 'lfm-btn--ghost'}`}>Awaiting Marking</button>
-                                    </div>
-                                    {filteredAssessments.length === 0 ? (
-                                        <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--mlab-grey)', border: '1px dashed var(--mlab-border)', background: 'var(--mlab-bg)' }}>
-                                            No assessments match this filter.
+                                        <div>
+                                            <h3 className="do-acc-trigger__title">Assessment Operations Center</h3>
+                                            <span className="do-acc-trigger__sub">
+                                                Real-time exam invigilation, clock extensions & marking queue
+                                            </span>
                                         </div>
-                                    ) : (
-                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                                            {filteredAssessments.map(exam => {
-                                                const isExpanded = expandedAssessments.has(exam.assessmentId);
-                                                const isLive = exam.writing.length > 0;
-                                                const hasPending = exam.pending.length > 0;
-                                                return (
-                                                    <div key={exam.assessmentId} className="animate-fade-in" style={{
-                                                        background: 'var(--mlab-white)',
-                                                        border: isLive ? '2px solid var(--mlab-red)' : hasPending ? '2px solid #f59e0b' : '2px solid var(--mlab-border)',
-                                                    }}>
-                                                        <div onClick={() => toggleAssessmentAccordion(exam.assessmentId)} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '1rem', cursor: 'pointer', borderBottom: isExpanded ? '1px solid var(--mlab-border)' : 'none', background: isExpanded ? 'var(--mlab-bg)' : 'var(--mlab-white)' }}>
-                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flex: 1 }}>
-                                                                <div style={{ color: 'var(--mlab-blue)' }}>
-                                                                    <BookOpen size={20} />
+                                    </div>
+
+                                    <div className="do-acc-trigger__right">
+                                        <span className="do-chip">{assessmentStatsMap.length} Active</span>
+                                        <span className="do-acc-cue">
+                                            {isAssessmentsExpanded ? (
+                                                <>Close Panel <ChevronUp size={13} /></>
+                                            ) : (
+                                                <>Open Command Queue <ChevronDown size={13} /></>
+                                            )}
+                                        </span>
+                                    </div>
+                                </button>
+
+                                {/* 3-Tile Interactive Triage Bar */}
+                                <div className="do-ops-grid">
+                                    <button
+                                        type="button"
+                                        className={`do-ops-tile ${totalWriting > 0 ? 'do-t-crit' : 'do-t-neutral'}`}
+                                        onClick={() => {
+                                            setAssessmentFilter('writing');
+                                            setIsAssessmentsExpanded(true);
+                                        }}
+                                    >
+                                        <div className="do-ops-tile__top">
+                                            <span className="do-ops-tile__label">
+                                                {totalWriting > 0 && <i className="do-dot" style={{ background: '#dc2626' }} />}
+                                                Live Invigilation
+                                            </span>
+                                            <span className={`do-status ${totalWriting > 0 ? 'do-t-crit' : 'do-t-neutral'}`}>
+                                                {liveExams.length} Session{liveExams.length !== 1 ? 's' : ''}
+                                            </span>
+                                        </div>
+                                        <div className="do-ops-tile__main">
+                                            <span className="do-ops-tile__num">{totalWriting} Writing</span>
+                                            <span className="do-ops-tile__cta">Extend Clocks →</span>
+                                        </div>
+                                        <span className="do-ops-tile__sub">
+                                            {liveExams.length > 0
+                                                ? `${liveExams[0].title}${liveExams.length > 1 ? ` +${liveExams.length - 1} more` : ''}`
+                                                : 'No learners currently writing'}
+                                        </span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        className={`do-ops-tile ${totalPending > 0 ? 'do-t-warn' : 'do-t-ok'}`}
+                                        onClick={() => {
+                                            setAssessmentFilter('pending');
+                                            setIsAssessmentsExpanded(true);
+                                        }}
+                                    >
+                                        <div className="do-ops-tile__top">
+                                            <span className="do-ops-tile__label">
+                                                <Clock size={12} /> Grading Queue
+                                            </span>
+                                            <span className={`do-status ${totalPending > 0 ? 'do-t-warn' : 'do-t-ok'}`}>
+                                                {pendingExams.length} Module{pendingExams.length !== 1 ? 's' : ''}
+                                            </span>
+                                        </div>
+                                        <div className="do-ops-tile__main">
+                                            <span className="do-ops-tile__num">{totalPending} Pending</span>
+                                            <span className="do-ops-tile__cta">Review & Grade →</span>
+                                        </div>
+                                        <span className="do-ops-tile__sub">
+                                            {pendingExams.length > 0
+                                                ? `${pendingExams[0].title}${pendingExams.length > 1 ? ` +${pendingExams.length - 1} more` : ''}`
+                                                : 'All submissions graded'}
+                                        </span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        className="do-ops-tile do-t-info"
+                                        onClick={() => {
+                                            setAssessmentFilter('all');
+                                            setIsAssessmentsExpanded(!isAssessmentsExpanded);
+                                        }}
+                                    >
+                                        <div className="do-ops-tile__top">
+                                            <span className="do-ops-tile__label">
+                                                <Layers size={12} /> Full Assessment Roster
+                                            </span>
+                                            <span className="do-status do-t-info">Active</span>
+                                        </div>
+                                        <div className="do-ops-tile__main">
+                                            <span className="do-ops-tile__num">{assessmentStatsMap.length} Modules</span>
+                                            <span className="do-ops-tile__cta">
+                                                {isAssessmentsExpanded ? 'Collapse ↑' : 'Inspect All ↓'}
+                                            </span>
+                                        </div>
+                                        <span className="do-ops-tile__sub">
+                                            Click any tile above to jump directly to filtered queue
+                                        </span>
+                                    </button>
+                                </div>
+
+                                {/* Expanded Interactive Queue */}
+                                {isAssessmentsExpanded && (
+                                    <div className="do-panel__body">
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: '1rem' }}>
+                                            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                                                <button type="button" onClick={() => setAssessmentFilter('all')} className={`do-btn do-btn--xs ${assessmentFilter === 'all' ? 'do-btn--ink' : 'do-btn--outline'}`}>
+                                                    All ({assessmentStatsMap.length})
+                                                </button>
+                                                <button type="button" onClick={() => setAssessmentFilter('writing')} className={`do-btn do-btn--xs ${assessmentFilter === 'writing' ? 'do-btn--crit' : 'do-btn--outline'}`}>
+                                                    Live Writing ({liveExams.length})
+                                                </button>
+                                                <button type="button" onClick={() => setAssessmentFilter('pending')} className={`do-btn do-btn--xs ${assessmentFilter === 'pending' ? 'do-btn--warn' : 'do-btn--outline'}`}>
+                                                    Awaiting Marking ({pendingExams.length})
+                                                </button>
+                                            </div>
+
+                                            <div className="do-field" style={{ minWidth: 220, height: 30 }}>
+                                                <Search size={12} />
+                                                <input
+                                                    type="text"
+                                                    placeholder="Filter assessment title…"
+                                                    value={assessmentSearch}
+                                                    onChange={e => setAssessmentSearch(e.target.value)}
+                                                />
+                                                {assessmentSearch && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setAssessmentSearch('')}
+                                                        style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
+                                                    >
+                                                        <X size={12} />
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        {displayedExams.length === 0 ? (
+                                            <div className="do-empty">No assessments match this filter.</div>
+                                        ) : (
+                                            <div className="do-ops-list">
+                                                {displayedExams.map(exam => {
+                                                    const isExpanded = expandedAssessments.has(exam.assessmentId);
+                                                    const isLive = exam.writing.length > 0;
+                                                    const hasPending = exam.pending.length > 0;
+
+                                                    return (
+                                                        <div
+                                                            key={exam.assessmentId}
+                                                            className={`do-acc-panel ${isLive ? 'do-t-crit' : hasPending ? 'do-t-warn' : 'do-t-info'}`}
+                                                        >
+                                                            <button
+                                                                type="button"
+                                                                className="do-acc-trigger"
+                                                                aria-expanded={isExpanded}
+                                                                onClick={() => toggleAssessmentAccordion(exam.assessmentId)}
+                                                            >
+                                                                <div className="do-acc-trigger__left">
+                                                                    <BookOpen size={15} color="var(--do-ink)" />
+                                                                    <h3 className="do-acc-trigger__title">{exam.title}</h3>
                                                                 </div>
-                                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                                                                    <h3 style={{ margin: 0, color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', fontSize: '1rem', textTransform: 'uppercase' }}>{exam.title}</h3>
-                                                                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                                                                        {isLive && (
-                                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontFamily: 'var(--font-heading)', fontSize: '0.65rem', fontWeight: 800, background: '#fef2f2', color: 'var(--mlab-red)', padding: '2px 8px', border: '1px solid #fca5a5', textTransform: 'uppercase' }}>
-                                                                                <span style={{ width: '6px', height: '6px', background: 'var(--mlab-red)', borderRadius: '0', animation: 'live-dot-ping 1.5s infinite' }} />
-                                                                                {exam.writing.length} Writing
-                                                                            </span>
-                                                                        )}
-                                                                        {hasPending && (
-                                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', fontSize: '0.65rem', fontWeight: 700, background: '#fffbeb', color: '#b45309', padding: '2px 8px', border: '1px solid #fde68a', textTransform: 'uppercase' }}>
-                                                                                <Clock size={10} /> {exam.pending.length} Awaiting Marking
-                                                                            </span>
-                                                                        )}
-                                                                        {exam.graded.length > 0 && (
-                                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', fontSize: '0.65rem', fontWeight: 700, background: 'var(--mlab-green-bg)', color: 'var(--mlab-green-dark)', padding: '2px 8px', border: '1px solid var(--mlab-green)', textTransform: 'uppercase' }}>
-                                                                                <CheckCircle2 size={10} /> {exam.graded.length} Graded
-                                                                            </span>
-                                                                        )}
-                                                                    </div>
+
+                                                                <div className="do-acc-trigger__right">
+                                                                    {isLive && (
+                                                                        <span className="do-status do-t-crit">
+                                                                            <i className="do-dot" /> {exam.writing.length} Writing
+                                                                        </span>
+                                                                    )}
+                                                                    {hasPending && (
+                                                                        <span className="do-status do-t-warn">
+                                                                            <Clock size={10} /> {exam.pending.length} Awaiting Marking
+                                                                        </span>
+                                                                    )}
+                                                                    {exam.graded.length > 0 && (
+                                                                        <span className="do-status do-t-ok">
+                                                                            <CheckCircle2 size={10} /> {exam.graded.length} Graded
+                                                                        </span>
+                                                                    )}
+                                                                    <span className="do-acc-cue">
+                                                                        {isExpanded ? <>Hide <ChevronUp size={12} /></> : <>Manage <ChevronDown size={12} /></>}
+                                                                    </span>
                                                                 </div>
-                                                            </div>
-                                                            <div style={{ color: 'var(--mlab-blue)' }}>
-                                                                {isExpanded ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
-                                                            </div>
+                                                            </button>
+
+                                                            {isExpanded && (
+                                                                <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                                                                    {isLive && (
+                                                                        <div className="do-modal__subject" style={{ borderLeftColor: '#dc2626', background: '#fef2f2', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+                                                                            <div>
+                                                                                <span style={{ color: '#b91c1c' }}>Currently Live ({exam.writing.length})</span>
+                                                                                <strong style={{ fontSize: '0.85rem', color: '#7f1d1d' }}>{exam.learnerNamesWriting.join(', ')}</strong>
+                                                                            </div>
+                                                                            <div style={{ display: 'flex', gap: 8 }}>
+                                                                                <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => grantExtraTimeToExam(exam.writing, 15, exam.title)} disabled={isGrantingTime}>
+                                                                                    {isGrantingTime ? <Loader2 size={12} className="spin" /> : <Timer size={12} />} +15 Mins
+                                                                                </button>
+                                                                                <button type="button" className="do-btn do-btn--crit do-btn--xs" onClick={() => grantExtraTimeToExam(exam.writing, 30, exam.title)} disabled={isGrantingTime}>
+                                                                                    {isGrantingTime ? <Loader2 size={12} className="spin" /> : <Timer size={12} />} +30 Mins
+                                                                                </button>
+                                                                            </div>
+                                                                        </div>
+                                                                    )}
+
+                                                                    {hasPending && (
+                                                                        <div className="do-modal__subject" style={{ borderLeftColor: '#f59e0b', background: '#fffbeb', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+                                                                            <div>
+                                                                                <span style={{ color: '#b45309' }}>Action Required</span>
+                                                                                <strong style={{ fontSize: '0.85rem', color: '#78350f' }}>
+                                                                                    {exam.pending.length} submission{exam.pending.length !== 1 ? 's' : ''} awaiting grading.
+                                                                                </strong>
+                                                                            </div>
+                                                                            <button type="button" className="do-btn do-btn--warn do-btn--xs" onClick={() => navigate(isAdmin ? '/admin?tab=submissions' : `/${user?.role}?tab=submissions`)}>
+                                                                                <PenTool size={12} /> Go to Grading Queue
+                                                                            </button>
+                                                                        </div>
+                                                                    )}
+                                                                </div>
+                                                            )}
                                                         </div>
-                                                        {isExpanded && (
-                                                            <div style={{ padding: '1.25rem', background: 'var(--mlab-white)', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                                                                {isLive && (
-                                                                    <div style={{ border: '2px solid var(--mlab-red)', background: '#fef2f2', padding: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem' }}>
-                                                                        <div>
-                                                                            <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontFamily: 'var(--font-heading)', fontSize: '0.8rem', fontWeight: 800, color: 'var(--mlab-red)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                                                                <span style={{ width: '8px', height: '8px', background: 'var(--mlab-red)', borderRadius: '0', animation: 'live-dot-ping 1.5s infinite' }} />
-                                                                                Currently Live ({exam.writing.length})
-                                                                            </span>
-                                                                            <p style={{ margin: '6px 0 0 0', color: '#7f1d1d', fontFamily: 'var(--font-body)', fontSize: '0.85rem', lineHeight: '1.5', fontWeight: 600 }}>
-                                                                                {exam.learnerNamesWriting.join(', ')}
-                                                                            </p>
-                                                                        </div>
-                                                                        <div style={{ display: 'flex', gap: '8px' }}>
-                                                                            <button className="lfm-btn" style={{ background: 'var(--mlab-white)', color: 'var(--mlab-red)', border: '2px solid var(--mlab-red)' }} onClick={() => grantExtraTimeToExam(exam.writing, 15, exam.title)} disabled={isGrantingTime}>
-                                                                                {isGrantingTime ? <Loader2 size={14} className="lfm-spin" /> : <Timer size={14} />} +15 Mins
-                                                                            </button>
-                                                                            <button className="lfm-btn" style={{ background: 'var(--mlab-red)', color: 'var(--mlab-white)', border: '2px solid var(--mlab-red)' }} onClick={() => grantExtraTimeToExam(exam.writing, 30, exam.title)} disabled={isGrantingTime}>
-                                                                                {isGrantingTime ? <Loader2 size={14} className="lfm-spin" /> : <Timer size={14} />} +30 Mins
-                                                                            </button>
-                                                                        </div>
-                                                                    </div>
-                                                                )}
-                                                                {hasPending && (
-                                                                    <div style={{ border: '2px solid #f59e0b', background: '#fffbeb', padding: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-                                                                        <div>
-                                                                            <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.8rem', fontWeight: 700, color: '#b45309', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Action Required</span>
-                                                                            <p style={{ margin: '4px 0 0 0', color: '#78350f', fontFamily: 'var(--font-body)', fontSize: '0.85rem' }}>
-                                                                                <strong>{exam.pending.length}</strong> submissions have been handed in and require your attention.
-                                                                            </p>
-                                                                        </div>
-                                                                        <button className="lfm-btn" style={{ background: '#f59e0b', color: 'var(--mlab-white)', border: 'none' }} onClick={() => navigate(isAdmin ? '/admin?tab=submissions' : `/${user?.role}?tab=submissions`)}>
-                                                                            <PenTool size={14} /> Go to Grading Queue
-                                                                        </button>
-                                                                    </div>
-                                                                )}
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-                        </div>
-                    )}
-
-                    {/* TAB NAVIGATION */}
-                    <div className="lfm-tabs" style={{ marginBottom: '2rem' }}>
-                        <button className={`lfm-tab ${activeTab === 'learners' ? 'active' : ''}`} onClick={() => setActiveTab('learners')}>
-                            <Users size={16} /> Learner Roster
-                        </button>
-                        <button className={`lfm-tab ${activeTab === 'curriculum' ? 'active' : ''}`} onClick={() => setActiveTab('curriculum')}>
-                            <LayoutList size={16} /> Curriculum Tracker
-                        </button>
-                        <button className={`lfm-tab ${activeTab === 'calendar' ? 'active' : ''}`} onClick={() => setActiveTab('calendar')}>
-                            <Calendar size={16} /> Calendar View
-                        </button>
-                        <button className={`lfm-tab ${activeTab === 'tracker' ? 'active' : ''}`} onClick={() => setActiveTab('tracker')}>
-                            <UserCheck size={16} /> Attendance Tracker
-                        </button>
-                        <button className={`lfm-tab ${activeTab === 'surveys' ? 'active' : ''}`} onClick={() => setActiveTab('surveys')}>
-                            <HelpCircle size={16} /> Surveys & Feedback ({cohortSurveyResponses.length})
-                        </button>
-                        <button className={`lfm-tab ${activeTab === 'community' ? 'active' : ''}`} onClick={() => setActiveTab('community')}>
-                            <MessagesSquare size={16} /> Cohort Community
-                            {unreadCommunityCount > 0 && (
-                                <span style={{
-                                    background: '#ef4444',
-                                    color: 'white',
-                                    fontSize: '0.65rem',
-                                    fontWeight: 'bold',
-                                    padding: '2px 6px',
-                                    borderRadius: '10px',
-                                    marginLeft: '6px',
-                                    lineHeight: 1
-                                }}>
-                                    {unreadCommunityCount > 99 ? '99+' : unreadCommunityCount}
-                                </span>
-                            )}
-                        </button>
-                    </div>
-
-                    {/* ─── TAB 1: LEARNER ROSTER ─── */}
-                    {activeTab === 'learners' && (
-                        <div className="animate-fade-in" style={{ border: '2px solid var(--mlab-blue)', background: 'var(--mlab-white)' }}>
-                            <div className="lfm-header">
-                                <h2 className="lfm-header__title"><Users size={16} /> Enrolled Learners ({filteredLearners.length})</h2>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
                             </div>
+                        );
+                    })()}
 
-                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', padding: '1rem 1.5rem', backgroundColor: 'var(--mlab-bg)', borderBottom: '2px solid var(--mlab-border)', alignItems: 'center', justifyContent: 'space-between' }}>
-                                <div style={{ position: 'relative', width: '300px', minWidth: '200px' }}>
-                                    <Search size={16} color="var(--mlab-grey)" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)' }} />
-                                    <input type="text" className="lfm-input" placeholder="Search name, ID or email..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} style={{ paddingLeft: '36px' }} />
-                                </div>
+                    {/* ── LAYER 3 · STICKY CONTROL DOCK (Tabs + Active Tab Toolbar) ── */}
+                    <div ref={dockRef} className="do-sticky-dock">
+                        <div className="do-att-tabs" role="tablist">
+                            <button type="button" className={`do-att-tab ${activeTab === 'learners' ? 'is-active' : ''}`} onClick={() => setActiveTab('learners')}>
+                                <Users size={14} /> Learner Roster <span className="do-chip">{enrolledLearners.length}</span>
+                            </button>
+                            <button type="button" className={`do-att-tab ${activeTab === 'curriculum' ? 'is-active' : ''}`} onClick={() => setActiveTab('curriculum')}>
+                                <LayoutList size={14} /> Curriculum Tracker
+                            </button>
+                            <button type="button" className={`do-att-tab ${activeTab === 'calendar' ? 'is-active' : ''}`} onClick={() => setActiveTab('calendar')}>
+                                <Calendar size={14} /> Calendar View
+                            </button>
+                            <button type="button" className={`do-att-tab ${activeTab === 'tracker' ? 'is-active' : ''}`} onClick={() => setActiveTab('tracker')}>
+                                <UserCheck size={14} /> Attendance Tracker
+                            </button>
+                            <button type="button" className={`do-att-tab ${activeTab === 'surveys' ? 'is-active' : ''}`} onClick={() => setActiveTab('surveys')}>
+                                <HelpCircle size={14} /> Surveys & Feedback <span className="do-chip">{cohortSurveyResponses.length}</span>
+                            </button>
+                            <button type="button" className={`do-att-tab ${activeTab === 'community' ? 'is-active' : ''}`} onClick={() => setActiveTab('community')}>
+                                <MessagesSquare size={14} /> Cohort Community
+                                {unreadCommunityCount > 0 && (
+                                    <span className="do-att-badge">{unreadCommunityCount > 99 ? '99+' : unreadCommunityCount}</span>
+                                )}
+                            </button>
+                        </div>
 
-                                <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-                                    <div className="lfm-fg" style={{ gap: '4px' }}>
-                                        <label>Status:</label>
-                                        <select className="lfm-input lfm-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as any)} style={{ minWidth: '150px' }}>
+                        {activeTab === 'learners' && (
+                            <div className="do-toolbar">
+                                <div className="do-toolbar__left" style={{ flex: 1 }}>
+                                    <div className="do-field" style={{ flex: 1, minWidth: 220, maxWidth: 360 }}>
+                                        <Search size={14} />
+                                        <input
+                                            type="text"
+                                            placeholder="Search name, ID or email…"
+                                            value={searchTerm}
+                                            onChange={(e) => {
+                                                setSearchTerm(e.target.value);
+                                                updatePaginationParams(1);
+                                            }}
+                                            style={{ width: '100%' }}
+                                        />
+                                    </div>
+
+                                    <div className="do-field">
+                                        <Filter size={13} />
+                                        <span>Status:</span>
+                                        <select
+                                            value={statusFilter}
+                                            onChange={(e) => {
+                                                setStatusFilter(e.target.value as any);
+                                                updatePaginationParams(1);
+                                            }}
+                                        >
                                             <option value="all">All Applicants</option>
                                             <option value="active">Active Only</option>
                                             <option value="dropped">Withdrawn Only</option>
                                         </select>
                                     </div>
 
-                                    <div className="lfm-fg" style={{ gap: '4px' }}>
-                                        <label>Attendance:</label>
-                                        <select className="lfm-input lfm-select" value={attendanceFilter} onChange={(e) => setAttendanceFilter(e.target.value as any)} style={{ minWidth: '180px' }}>
+                                    <div className="do-field">
+                                        <UserCheck size={13} />
+                                        <span>Attendance:</span>
+                                        <select
+                                            value={attendanceFilter}
+                                            onChange={(e) => {
+                                                setAttendanceFilter(e.target.value as any);
+                                                updatePaginationParams(1);
+                                            }}
+                                        >
                                             <option value="all">All Attendance Bands</option>
                                             <option value="high">High Compliance (75%+)</option>
                                             <option value="mid">Average Compliance (40% - 74%)</option>
-                                            <option value="low">Critical Risk (&lt; 40%)</option>
+                                            <option value="low">Critical Risk ({'< 40%'})</option>
                                         </select>
                                     </div>
                                 </div>
-                            </div>
 
-                            <div className="lfm-body" style={{ padding: 0 }}>
-                                <div className="mlab-table-wrap">
-                                    <table className="mlab-table" style={{ margin: 0 }}>
-                                        <thead style={{ background: 'var(--mlab-light-blue)' }}>
-                                            <tr>
-                                                <th style={{ color: 'var(--mlab-grey)' }}>Learner</th>
-                                                <th style={{ color: 'var(--mlab-grey)' }}>Workplace</th>
-                                                <th style={{ color: 'var(--mlab-grey)' }}>Module Progress</th>
-                                                <th style={{ color: 'var(--mlab-grey)' }}>Attendance</th>
-                                                <th style={{ color: 'var(--mlab-grey)' }}>Last Active</th>
-                                                <th style={{ color: 'var(--mlab-grey)' }}>Status</th>
-                                                <th style={{ textAlign: 'right', color: 'var(--mlab-grey)' }}>Actions</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {filteredLearners.length === 0 ? (
-                                                <tr>
-                                                    <td colSpan={7} style={{ padding: '3rem', textAlign: 'center', color: 'var(--mlab-grey)' }}>
-                                                        <Search size={32} style={{ margin: '0 auto 1rem', opacity: 0.4 }} />
-                                                        <p style={{ margin: 0, fontFamily: 'var(--font-body)' }}>No applicants match your current query parameter thresholds.</p>
-                                                    </td>
-                                                </tr>
-                                            ) : (
-                                                filteredLearners.map(learner => {
-                                                    // 🚀 CASE-INSENSITIVE DROPPED/WITHDRAWN CHECK
-                                                    const statLower = String(learner.status || '').toLowerCase();
-                                                    const isDropped = statLower === 'dropped' || statLower === 'withdrawn';
-                                                    const routingId = learner.enrollmentId || learner.id;
-                                                    const learnerSubs = submissions.filter(s => s.enrollmentId === routingId || s.learnerId === learner.id);
-                                                    const pendingCount = learnerSubs.filter(s => s.status === 'submitted').length;
-                                                    const isPlaced = !!learner.employerId;
-
-                                                    const stats = rosterAttendanceMap.get(learner.idNumber || learner.id) || { attended: 0, total: dailyRegisters.length, pct: 0 };
-                                                    const learnerLogin = learner.lastLoginAt || (learner as any).lastLoginAt || null;
-
-                                                    return (
-                                                        <tr key={learner.id} style={{ opacity: isDropped ? 0.6 : 1, background: isDropped ? 'var(--mlab-bg)' : 'transparent' }}>
-                                                            <td>
-                                                                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                                                                    <div style={{ width: '36px', height: '36px', background: 'var(--mlab-light-blue)', color: 'var(--mlab-blue)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font-heading)', fontWeight: 'bold', fontSize: '1rem', border: '2px solid var(--mlab-blue)' }}>
-                                                                        {learner.fullName.charAt(0)}
-                                                                    </div>
-                                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                                                                        <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.9rem', fontWeight: 700, color: 'var(--mlab-blue)', textTransform: 'uppercase' }}>{learner.fullName}</span>
-                                                                        <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.75rem', color: 'var(--mlab-grey)' }}>{learner.idNumber}</span>
-                                                                        {!isDropped && pendingCount > 0 && <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#fffbeb', color: '#b45309', padding: '2px 6px', fontSize: '0.65rem', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', border: '1px solid #fde68a', marginTop: '4px' }}><Clock size={10} /> {pendingCount} marking pending</span>}
-                                                                    </div>
-                                                                </div>
-                                                            </td>
-                                                            <td>{isPlaced ? <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.85rem', color: 'var(--mlab-blue)', fontWeight: 600 }}>{employers.find(e => e.id === learner.employerId)?.name}</span> : <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', color: 'var(--mlab-grey)', fontWeight: 700, textTransform: 'uppercase' }}><AlertCircle size={12} /> Pending</span>}</td>
-                                                            <td>
-                                                                <div style={{ display: 'flex', gap: '6px' }}>
-                                                                    <span style={{ background: 'var(--mlab-green-bg)', color: 'var(--mlab-green-dark)', padding: '2px 6px', border: '1px solid var(--mlab-green)', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700 }}>K: {learnerSubs.filter(s => s.moduleType === 'knowledge' && s.status !== 'not_started').length}</span>
-                                                                    <span style={{ background: '#e0f2fe', color: '#0284c7', padding: '2px 6px', border: '1px solid #bae6fd', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700 }}>P: {learnerSubs.filter(s => s.moduleType === 'practical' && s.status !== 'not_started').length}</span>
-                                                                    <span style={{ background: '#ffedd5', color: '#c2410c', padding: '2px 6px', border: '1px solid #fed7aa', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700 }}>W: {learnerSubs.filter(s => s.moduleType === 'workplace' && s.status !== 'not_started').length}</span>
-                                                                </div>
-                                                            </td>
-                                                            <td>
-                                                                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                                                    <span style={{
-                                                                        display: 'inline-flex', alignItems: 'center', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.75rem', fontWeight: 700, letterSpacing: '0.025em',
-                                                                        background: stats.pct >= 75 ? 'var(--mlab-green-bg)' : stats.pct >= 40 ? '#fef3c7' : '#fee2e2',
-                                                                        color: stats.pct >= 75 ? 'var(--mlab-green-dark)' : stats.pct >= 40 ? '#b45309' : '#991b1b',
-                                                                        border: `1px solid ${stats.pct >= 75 ? 'var(--mlab-green)' : stats.pct >= 40 ? '#fde68a' : '#fca5a5'}`
-                                                                    }}>{stats.pct}%</span>
-                                                                    <span style={{ fontSize: '0.8rem', color: 'var(--mlab-grey)', fontWeight: 600 }}>{stats.attended} / {stats.total}</span>
-                                                                </div>
-                                                            </td>
-                                                            <td>
-                                                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: learnerLogin ? 'var(--mlab-midnight)' : 'var(--mlab-grey-light)' }}>
-                                                                    <Clock size={12} color={learnerLogin ? "var(--mlab-blue)" : "var(--mlab-grey-light)"} />
-                                                                    <span style={{ fontFamily: 'var(--font-body)', fontWeight: learnerLogin ? 500 : 400 }}>
-                                                                        {formatLastLogin(learnerLogin)}
-                                                                    </span>
-                                                                </div>
-                                                            </td>
-                                                            <td>
-                                                                <span style={{ display: 'inline-block', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', background: isDropped ? '#fee2e2' : 'var(--mlab-light-blue)', color: isDropped ? '#dc2626' : 'var(--mlab-blue)', border: `1px solid ${isDropped ? '#fca5a5' : 'var(--mlab-blue)'}` }}>
-                                                                    {isDropped ? 'Dropped' : 'Active'}
-                                                                </span>
-                                                            </td>
-                                                            <td style={{ textAlign: 'right' }}>
-                                                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                                                                    {isAdmin && !isDropped && <button className={`lfm-btn ${isPlaced ? 'lfm-btn--ghost' : 'lfm-btn--primary'}`} style={{ padding: '6px 10px', fontSize: '0.7rem' }} onClick={() => setLearnerToPlace(learner)}><Briefcase size={12} /> {isPlaced ? 'Reassign' : 'Place'}</button>}
-                                                                    <button className="lfm-btn lfm-btn--ghost" style={{ padding: '6px 10px', fontSize: '0.7rem' }} onClick={() => navigate(`/portfolio/${routingId}`, { state: { cohortId: cohort.id } })}><FolderOpen size={12} /> Portfolio</button>
-
-                                                                    {isDropped ? (
-                                                                        <button
-                                                                            onClick={() => setLearnerToDrop(learner)}
-                                                                            title="View Withdrawal Details"
-                                                                            className="lfm-btn lfm-btn--ghost"
-                                                                            style={{ padding: '6px 10px', fontSize: '0.7rem', color: 'var(--mlab-grey)', borderColor: 'var(--mlab-border)' }}
-                                                                        >
-                                                                            <FileText size={12} /> View Exit
-                                                                        </button>
-                                                                    ) : (
-                                                                        <button
-                                                                            onClick={() => setLearnerToDrop(learner)}
-                                                                            title="Process Withdrawal / Dropout"
-                                                                            className="lfm-btn"
-                                                                            style={{
-                                                                                background: 'var(--mlab-white)', color: 'var(--mlab-red)', border: '2px solid var(--mlab-red)', padding: '6px 10px', fontSize: '0.7rem'
-                                                                            }}
-                                                                            onMouseOver={e => e.currentTarget.style.background = '#fef2f2'}
-                                                                            onMouseOut={e => e.currentTarget.style.background = 'var(--mlab-white)'}
-                                                                        >
-                                                                            <UserMinus size={12} /> Withdraw
-                                                                        </button>
-                                                                    )}
-                                                                </div>
-                                                            </td>
-                                                        </tr>
-                                                    );
-                                                })
-                                            )}
-                                        </tbody>
-                                    </table>
+                                <div className="do-toolbar__right">
+                                    <div className="do-field">
+                                        <span>Per page:</span>
+                                        <select
+                                            value={itemsPerPage}
+                                            onChange={e => updatePaginationParams(1, Number(e.target.value))}
+                                            aria-label="Learners per page"
+                                        >
+                                            {PAGE_SIZE_OPTIONS.map(opt => (
+                                                <option key={opt} value={opt}>{opt}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <span className="do-chip">{filteredLearners.length} Enrolled</span>
                                 </div>
                             </div>
+                        )}
+                    </div>
+
+                    {/* ─── TAB 1: LEARNER ROSTER (Internal Table Scroll + Pagination) ─── */}
+                    {activeTab === 'learners' && (
+                        <div className="do-panel do-panel--sticky-table">
+                            <div className="do-panel__head">
+                                <h3><Users size={16} /> Enrolled Learners</h3>
+                                <span className="do-chip">{filteredLearners.length} record{filteredLearners.length !== 1 ? 's' : ''}</span>
+                            </div>
+
+                            <div className="do-table-scroll">
+                                <table className="mlab-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Learner</th>
+                                            <th>Workplace</th>
+                                            <th>Module Progress</th>
+                                            <th>Attendance</th>
+                                            <th>Last Active</th>
+                                            <th>Status</th>
+                                            <th style={{ textAlign: 'right' }}>Actions</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {paginatedLearners.length === 0 ? (
+                                            <tr>
+                                                <td colSpan={7}>
+                                                    <div className="do-empty">
+                                                        No applicants match your current query parameter thresholds.
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        ) : (
+                                            paginatedLearners.map(learner => {
+                                                const statLower = String(learner.status || '').toLowerCase();
+                                                const isDropped = statLower === 'dropped' || statLower === 'withdrawn';
+                                                const routingId = learner.enrollmentId || learner.id;
+                                                const learnerSubs = submissions.filter(s => s.enrollmentId === routingId || s.learnerId === learner.id);
+                                                const pendingCount = learnerSubs.filter(s => s.status === 'submitted').length;
+                                                const isPlaced = !!learner.employerId;
+
+                                                const stats = rosterAttendanceMap.get(learner.idNumber || learner.id) || { attended: 0, total: dailyRegisters.length, pct: 0 };
+                                                const learnerLogin = learner.lastLoginAt || null;
+
+                                                return (
+                                                    <tr
+                                                        key={learner.id}
+                                                        className={`do-reg-row ${isDropped ? 'do-t-crit' : 'do-t-ok'}`}
+                                                        style={{ opacity: isDropped ? 0.65 : 1 }}
+                                                    >
+                                                        <td>
+                                                            <div className="do-reg-learner">
+                                                                <span className="do-reg-avatar">
+                                                                    {learner.fullName.charAt(0)}
+                                                                </span>
+                                                                <div className="do-reg-learner__meta">
+                                                                    <strong>{learner.fullName}</strong>
+                                                                    <span style={{ fontFamily: 'monospace' }}>{learner.idNumber}</span>
+                                                                    {!isDropped && pendingCount > 0 && (
+                                                                        <span className="do-status do-t-warn" style={{ marginTop: 3, alignSelf: 'flex-start' }}>
+                                                                            <Clock size={10} /> {pendingCount} marking pending
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+                                                        </td>
+
+                                                        <td>
+                                                            {isPlaced
+                                                                ? <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--do-ink)' }}>{employers.find(e => e.id === learner.employerId)?.name}</span>
+                                                                : <span className="do-status do-t-neutral"><AlertCircle size={10} /> Pending</span>}
+                                                        </td>
+
+                                                        <td>
+                                                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                                                <ModuleChip label="K" count={learnerSubs.filter(s => s.moduleType === 'knowledge' && s.status !== 'not_started').length} variant="k" />
+                                                                <ModuleChip label="P" count={learnerSubs.filter(s => s.moduleType === 'practical' && s.status !== 'not_started').length} variant="p" />
+                                                                <ModuleChip label="W" count={learnerSubs.filter(s => s.moduleType === 'workplace' && s.status !== 'not_started').length} variant="w" />
+                                                            </div>
+                                                        </td>
+
+                                                        <td>
+                                                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                                <span className={`do-status ${stats.pct >= 75 ? 'do-t-ok' : stats.pct >= 40 ? 'do-t-warn' : 'do-t-crit'}`}>
+                                                                    {stats.pct}%
+                                                                </span>
+                                                                <span style={{ fontSize: '0.78rem', color: 'var(--do-muted)', fontWeight: 600 }}>
+                                                                    {stats.attended} / {stats.total}
+                                                                </span>
+                                                            </div>
+                                                        </td>
+
+                                                        <td>
+                                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: learnerLogin ? 'var(--do-ink)' : 'var(--do-muted)' }}>
+                                                                <Clock size={12} />
+                                                                <span style={{ fontWeight: learnerLogin ? 600 : 400 }}>{formatLastLogin(learnerLogin)}</span>
+                                                            </div>
+                                                        </td>
+
+                                                        <td>
+                                                            <span className={`do-status ${isDropped ? 'do-t-crit' : 'do-t-ok'}`}>
+                                                                {isDropped ? 'Dropped' : 'Active'}
+                                                            </span>
+                                                        </td>
+
+                                                        <td style={{ textAlign: 'right' }}>
+                                                            <div style={{ display: 'inline-flex', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' }}>
+                                                                {isAdmin && !isDropped && (
+                                                                    <button
+                                                                        type="button"
+                                                                        className={`do-btn do-btn--xs ${isPlaced ? 'do-btn--outline' : 'do-btn--ink'}`}
+                                                                        onClick={() => setLearnerToPlace(learner)}
+                                                                    >
+                                                                        <Briefcase size={11} /> {isPlaced ? 'Reassign' : 'Place'}
+                                                                    </button>
+                                                                )}
+                                                                <button
+                                                                    type="button"
+                                                                    className="do-btn do-btn--outline do-btn--xs"
+                                                                    onClick={() => navigate(`/portfolio/${routingId}`, { state: { cohortId: cohort.id } })}
+                                                                >
+                                                                    <FolderOpen size={11} /> Portfolio
+                                                                </button>
+                                                                {isDropped ? (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="do-btn do-btn--outline do-btn--xs"
+                                                                        onClick={() => setLearnerToDrop(learner)}
+                                                                        title="View Withdrawal Details"
+                                                                    >
+                                                                        <FileText size={11} /> View Exit
+                                                                    </button>
+                                                                ) : (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="do-btn do-btn--crit do-btn--xs"
+                                                                        onClick={() => setLearnerToDrop(learner)}
+                                                                        title="Process Withdrawal / Dropout"
+                                                                    >
+                                                                        <UserMinus size={11} /> Withdraw
+                                                                    </button>
+                                                                )}
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })
+                                        )}
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            <TablePaginationBar
+                                totalItems={filteredLearners.length}
+                                currentPage={currentPage}
+                                itemsPerPage={itemsPerPage}
+                                onPageChange={(p) => updatePaginationParams(p)}
+                                onPageSizeChange={(sz) => updatePaginationParams(1, sz)}
+                                itemLabel="learners"
+                            />
                         </div>
                     )}
 
                     {/* ─── TAB 2: CURRICULUM TRACKER ─── */}
                     {activeTab === 'curriculum' && (
-                        <div className="animate-fade-in" style={{ paddingBottom: selectedTopicCount > 0 ? '80px' : '0' }}>
+                        <div style={{ marginTop: '1rem', paddingBottom: selectedTopicCount > 0 ? '80px' : '0' }}>
                             {activeProgramme && (
-                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
-                                    <ModuleProgressCard type="Knowledge" data={moduleProgress.Knowledge} />
-                                    <ModuleProgressCard type="Practical" data={moduleProgress.Practical} />
-                                    <ModuleProgressCard type="Workplace" data={moduleProgress.Workplace} />
+                                <div className="do-strip" style={{ marginBottom: '1.25rem' }}>
+                                    <div className="do-cell do-t-ok">
+                                        <span className="do-cell__icon"><BookOpen size={18} /></span>
+                                        <span className="do-cell__body">
+                                            <span className="do-cell__label">Knowledge Modules</span>
+                                            <span className="do-cell__figure">
+                                                <span className="do-cell__value">{moduleProgress.Knowledge.logged}</span>
+                                                <span className="do-cell__of">/ {moduleProgress.Knowledge.total} topics</span>
+                                            </span>
+                                            <span className="do-cell__hint">
+                                                {moduleProgress.Knowledge.total > 0 ? Math.round((moduleProgress.Knowledge.logged / moduleProgress.Knowledge.total) * 100) : 0}% covered
+                                            </span>
+                                        </span>
+                                    </div>
+                                    <div className="do-cell do-t-info">
+                                        <span className="do-cell__icon"><Layers size={18} /></span>
+                                        <span className="do-cell__body">
+                                            <span className="do-cell__label">Practical Modules</span>
+                                            <span className="do-cell__figure">
+                                                <span className="do-cell__value">{moduleProgress.Practical.logged}</span>
+                                                <span className="do-cell__of">/ {moduleProgress.Practical.total} skills</span>
+                                            </span>
+                                            <span className="do-cell__hint">
+                                                {moduleProgress.Practical.total > 0 ? Math.round((moduleProgress.Practical.logged / moduleProgress.Practical.total) * 100) : 0}% covered
+                                            </span>
+                                        </span>
+                                    </div>
+                                    <div className="do-cell do-t-warn">
+                                        <span className="do-cell__icon"><Briefcase size={18} /></span>
+                                        <span className="do-cell__body">
+                                            <span className="do-cell__label">Workplace Experience</span>
+                                            <span className="do-cell__figure">
+                                                <span className="do-cell__value">{moduleProgress.Workplace.logged}</span>
+                                                <span className="do-cell__of">/ {moduleProgress.Workplace.total} activities</span>
+                                            </span>
+                                            <span className="do-cell__hint">
+                                                {moduleProgress.Workplace.total > 0 ? Math.round((moduleProgress.Workplace.logged / moduleProgress.Workplace.total) * 100) : 0}% covered
+                                            </span>
+                                        </span>
+                                    </div>
                                 </div>
                             )}
 
-                            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '1rem' }}>
-                                <div style={{ background: 'var(--mlab-white)', display: 'inline-flex', border: '2px solid var(--mlab-blue)' }}>
-                                    <button onClick={() => setCurriculumViewMode('blueprint')} className={`lfm-btn ${curriculumViewMode === 'blueprint' ? 'lfm-btn--primary' : 'lfm-btn--ghost'}`} style={{ border: 'none' }}><CheckSquare size={14} /> Log New Topics</button>
-                                    <button onClick={() => setCurriculumViewMode('history')} className={`lfm-btn ${curriculumViewMode === 'history' ? 'lfm-btn--primary' : 'lfm-btn--ghost'}`} style={{ border: 'none', borderLeft: '2px solid var(--mlab-blue)' }}><Clock size={14} /> View Past Sessions</button>
+                            <div className="do-panel">
+                                <div className="do-panel__head">
+                                    <h3><BookOpen size={16} /> {curriculumViewMode === 'blueprint' ? 'Curriculum Blueprint Tracker' : 'Past Session Reports & Traceability'}</h3>
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                        <button type="button" onClick={() => setCurriculumViewMode('blueprint')} className={`do-btn do-btn--xs ${curriculumViewMode === 'blueprint' ? 'do-btn--ink' : 'do-btn--outline'}`}>
+                                            <CheckSquare size={12} /> Log New Topics
+                                        </button>
+                                        <button type="button" onClick={() => setCurriculumViewMode('history')} className={`do-btn do-btn--xs ${curriculumViewMode === 'history' ? 'do-btn--ink' : 'do-btn--outline'}`}>
+                                            <Clock size={12} /> View Past Sessions
+                                        </button>
+                                    </div>
                                 </div>
-                            </div>
 
-                            <div style={{ border: '2px solid var(--mlab-blue)', background: 'var(--mlab-white)' }}>
-                                <div className="lfm-header">
-                                    <h2 className="lfm-header__title"><BookOpen size={16} /> {curriculumViewMode === 'blueprint' ? 'Curriculum Blueprint Tracker' : 'Past Session Reports & Traceability'}</h2>
-                                </div>
-                                <div className="lfm-body" style={{ background: curriculumViewMode === 'blueprint' ? 'var(--mlab-white)' : 'var(--mlab-bg)', padding: '1.5rem' }}>
+                                <div className="do-panel__body">
                                     {!activeProgramme ? (
-                                        <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--mlab-grey)' }}><AlertCircle size={40} style={{ margin: '0 auto 1rem', opacity: 0.5 }} /><p style={{ fontFamily: 'var(--font-body)' }}>No formal Qualification Blueprint is linked to this cohort.</p></div>
+                                        <div className="do-empty">No formal Qualification Blueprint is linked to this cohort.</div>
                                     ) : (
                                         <>
                                             {curriculumViewMode === 'blueprint' && (
-                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                                                     {Object.keys(groupedCurriculum).map(modCode => {
                                                         const group = groupedCurriculum[modCode];
                                                         const isOpen = expandedModules.has(modCode);
@@ -2040,68 +2119,92 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                                         const isComplete = loggedItems === totalItems && totalItems > 0;
 
                                                         return (
-                                                            <div key={modCode}>
-                                                                <div className="lfm-section-hdr" style={{ cursor: 'pointer', borderBottomColor: isComplete ? 'var(--mlab-green)' : 'var(--mlab-blue)', opacity: isOpen ? 1 : 0.85 }} onClick={() => toggleModuleAccordion(modCode)}>
-                                                                    <Layers size={16} color={isComplete ? "var(--mlab-green)" : "var(--mlab-blue)"} />
-                                                                    <span style={{ flex: 1 }}>{modCode} <span style={{ color: 'var(--mlab-grey)', paddingLeft: '8px' }}>{group.moduleName}</span></span>
-                                                                    <span style={{ fontSize: '0.7rem', color: 'var(--mlab-grey)', letterSpacing: '0.1em', fontWeight: 700, background: isComplete ? 'var(--mlab-green-bg)' : 'transparent', padding: '2px 8px', border: `1px solid ${isComplete ? 'var(--mlab-green)' : 'transparent'}` }}>{loggedItems} / {totalItems} COVERED</span>
-                                                                    {isOpen ? <ChevronUp size={16} color="var(--mlab-blue)" /> : <ChevronDown size={16} color="var(--mlab-blue)" />}
+                                                            <div key={modCode} className="do-panel" style={{ borderTop: `3px solid ${isComplete ? 'var(--do-accent-deep)' : 'var(--do-ink)'}` }}>
+                                                                <div className="do-panel__head" style={{ cursor: 'pointer' }} onClick={() => toggleModuleAccordion(modCode)}>
+                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                                        <Layers size={15} />
+                                                                        <h3>{modCode} · {group.moduleName}</h3>
+                                                                    </div>
+                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                                        <span className={`do-status ${isComplete ? 'do-t-ok' : 'do-t-info'}`}>
+                                                                            {loggedItems} / {totalItems} Covered
+                                                                        </span>
+                                                                        {isOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                                                                    </div>
                                                                 </div>
-                                                                {isOpen && (
-                                                                    <div className="lfm-module-editor-wrap" style={{ borderTop: '2px solid var(--mlab-blue)', padding: 0, marginTop: '-0.75rem' }}>
-                                                                        <div className="mlab-table-wrap" style={{ border: 'none', borderRadius: 0, margin: 0 }}>
-                                                                            <table className="mlab-table" style={{ margin: '0', border: 'none' }}>
-                                                                                <thead style={{ background: 'var(--mlab-light-blue)' }}>
-                                                                                    <tr>
-                                                                                        <th style={{ width: '50px', color: 'var(--mlab-grey)', textAlign: 'center', borderRight: '1px solid var(--mlab-border)', borderRadius: 0 }}>Log</th>
-                                                                                        <th style={{ color: 'var(--mlab-grey)', borderRadius: 0 }}>Topic / Activity</th>
-                                                                                        <th style={{ width: '280px', color: 'var(--mlab-grey)', borderRadius: 0 }}>Status / Session Report</th>
-                                                                                        <th style={{ width: '180px', color: 'var(--mlab-grey)', borderRadius: 0 }}>Engagement</th>
-                                                                                    </tr>
-                                                                                </thead>
-                                                                                <tbody>
-                                                                                    {group.items.map(item => {
-                                                                                        const logRecord = curriculumLogs.find(log => log.topicId === item.id);
-                                                                                        const isLogged = !!logRecord;
-                                                                                        const isSelected = selectedTopics.hasOwnProperty(item.id);
-                                                                                        const ackPct = activeCount > 0 ? Math.round(((logRecord?.acknowledgedBy?.length || 0) / activeCount) * 100) : 0;
-                                                                                        const associatedReport = isLogged ? sessionReports.find(r => r.id === logRecord.sessionReportId) : null;
 
-                                                                                        return (
-                                                                                            <tr key={item.id} style={{ background: isLogged ? 'var(--mlab-green-bg)' : (isSelected ? 'var(--mlab-light-blue)' : 'var(--mlab-white)') }}>
-                                                                                                <td style={{ textAlign: 'center', borderRight: '1px solid var(--mlab-border)' }}>
-                                                                                                    {isLogged ? <CheckCircle size={18} color="var(--mlab-green-dark)" style={{ margin: '0 auto' }} /> : <input type="checkbox" checked={isSelected} onChange={() => toggleTopicSelection(item.id)} style={{ width: '16px', height: '16px', accentColor: 'var(--mlab-blue)', cursor: 'pointer' }} />}
-                                                                                                </td>
-                                                                                                <td>
-                                                                                                    <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                                                                                        <span style={{ fontWeight: 600, fontFamily: 'var(--font-body)', color: isLogged ? 'var(--mlab-green-dark)' : 'var(--mlab-blue)', fontSize: '0.85rem' }}>{item.code ? `${item.code}: ` : ''}{item.title}</span>
-                                                                                                        <span style={{ fontSize: '0.65rem', fontFamily: 'var(--font-heading)', color: 'var(--mlab-grey)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700, marginTop: '2px' }}>{item.moduleType}</span>
+                                                                {isOpen && (
+                                                                    <div className="do-table-scroll">
+                                                                        <table className="mlab-table">
+                                                                            <thead>
+                                                                                <tr>
+                                                                                    <th style={{ width: '50px', textAlign: 'center' }}>Log</th>
+                                                                                    <th>Topic / Activity</th>
+                                                                                    <th style={{ width: '280px' }}>Status / Session Report</th>
+                                                                                    <th style={{ width: '180px' }}>Engagement</th>
+                                                                                </tr>
+                                                                            </thead>
+                                                                            <tbody>
+                                                                                {group.items.map(item => {
+                                                                                    const logRecord = curriculumLogs.find(log => log.topicId === item.id);
+                                                                                    const isLogged = !!logRecord;
+                                                                                    const isSelected = selectedTopics.hasOwnProperty(item.id);
+                                                                                    const ackPct = activeCount > 0 ? Math.round(((logRecord?.acknowledgedBy?.length || 0) / activeCount) * 100) : 0;
+                                                                                    const associatedReport = isLogged ? sessionReports.find(r => r.id === logRecord.sessionReportId) : null;
+
+                                                                                    return (
+                                                                                        <tr key={item.id} style={{ background: isLogged ? 'var(--do-accent-bg)' : isSelected ? 'var(--do-tint)' : undefined }}>
+                                                                                            <td style={{ textAlign: 'center' }}>
+                                                                                                {isLogged
+                                                                                                    ? <CheckCircle size={17} color="var(--do-accent-deep)" style={{ margin: '0 auto' }} />
+                                                                                                    : <input type="checkbox" checked={isSelected} onChange={() => toggleTopicSelection(item.id)} style={{ width: 15, height: 15, cursor: 'pointer' }} />}
+                                                                                            </td>
+                                                                                            <td>
+                                                                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                                                                                    <strong style={{ fontSize: '0.84rem', color: 'var(--do-ink)' }}>{item.code ? `${item.code}: ` : ''}{item.title}</strong>
+                                                                                                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--do-muted)' }}>{item.moduleType}</span>
+                                                                                                </div>
+                                                                                            </td>
+                                                                                            <td>
+                                                                                                {isLogged ? (
+                                                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                                                                        <span className="do-status do-t-ok">
+                                                                                                            Covered {new Date(logRecord.coveredAt).toLocaleDateString('en-ZA', { month: 'short', day: 'numeric' })}
+                                                                                                        </span>
+                                                                                                        {associatedReport && (
+                                                                                                            <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => setEditingReport(associatedReport)}>
+                                                                                                                <Edit3 size={11} /> Edit Report
+                                                                                                            </button>
+                                                                                                        )}
                                                                                                     </div>
-                                                                                                </td>
-                                                                                                <td>
-                                                                                                    {isLogged ? (
-                                                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                                                            <span style={{ display: 'inline-block', background: 'var(--mlab-white)', color: 'var(--mlab-green-dark)', border: '1px solid var(--mlab-green)', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase' }}>Covered {new Date(logRecord.coveredAt).toLocaleDateString('en-ZA', { month: 'short', day: 'numeric' })}</span>
-                                                                                                            {associatedReport && <button className="lfm-btn lfm-btn--ghost" onClick={() => setEditingReport(associatedReport)} style={{ padding: '4px 8px', fontSize: '0.7rem', borderColor: 'var(--mlab-green)', color: 'var(--mlab-green-dark)' }}><Edit3 size={12} /> Edit Report</button>}
+                                                                                                ) : isSelected ? (
+                                                                                                    <input
+                                                                                                        type="date"
+                                                                                                        value={selectedTopics[item.id]}
+                                                                                                        max={new Date().toISOString().split('T')[0]}
+                                                                                                        onChange={(e) => handleIndividualDateChange(item.id, e.target.value)}
+                                                                                                        style={{ padding: '4px 8px', border: '1px solid var(--do-line)', fontSize: '0.78rem' }}
+                                                                                                    />
+                                                                                                ) : <span className="do-status do-t-neutral">Pending</span>}
+                                                                                            </td>
+                                                                                            <td>
+                                                                                                {isLogged ? (
+                                                                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                                                                                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 700 }}>
+                                                                                                            <span style={{ color: 'var(--do-muted)' }}>{logRecord?.acknowledgedBy?.length || 0} / {activeCount} ACKD</span>
+                                                                                                            <span style={{ color: ackPct >= 80 ? 'var(--do-accent-deep)' : ackPct >= 50 ? '#b45309' : '#dc2626' }}>{ackPct}%</span>
                                                                                                         </div>
-                                                                                                    ) : isSelected ? (
-                                                                                                        <input type="date" className="lfm-input" value={selectedTopics[item.id]} max={new Date().toISOString().split('T')[0]} onChange={(e) => handleIndividualDateChange(item.id, e.target.value)} style={{ padding: '4px 8px', fontSize: '0.75rem', width: '130px', height: '28px' }} />
-                                                                                                    ) : <span style={{ display: 'inline-block', background: 'var(--mlab-bg)', color: 'var(--mlab-grey)', border: '1px solid var(--mlab-border)', padding: '4px 8px', fontFamily: 'var(--font-heading)', fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase' }}>Pending</span>}
-                                                                                                </td>
-                                                                                                <td>
-                                                                                                    {isLogged ? (
-                                                                                                        <div className="cdp-progress-col" style={{ width: '100%' }}>
-                                                                                                            <div className="cdp-progress-text"><span style={{ fontFamily: 'var(--font-heading)', color: 'var(--mlab-grey)', fontSize: '0.7rem' }}>{logRecord?.acknowledgedBy?.length || 0} / {activeCount} ACKD </span><span style={{ fontWeight: 'bold', color: ackPct >= 80 ? 'var(--mlab-green-dark)' : (ackPct >= 50 ? '#f59e0b' : 'var(--mlab-red)'), fontSize: '0.85rem' }}>{ackPct}%</span></div>
-                                                                                                            <div className="cdp-progress-track" style={{ height: '4px', borderRadius: '0', background: 'var(--mlab-border)', width: '100%' }}><div className="cdp-progress-fill" style={{ height: '100%', width: `${ackPct}%`, background: ackPct >= 80 ? 'var(--mlab-green)' : (ackPct >= 50 ? '#f59e0b' : 'var(--mlab-red)') }} /></div>
+                                                                                                        <div style={{ height: 4, background: 'var(--do-line)', width: '100%' }}>
+                                                                                                            <div style={{ height: '100%', width: `${ackPct}%`, background: ackPct >= 80 ? 'var(--do-accent-deep)' : ackPct >= 50 ? '#f59e0b' : '#dc2626' }} />
                                                                                                         </div>
-                                                                                                    ) : <span style={{ fontSize: '0.8rem', color: 'var(--mlab-grey-lt)' }}>—</span>}
-                                                                                                </td>
-                                                                                            </tr>
-                                                                                        );
-                                                                                    })}
-                                                                                </tbody>
-                                                                            </table>
-                                                                        </div>
+                                                                                                    </div>
+                                                                                                ) : <span style={{ color: 'var(--do-muted)' }}>—</span>}
+                                                                                            </td>
+                                                                                        </tr>
+                                                                                    );
+                                                                                })}
+                                                                            </tbody>
+                                                                        </table>
                                                                     </div>
                                                                 )}
                                                             </div>
@@ -2111,9 +2214,9 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                             )}
 
                                             {curriculumViewMode === 'history' && (
-                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                                                     {curriculumLogs.length === 0 ? (
-                                                        <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--mlab-grey)' }}><Clock size={40} style={{ margin: '0 auto 1rem', opacity: 0.5 }} /><p style={{ fontFamily: 'var(--font-body)' }}>No topics have been logged for this cohort yet.</p></div>
+                                                        <div className="do-empty">No topics have been logged for this cohort yet.</div>
                                                     ) : (
                                                         Object.keys(groupedHistoryLogs).sort().map(modCode => {
                                                             const logsInModule = groupedHistoryLogs[modCode];
@@ -2121,15 +2224,16 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                                             const moduleName = groupedCurriculum[modCode]?.moduleName || '';
 
                                                             return (
-                                                                <div key={`hist-${modCode}`}>
-                                                                    <div className="lfm-section-hdr" style={{ cursor: 'pointer', borderBottomColor: 'var(--mlab-blue)', opacity: isOpen ? 1 : 0.85 }} onClick={() => toggleHistoryAccordion(modCode)}>
-                                                                        <Layers size={16} color="var(--mlab-blue)" />
-                                                                        <span style={{ flex: 1 }}>{modCode} <span style={{ color: 'var(--mlab-grey)', paddingLeft: '8px' }}>{moduleName}</span></span>
-                                                                        <span style={{ fontSize: '0.7rem', color: 'var(--mlab-blue)', letterSpacing: '0.1em', fontWeight: 700, background: 'var(--mlab-light-blue)', padding: '2px 8px', border: '1px solid var(--mlab-border)' }}>{logsInModule.length} TOPIC{logsInModule.length !== 1 ? 's' : ''} LOGGED</span>
-                                                                        {isOpen ? <ChevronUp size={16} color="var(--mlab-blue)" /> : <ChevronDown size={16} color="var(--mlab-blue)" />}
+                                                                <div key={`hist-${modCode}`} className="do-panel">
+                                                                    <div className="do-panel__head" style={{ cursor: 'pointer' }} onClick={() => toggleHistoryAccordion(modCode)}>
+                                                                        <h3><Layers size={15} /> {modCode} · {moduleName}</h3>
+                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                                            <span className="do-chip">{logsInModule.length} Topic{logsInModule.length !== 1 ? 's' : ''} Logged</span>
+                                                                            {isOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                                                                        </div>
                                                                     </div>
                                                                     {isOpen && (
-                                                                        <div className="animate-fade-in" style={{ borderTop: '2px solid var(--mlab-blue)', paddingTop: '15px', marginTop: '-0.75rem' }}>
+                                                                        <div className="do-panel__body">
                                                                             {logsInModule.map(log => {
                                                                                 const mappedLog = { id: log.id, title: log.topicTitle, moduleCode: log.moduleCode, dateLogged: log.coveredAt || log.dateLogged, notes: log.systemNote || "Session details available in full report.", presentLearnerIds: log.presentLearnerIds, absentLearnerIds: log.absentLearnerIds, acknowledgedBy: log.acknowledgedBy };
                                                                                 return <CurriculumTraceabilityCard key={log.id} log={mappedLog} roster={enrolledLearners} />;
@@ -2148,22 +2252,26 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                             </div>
 
                             {selectedTopicCount > 0 && createPortal(
-                                <div className="animate-slide-up" style={{ position: 'fixed', bottom: 0, left: 0, right: 0, background: 'var(--mlab-blue)', backgroundImage: 'repeating-linear-gradient(-45deg, transparent, transparent 40px, rgba(255, 255, 255, 0.015) 40px, rgba(255, 255, 255, 0.015) 41px)', borderTop: '3px solid var(--mlab-green)', padding: '1rem 2rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', zIndex: 9999, boxShadow: '0 -10px 20px rgba(0,0,0,0.15)' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                                        <div style={{ background: 'rgba(255,255,255,0.1)', padding: '8px', display: 'flex' }}><CheckCircle size={24} color="var(--mlab-green)" /></div>
-                                        <div style={{ display: 'flex', flex: 'none', flexDirection: 'column' }}>
-                                            <span style={{ fontFamily: 'var(--font-heading)', fontSize: '1.1rem', fontWeight: 700, color: 'var(--mlab-white)', textTransform: 'uppercase', letterSpacing: '0.1em' }}>{selectedTopicCount} Topic{selectedTopicCount !== 1 ? 's' : ''} Selected</span>
-                                            <span style={{ fontFamily: 'var(--font-body)', fontSize: '0.8rem', color: 'rgba(255,255,255,0.6)' }}>Learners will have 48 hours to acknowledge.</span>
+                                <div style={{ position: 'fixed', bottom: 0, left: 0, right: 0, background: 'var(--do-ink)', borderTop: '3px solid var(--do-accent)', padding: '0.9rem 2rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', zIndex: 9999, boxShadow: 'var(--do-sh-3)' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                                        <CheckCircle size={22} color="var(--do-accent)" />
+                                        <div>
+                                            <div style={{ fontFamily: 'var(--font-heading)', fontSize: '0.95rem', fontWeight: 700, color: 'var(--do-surface)', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                                                {selectedTopicCount} Topic{selectedTopicCount !== 1 ? 's' : ''} Selected
+                                            </div>
+                                            <div style={{ fontSize: '0.76rem', color: 'rgba(255,255,255,0.72)' }}>
+                                                Learners will have 48 hours to acknowledge.
+                                            </div>
                                         </div>
                                     </div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flexWrap: 'wrap' }}>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'rgba(0,0,0,0.2)', padding: '6px 12px', border: '1px solid rgba(255,255,255,0.1)' }}>
-                                            <label style={{ fontFamily: 'var(--font-heading)', fontSize: '0.75rem', color: 'var(--mlab-green)', textTransform: 'uppercase', letterSpacing: '0.1em', fontWeight: 700 }}>Batch Date:</label>
-                                            <input type="date" className="lfm-input" value={globalCoveredDate} max={new Date().toISOString().split('T')[0]} onChange={handleGlobalDateChange} style={{ width: '130px', padding: '4px 8px', height: 'auto', fontSize: '0.8rem', background: 'var(--mlab-white)', color: 'var(--mlab-blue)' }} />
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                                        <div className="do-field">
+                                            <span>Batch Date:</span>
+                                            <input type="date" value={globalCoveredDate} max={new Date().toISOString().split('T')[0]} onChange={handleGlobalDateChange} />
                                         </div>
-                                        <button className="lfm-btn" onClick={() => setSelectedTopics({})} style={{ background: 'transparent', color: 'var(--mlab-white)', border: '2px solid rgba(255,255,255,0.3)' }}>Cancel</button>
-                                        <button className="lfm-btn" onClick={() => setShowAIModal(true)} disabled={isLogging} style={{ background: 'var(--mlab-green)', color: 'var(--mlab-blue)', border: '2px solid var(--mlab-green)' }}>
-                                            {isLogging ? <Loader2 size={16} className="lfm-spin" /> : <Sparkles size={16} />} Generate Session Report
+                                        <button type="button" className="do-btn do-btn--hero-ghost" onClick={() => setSelectedTopics({})}>Cancel</button>
+                                        <button type="button" className="do-btn do-btn--accent" onClick={() => setShowAIModal(true)} disabled={isLogging}>
+                                            {isLogging ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />} Generate Session Report
                                         </button>
                                     </div>
                                 </div>,
@@ -2174,48 +2282,38 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
 
                     {/* ─── TAB 3: CALENDAR VIEW WITH STIPEND EXPORT ─── */}
                     {activeTab === 'calendar' && (
-                        <div className="animate-fade-in" style={{ border: '2px solid var(--mlab-blue)', borderRadius: 0, backgroundColor: 'var(--mlab-white)', marginBottom: '2rem' }}>
-                            <div className="lfm-header">
-                                <h2 className="lfm-header__title">
-                                    <Calendar size={18} /> Cohort Attendance Calendar
-                                </h2>
+                        <div className="do-panel" style={{ marginTop: '1rem' }}>
+                            <div className="do-panel__head">
+                                <h3><Calendar size={16} /> Cohort Attendance Calendar</h3>
 
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                                <div className="do-toolbar__right">
                                     {cohort?.id && (
-                                        <button
-                                            className="lfm-btn"
-                                            onClick={() => setIsStipendModalOpen(true)}
-                                            style={{ background: 'var(--mlab-green)', border: 'none' }}
-                                        >
+                                        <button type="button" className="do-btn do-btn--accent" onClick={() => setIsStipendModalOpen(true)}>
                                             <DownloadCloud size={14} /> Export {calendarMonth.format('MMM')} Stipends
                                         </button>
                                     )}
 
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', background: 'var(--mlab-white)', padding: '4px', border: '1px solid var(--mlab-border)' }}>
-                                        <button onClick={handlePrevMonth} style={{ padding: '4px', background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--mlab-blue)', display: 'flex' }}><ChevronLeft size={16} /></button>
-                                        <span style={{ fontFamily: 'var(--font-heading)', fontWeight: '700', width: '130px', textAlign: 'center', color: 'var(--mlab-blue)', fontSize: '0.85rem' }}>{calendarMonth.format('MMMM YYYY')}</span>
-                                        <button onClick={handleNextMonth} style={{ padding: '4px', background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--mlab-blue)', display: 'flex' }}><ChevronRight size={16} /></button>
+                                    <div className="do-month-nav">
+                                        <button type="button" onClick={handlePrevMonth} aria-label="Previous month"><ChevronLeft size={15} /></button>
+                                        <span>{calendarMonth.format('MMMM YYYY')}</span>
+                                        <button type="button" onClick={handleNextMonth} aria-label="Next month"><ChevronRight size={15} /></button>
                                     </div>
                                 </div>
                             </div>
 
-                            <div className="lfm-body" style={{ padding: '1.5rem', background: 'var(--mlab-bg)' }}>
-                                <div style={{ display: 'flex', gap: '8px', marginBottom: '1.5rem', flexWrap: 'wrap' }}>
-                                    <span style={{ fontSize: '0.75rem', fontWeight: 700, fontFamily: 'var(--font-heading)', background: 'var(--mlab-light-blue)', color: 'var(--mlab-blue)', padding: '4px 10px', border: '1px solid var(--mlab-border)', textTransform: 'uppercase' }}>
-                                        {dailyRegisters.length} Total Sessions
-                                    </span>
-                                    <span style={{ fontSize: '0.75rem', fontWeight: 700, fontFamily: 'var(--font-heading)', background: '#fffbeb', color: '#d97706', padding: '4px 10px', border: '1px solid #fde68a', textTransform: 'uppercase' }}>
-                                        {cohortLeaves.filter(l => l.status === 'Pending').length} Pending Leaves
-                                    </span>
+                            <div className="do-panel__body" style={{ background: 'var(--do-canvas)' }}>
+                                <div style={{ display: 'flex', gap: 8, marginBottom: '1rem', flexWrap: 'wrap' }}>
+                                    <span className="do-chip">{dailyRegisters.length} Total Sessions</span>
+                                    <span className="do-status do-t-warn">{cohortLeaves.filter(l => l.status === 'Pending').length} Pending Leaves</span>
                                 </div>
 
-                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '10px', marginBottom: '10px' }}>
+                                <div className="do-cal-weekdays">
                                     {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => (
-                                        <div key={d} style={{ textAlign: 'center', fontWeight: '700', fontFamily: 'var(--font-heading)', color: 'var(--mlab-grey)', fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{d}</div>
+                                        <div key={d}>{d}</div>
                                     ))}
                                 </div>
 
-                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '10px' }}>
+                                <div className="do-cal-grid">
                                     {calendarGrid.map((day) => {
                                         const dateStr = day.format('YYYY-MM-DD');
                                         const isCurrentMonth = day.month() === calendarMonth.month();
@@ -2225,6 +2323,7 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                         return (
                                             <div
                                                 key={dateStr}
+                                                className={`do-cal-cell ${isToday ? 'is-today' : ''} ${!isCurrentMonth ? 'is-outside' : ''}`}
                                                 onClick={() => {
                                                     if (data?.hasRegister && cohort?.id) {
                                                         navigate(`/facilitator/attendance/${cohort.id}?date=${dateStr}`);
@@ -2233,44 +2332,25 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                                         setActiveTab('tracker');
                                                     }
                                                 }}
-                                                style={{
-                                                    border: isToday ? '2px solid var(--mlab-blue)' : '1px solid var(--mlab-border)',
-                                                    borderRadius: 0,
-                                                    minHeight: '110px',
-                                                    padding: '10px',
-                                                    backgroundColor: isCurrentMonth ? 'var(--mlab-white)' : 'transparent',
-                                                    opacity: isCurrentMonth ? 1 : 0.6,
-                                                    cursor: data?.hasRegister ? 'pointer' : 'default',
-                                                    transition: 'all 0.2s',
-                                                    boxShadow: isToday ? 'inset 0 0 0 2px rgba(7,63,78,0.1)' : 'none'
-                                                }}
-                                                onMouseOver={e => { if (data?.hasRegister) { e.currentTarget.style.borderColor = 'var(--mlab-green)' } }}
-                                                onMouseOut={e => { e.currentTarget.style.borderColor = isToday ? 'var(--mlab-blue)' : 'var(--mlab-border)' }}
                                             >
-                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                                    <span style={{
-                                                        fontWeight: '700',
-                                                        fontFamily: 'var(--font-heading)',
-                                                        color: isToday ? 'var(--mlab-white)' : 'var(--mlab-blue)',
-                                                        background: isToday ? 'var(--mlab-blue)' : 'transparent',
-                                                        width: '24px', height: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.85rem'
-                                                    }}>{day.format('D')}</span>
+                                                <div className="do-cal-cell__head">
+                                                    <span className={`do-cal-day ${isToday ? 'is-today' : ''}`}>{day.format('D')}</span>
                                                 </div>
 
                                                 {data && (
-                                                    <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                                                        {data.isHoliday && <span style={{ fontSize: '0.65rem', background: 'var(--mlab-light-blue)', color: 'var(--mlab-blue)', padding: '2px 4px', fontWeight: 'bold', border: '1px solid var(--mlab-border)' }}>Public Holiday</span>}
-                                                        {data.isRecess && <span style={{ fontSize: '0.65rem', background: '#f3e8ff', color: '#7e22ce', padding: '2px 4px', fontWeight: 'bold', border: '1px solid #e9d5ff' }}>{data.label || 'Recess'}</span>}
+                                                    <div className="do-cal-tags">
+                                                        {data.isHoliday && <span className="do-cal-tag do-t-info">Public Holiday</span>}
+                                                        {data.isRecess && <span className="do-cal-tag do-t-violet">{data.label || 'Recess'}</span>}
 
                                                         {data.hasRegister && (
-                                                            <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '2px' }}>
-                                                                <span style={{ fontSize: '0.65rem', color: 'var(--mlab-green-dark)', background: 'var(--mlab-green-bg)', padding: '2px 4px', fontWeight: 'bold', border: '1px solid var(--mlab-green)' }}>{data.present} Present</span>
-                                                                {data.absent > 0 && <span style={{ fontSize: '0.65rem', color: '#991b1b', background: '#fef2f2', padding: '2px 4px', fontWeight: 'bold', border: '1px solid #fca5a5' }}>{data.absent} Absent</span>}
-                                                            </div>
+                                                            <>
+                                                                <span className="do-cal-tag do-t-ok">{data.present} Present</span>
+                                                                {data.absent > 0 && <span className="do-cal-tag do-t-crit">{data.absent} Absent</span>}
+                                                            </>
                                                         )}
 
                                                         {data.leaves > 0 && (
-                                                            <span style={{ marginTop: '4px', fontSize: '0.65rem', background: data.pendingLeaves > 0 ? '#fffbeb' : 'var(--mlab-bg)', color: data.pendingLeaves > 0 ? '#d97706' : 'var(--mlab-grey)', padding: '2px 4px', display: 'flex', alignItems: 'center', gap: '4px', fontWeight: 'bold', border: `1px solid ${data.pendingLeaves > 0 ? '#fde68a' : 'var(--mlab-border)'}` }}>
+                                                            <span className={`do-cal-tag ${data.pendingLeaves > 0 ? 'do-t-warn' : 'do-t-neutral'}`}>
                                                                 <FileText size={10} /> {data.leaves} Leave{data.leaves !== 1 ? 's' : ''}
                                                             </span>
                                                         )}
@@ -2284,162 +2364,152 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                         </div>
                     )}
 
-                    {/* ─── TAB 4: ATTENDANCE LEDGER ─── */}
+                    {/* ─── TAB 4: ATTENDANCE LEDGER (Internal Table Scroll + Pagination) ─── */}
                     {activeTab === 'tracker' && (
-                        <div className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
-                            <div style={{ border: '2px solid var(--mlab-blue)', borderRadius: 0, backgroundColor: 'var(--mlab-white)' }}>
-                                <div className="lfm-header">
-                                    <h2 className="lfm-header__title">
-                                        <History size={18} /> Historical Session Ledger
-                                    </h2>
+                        <div className="do-panel do-panel--sticky-table">
+                            <div className="do-panel__head">
+                                <h3><History size={16} /> Historical Session Ledger</h3>
 
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--mlab-white)', border: '1px solid var(--mlab-border)', padding: '4px 8px' }}>
-                                            <Calendar size={14} color="var(--mlab-blue)" />
-                                            <span style={{ fontSize: '0.75rem', fontFamily: 'var(--font-heading)', color: 'var(--mlab-blue)', fontWeight: 700, textTransform: 'uppercase' }}>Filter Dates:</span>
-                                            <input
-                                                type="date"
-                                                max={new Date().toISOString().split('T')[0]}
-                                                onChange={handleAddLedgerDate}
-                                                style={{ border: 'none', outline: 'none', background: 'transparent', color: 'var(--mlab-blue)', fontSize: '0.8rem', cursor: 'pointer', fontFamily: 'var(--font-body)' }}
-                                            />
-                                        </div>
-                                        <button className="lfm-btn lfm-btn--primary" onClick={() => setIsDropZoneOpen(true)} style={{ border: '1px solid var(--mlab-white)' }}>
-                                            <UploadCloud size={14} /> Upload Zoom CSV
-                                        </button>
+                                <div className="do-toolbar__right">
+                                    <div className="do-field">
+                                        <Calendar size={13} />
+                                        <span>Filter Dates:</span>
+                                        <input
+                                            type="date"
+                                            max={new Date().toISOString().split('T')[0]}
+                                            onChange={handleAddLedgerDate}
+                                        />
                                     </div>
-                                </div>
-
-                                {ledgerDates.length > 0 && (
-                                    <div style={{ padding: '0.75rem 1.5rem', background: 'var(--mlab-bg)', borderBottom: '1px solid var(--mlab-border)', display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                                        <span style={{ fontSize: '0.75rem', fontWeight: 700, fontFamily: 'var(--font-heading)', color: 'var(--mlab-grey)', textTransform: 'uppercase' }}>Showing:</span>
-                                        {ledgerDates.map(date => (
-                                            <span key={date} style={{ display: 'flex', alignItems: 'center', gap: '4px', background: 'var(--mlab-light-blue)', color: 'var(--mlab-blue)', padding: '2px 8px', fontSize: '0.75rem', fontWeight: 600, border: '1px solid var(--mlab-border)' }}>
-                                                {new Date(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-                                                <X size={12} style={{ cursor: 'pointer', color: 'var(--mlab-red)' }} onClick={() => removeLedgerDate(date)} />
-                                            </span>
-                                        ))}
-                                        <button onClick={() => setLedgerDates([])} style={{ background: 'transparent', border: 'none', color: 'var(--mlab-red)', fontSize: '0.75rem', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                            <XCircle size={12} /> Clear All
-                                        </button>
-                                    </div>
-                                )}
-
-                                <div className="lfm-body" style={{ padding: 0 }}>
-                                    <div className="mlab-table-wrap" style={{ border: 'none', margin: 0, borderRadius: 0 }}>
-                                        {filteredDailyRegisters.length === 0 ? (
-                                            <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--mlab-grey)' }}>
-                                                <Clock size={40} style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
-                                                <p style={{ fontFamily: 'var(--font-body)', fontSize: '0.9rem', margin: 0 }}>
-                                                    {ledgerDates.length > 0 ? 'No attendance records match the selected dates.' : 'No attendance registers have been finalized for this cohort yet.'}
-                                                </p>
-                                            </div>
-                                        ) : (
-                                            <table className="mlab-table" style={{ margin: 0, border: 'none' }}>
-                                                <thead style={{ background: 'var(--mlab-light-blue)' }}>
-                                                    <tr>
-                                                        <th style={{ color: 'var(--mlab-grey)', borderBottom: '2px solid var(--mlab-border)', borderTop: 'none', borderRadius: 0 }}>Session Date</th>
-                                                        <th style={{ color: 'var(--mlab-grey)', borderBottom: '2px solid var(--mlab-border)', borderTop: 'none', borderRadius: 0 }}>Expected Duration</th>
-                                                        <th style={{ color: 'var(--mlab-grey)', borderBottom: '2px solid var(--mlab-border)', borderTop: 'none', borderRadius: 0 }}>Total Captured</th>
-                                                        <th style={{ color: 'var(--mlab-grey)', borderBottom: '2px solid var(--mlab-border)', borderTop: 'none', borderRadius: 0 }}>Present (80%+)</th>
-                                                        <th style={{ color: 'var(--mlab-grey)', borderBottom: '2px solid var(--mlab-border)', borderTop: 'none', borderRadius: 0 }}>Short Hours</th>
-                                                        <th style={{ color: 'var(--mlab-grey)', borderBottom: '2px solid var(--mlab-border)', borderTop: 'none', borderRadius: 0 }}>Absent</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody>
-                                                    {filteredDailyRegisters.map((reg) => {
-                                                        const presentCount = reg.presentLearners?.length || 0;
-                                                        const absentCount = reg.absentLearners?.length || 0;
-                                                        const partialCount = reg.partialLearners?.length || 0;
-                                                        const totalCaptured = presentCount + absentCount + partialCount;
-
-                                                        return (
-                                                            <tr
-                                                                key={reg.id}
-                                                                onClick={() => navigate(`/facilitator/attendance/${cohort.id}?date=${reg.date}`)}
-                                                                style={{ cursor: 'pointer', transition: 'background-color 0.2s' }}
-                                                                onMouseOver={e => e.currentTarget.style.backgroundColor = 'var(--mlab-bg)'}
-                                                                onMouseOut={e => e.currentTarget.style.backgroundColor = 'transparent'}
-                                                            >
-                                                                <td style={{ fontWeight: 600, color: 'var(--mlab-blue)', fontSize: '0.85rem' }}>
-                                                                    {reg.date ? new Date(reg.date).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) : 'Unknown'}
-                                                                </td>
-                                                                <td>
-                                                                    <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', color: 'var(--mlab-grey)' }}>
-                                                                        <Clock size={14} /> {reg.expectedDuration || 0} mins
-                                                                    </span>
-                                                                </td>
-                                                                <td style={{ color: 'var(--mlab-blue)', fontSize: '0.85rem' }}>{totalCaptured} Learners</td>
-                                                                <td>
-                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '2px 6px', background: 'var(--mlab-green-bg)', color: 'var(--mlab-green-dark)', fontSize: '0.75rem', fontWeight: 700, border: '1px solid var(--mlab-green)' }}>
-                                                                        <CheckCircle2 size={12} /> {presentCount}
-                                                                    </span>
-                                                                </td>
-                                                                <td>
-                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '2px 6px', background: '#fffbeb', color: '#d97706', fontSize: '0.75rem', fontWeight: 700, border: '1px solid #fcd34d' }}>
-                                                                        <AlertCircle size={12} /> {partialCount}
-                                                                    </span>
-                                                                </td>
-                                                                <td>
-                                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '2px 6px', background: '#fef2f2', color: '#dc2626', fontSize: '0.75rem', fontWeight: 700, border: '1px solid #fca5a5' }}>
-                                                                        <XCircle size={12} /> {absentCount}
-                                                                    </span>
-                                                                </td>
-                                                            </tr>
-                                                        );
-                                                    })}
-                                                </tbody>
-                                            </table>
-                                        )}
-                                    </div>
+                                    <button type="button" className="do-btn do-btn--ink" onClick={() => setIsDropZoneOpen(true)}>
+                                        <UploadCloud size={14} /> Upload Zoom CSV
+                                    </button>
                                 </div>
                             </div>
+
+                            {ledgerDates.length > 0 && (
+                                <div style={{ padding: '0.65rem 1.25rem', background: 'var(--do-canvas)', borderBottom: '1px solid var(--do-line)', display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <span className="do-chip">Showing:</span>
+                                    {ledgerDates.map(date => (
+                                        <span key={date} className="do-status do-t-info" style={{ gap: 6 }}>
+                                            {new Date(date).toLocaleDateString('en-ZA', { month: 'short', day: 'numeric', year: 'numeric' })}
+                                            <X size={11} style={{ cursor: 'pointer' }} onClick={() => removeLedgerDate(date)} />
+                                        </span>
+                                    ))}
+                                    <button type="button" className="do-btn do-btn--crit do-btn--xs" onClick={() => { setLedgerDates([]); updatePaginationParams(1); }}>
+                                        <XCircle size={11} /> Clear All
+                                    </button>
+                                </div>
+                            )}
+
+                            <div className="do-table-scroll">
+                                {filteredDailyRegisters.length === 0 ? (
+                                    <div className="do-empty">
+                                        {ledgerDates.length > 0
+                                            ? 'No attendance records match the selected dates.'
+                                            : 'No attendance registers have been finalized for this cohort yet.'}
+                                    </div>
+                                ) : (
+                                    <table className="mlab-table">
+                                        <thead>
+                                            <tr>
+                                                <th>Session Date</th>
+                                                <th>Expected Duration</th>
+                                                <th>Total Captured</th>
+                                                <th>Present (80%+)</th>
+                                                <th>Short Hours</th>
+                                                <th>Absent</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {paginatedDailyRegisters.map((reg) => {
+                                                const presentCount = reg.presentLearners?.length || 0;
+                                                const absentCount = reg.absentLearners?.length || 0;
+                                                const partialCount = reg.partialLearners?.length || 0;
+                                                const totalCaptured = presentCount + absentCount + partialCount;
+
+                                                return (
+                                                    <tr
+                                                        key={reg.id}
+                                                        onClick={() => navigate(`/facilitator/attendance/${cohort.id}?date=${reg.date}`)}
+                                                        style={{ cursor: 'pointer' }}
+                                                    >
+                                                        <td style={{ fontWeight: 700, color: 'var(--do-ink)' }}>
+                                                            {reg.date ? new Date(reg.date).toLocaleDateString('en-ZA', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) : 'Unknown'}
+                                                        </td>
+                                                        <td>
+                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--do-muted)' }}>
+                                                                <Clock size={13} /> {reg.expectedDuration || 0} mins
+                                                            </span>
+                                                        </td>
+                                                        <td style={{ fontWeight: 700 }}>{totalCaptured} Learners</td>
+                                                        <td><span className="do-status do-t-ok"><CheckCircle2 size={11} /> {presentCount}</span></td>
+                                                        <td><span className="do-status do-t-warn"><AlertCircle size={11} /> {partialCount}</span></td>
+                                                        <td><span className="do-status do-t-crit"><XCircle size={11} /> {absentCount}</span></td>
+                                                    </tr>
+                                                );
+                                            })}
+                                        </tbody>
+                                    </table>
+                                )}
+                            </div>
+
+                            <TablePaginationBar
+                                totalItems={filteredDailyRegisters.length}
+                                currentPage={currentPage}
+                                itemsPerPage={itemsPerPage}
+                                onPageChange={(p) => updatePaginationParams(p)}
+                                onPageSizeChange={(sz) => updatePaginationParams(1, sz)}
+                                itemLabel="sessions"
+                            />
                         </div>
                     )}
 
-                    {/* ─── TAB 5: SURVEYS & FEEDBACK ─── */}
+                    {/* ─── TAB 5: SURVEYS & FEEDBACK (Internal Table Scroll + Pagination) ─── */}
                     {activeTab === 'surveys' && (
-                        <div className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.25rem' }}>
-                                <div style={{ background: '#fff', border: '1px solid var(--mlab-border)', borderTop: '3px solid var(--mlab-green)', padding: '1.25rem' }}>
-                                    <div style={{ fontSize: '0.7rem', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', color: 'var(--mlab-grey)' }}>Average Feedback Rating</div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-                                        <Star size={28} color="#f59e0b" fill="#f59e0b" />
-                                        <span style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--mlab-blue)' }}>{cohortSurveyMetrics.avgScore}</span>
-                                        <span style={{ color: 'var(--mlab-grey)', fontSize: '0.8rem' }}>/ 5.0</span>
-                                    </div>
+                        <div style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                            <div className="do-strip">
+                                <div className="do-cell do-t-warn">
+                                    <span className="do-cell__icon"><Star size={18} /></span>
+                                    <span className="do-cell__body">
+                                        <span className="do-cell__label">Average Rating</span>
+                                        <span className="do-cell__figure">
+                                            <span className="do-cell__value">{cohortSurveyMetrics.avgScore}</span>
+                                            <span className="do-cell__of">/ 5.0</span>
+                                        </span>
+                                        <span className="do-cell__hint">Across rated survey items</span>
+                                    </span>
                                 </div>
-
-                                <div style={{ background: '#fff', border: '1px solid var(--mlab-border)', borderTop: '3px solid var(--mlab-blue)', padding: '1.25rem' }}>
-                                    <div style={{ fontSize: '0.7rem', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', color: 'var(--mlab-grey)' }}>Cohort Participation Rate</div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-                                        <Users size={24} color="var(--mlab-blue)" />
-                                        <span style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--mlab-blue)' }}>{cohortSurveyMetrics.completionRate}%</span>
-                                        <span style={{ color: 'var(--mlab-grey)', fontSize: '0.8rem' }}>({cohortSurveyMetrics.totalSubmissions} / {activeCount})</span>
-                                    </div>
+                                <div className="do-cell do-t-ok">
+                                    <span className="do-cell__icon"><Users size={18} /></span>
+                                    <span className="do-cell__body">
+                                        <span className="do-cell__label">Participation Rate</span>
+                                        <span className="do-cell__figure">
+                                            <span className="do-cell__value">{cohortSurveyMetrics.completionRate}%</span>
+                                            <span className="do-cell__of">({cohortSurveyMetrics.totalSubmissions} / {activeCount})</span>
+                                        </span>
+                                        <span className="do-cell__hint">Cohort response coverage</span>
+                                    </span>
                                 </div>
-
-                                <div style={{ background: '#fff', border: '1px solid var(--mlab-border)', borderTop: '3px solid var(--mlab-blue)', padding: '1.25rem' }}>
-                                    <div style={{ fontSize: '0.7rem', fontFamily: 'var(--font-heading)', fontWeight: 700, textTransform: 'uppercase', color: 'var(--mlab-grey)' }}>Feedback Submissions</div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-                                        <HelpCircle size={24} color="var(--mlab-green)" />
-                                        <span style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--mlab-blue)' }}>{cohortSurveyMetrics.totalSubmissions}</span>
-                                        <span style={{ color: 'var(--mlab-grey)', fontSize: '0.8rem' }}>Log Entries</span>
-                                    </div>
+                                <div className="do-cell do-t-info">
+                                    <span className="do-cell__icon"><HelpCircle size={18} /></span>
+                                    <span className="do-cell__body">
+                                        <span className="do-cell__label">Feedback Submissions</span>
+                                        <span className="do-cell__figure">
+                                            <span className="do-cell__value">{cohortSurveyMetrics.totalSubmissions}</span>
+                                            <span className="do-cell__of">log entries</span>
+                                        </span>
+                                        <span className="do-cell__hint">{cohortTargetedSurveys.length} active survey form(s)</span>
+                                    </span>
                                 </div>
                             </div>
 
-                            <div style={{ border: '2px solid var(--mlab-blue)', background: 'var(--mlab-white)' }}>
-                                <div className="lfm-header">
-                                    <h2 className="lfm-header__title">
-                                        <HelpCircle size={18} /> Assigned Surveys for {cohort.name} ({cohortTargetedSurveys.length})
-                                    </h2>
+                            <div className="do-panel">
+                                <div className="do-panel__head">
+                                    <h3><HelpCircle size={16} /> Assigned Surveys ({cohortTargetedSurveys.length})</h3>
                                 </div>
-                                <div className="lfm-body" style={{ padding: '1.25rem', background: 'var(--mlab-bg)' }}>
+                                <div className="do-panel__body">
                                     {cohortTargetedSurveys.length === 0 ? (
-                                        <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--mlab-grey)' }}>
-                                            No native survey forms published for this cohort.
-                                        </div>
+                                        <div className="do-empty">No native survey forms published for this cohort.</div>
                                     ) : (
                                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
                                             {cohortTargetedSurveys.map(survey => {
@@ -2447,37 +2517,29 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                                 const isGlobal = !survey.cohortIds || survey.cohortIds.includes('ALL');
 
                                                 return (
-                                                    <div key={survey.id} style={{ background: '#fff', border: '1px solid var(--mlab-border)', borderLeft: '4px solid var(--mlab-green)', padding: '1rem', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '1rem' }}>
-                                                        <div>
-                                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '6px' }}>
-                                                                <strong style={{ fontSize: '0.95rem', color: 'var(--mlab-blue)', fontFamily: 'var(--font-heading)', textTransform: 'uppercase' }}>{survey.title}</strong>
-                                                                <span style={{ fontSize: '0.65rem', fontWeight: 'bold', background: isGlobal ? 'var(--mlab-light-blue)' : 'var(--mlab-green-bg)', color: isGlobal ? 'var(--mlab-blue)' : 'var(--mlab-green-dark)', padding: '2px 6px', border: `1px solid ${isGlobal ? 'var(--mlab-border)' : 'var(--mlab-green)'}` }}>
+                                                    <div key={survey.id} className="do-panel" style={{ borderTop: '3px solid var(--do-accent-deep)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                                                        <div className="do-panel__body">
+                                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, marginBottom: 6 }}>
+                                                                <strong style={{ fontFamily: 'var(--font-heading)', fontSize: '0.9rem', color: 'var(--do-ink)', textTransform: 'uppercase' }}>{survey.title}</strong>
+                                                                <span className={`do-status ${isGlobal ? 'do-t-info' : 'do-t-ok'}`}>
                                                                     {isGlobal ? 'All Cohorts' : 'Specific Cohort'}
                                                                 </span>
                                                             </div>
                                                             {survey.description && (
-                                                                <p style={{ fontSize: '0.8rem', color: 'var(--mlab-grey)', margin: '0 0 8px 0', lineHeight: 1.4 }}>
+                                                                <p style={{ fontSize: '0.8rem', color: 'var(--do-muted)', margin: '0 0 8px', lineHeight: 1.45 }}>
                                                                     {survey.description}
                                                                 </p>
                                                             )}
-                                                            <div style={{ fontSize: '0.75rem', color: 'var(--mlab-grey)', fontWeight: 'bold' }}>
-                                                                {survey.questions?.length || 0} Questions • {subCount} / {activeCount} Responded
-                                                            </div>
+                                                            <span className="do-chip">
+                                                                {survey.questions?.length || 0} Questions · {subCount} / {activeCount} Responded
+                                                            </span>
                                                         </div>
 
-                                                        <div style={{ display: 'flex', gap: '8px' }}>
-                                                            <button
-                                                                onClick={() => handleCopySurveyLink(survey.id)}
-                                                                className="lfm-btn lfm-btn--ghost"
-                                                                style={{ flex: 1, fontSize: '0.72rem', padding: '6px 8px' }}
-                                                            >
+                                                        <div style={{ display: 'flex', gap: 8, padding: '0.75rem 1.25rem', borderTop: '1px solid var(--do-line)', background: 'var(--do-canvas)' }}>
+                                                            <button type="button" onClick={() => handleCopySurveyLink(survey.id)} className="do-btn do-btn--outline do-btn--xs" style={{ flex: 1, justifyContent: 'center' }}>
                                                                 <LinkIcon size={12} /> Share Link
                                                             </button>
-                                                            <button
-                                                                onClick={() => window.open(`/survey/${survey.id}`, '_blank')}
-                                                                className="lfm-btn lfm-btn--primary"
-                                                                style={{ flex: 1, fontSize: '0.72rem', padding: '6px 8px' }}
-                                                            >
+                                                            <button type="button" onClick={() => window.open(`/survey/${survey.id}`, '_blank')} className="do-btn do-btn--ink do-btn--xs" style={{ flex: 1, justifyContent: 'center' }}>
                                                                 <Eye size={12} /> Preview Form
                                                             </button>
                                                         </div>
@@ -2489,96 +2551,96 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                 </div>
                             </div>
 
-                            <div style={{ border: '2px solid var(--mlab-blue)', background: 'var(--mlab-white)' }}>
-                                <div className="lfm-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-                                    <h2 className="lfm-header__title">
-                                        <HelpCircle size={18} /> Cohort Survey Submissions ({filteredSurveyResponses.length})
-                                    </h2>
+                            <div className="do-panel do-panel--sticky-table">
+                                <div className="do-panel__head">
+                                    <h3><HelpCircle size={16} /> Cohort Survey Submissions ({filteredSurveyResponses.length})</h3>
 
-                                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-                                        <div style={{ position: 'relative', width: '220px' }}>
-                                            <Search size={14} color="var(--mlab-grey)" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+                                    <div className="do-toolbar__right">
+                                        <div className="do-field">
+                                            <Search size={13} />
                                             <input
                                                 type="text"
-                                                className="lfm-input"
                                                 value={surveySearchQuery}
-                                                onChange={e => setSurveySearchQuery(e.target.value)}
-                                                placeholder="Search participant..."
-                                                style={{ paddingLeft: '32px', height: '34px', fontSize: '0.8rem' }}
+                                                onChange={e => {
+                                                    setSurveySearchQuery(e.target.value);
+                                                    updatePaginationParams(1);
+                                                }}
+                                                placeholder="Search participant…"
                                             />
                                         </div>
 
-                                        <button className="lfm-btn" style={{ background: 'var(--mlab-green)', color: 'var(--mlab-blue)', border: 'none' }} onClick={exportCohortSurveyExcel}>
+                                        <button type="button" className="do-btn do-btn--accent" onClick={exportCohortSurveyExcel}>
                                             <DownloadCloud size={14} /> Export Feedback
                                         </button>
                                     </div>
                                 </div>
 
-                                <div className="lfm-body" style={{ padding: 0 }}>
-                                    <div className="mlab-table-wrap">
-                                        {filteredSurveyResponses.length === 0 ? (
-                                            <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--mlab-grey)' }}>
-                                                <HelpCircle size={40} style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
-                                                <p style={{ fontFamily: 'var(--font-body)', margin: 0 }}>No survey feedback logs found for this cohort.</p>
-                                            </div>
-                                        ) : (
-                                            <table className="mlab-table" style={{ margin: 0 }}>
-                                                <thead style={{ background: 'var(--mlab-light-blue)' }}>
-                                                    <tr>
-                                                        <th>Date Submitted</th>
-                                                        <th>Participant</th>
-                                                        <th>Survey Template</th>
-                                                        <th>Contact Status</th>
-                                                        <th style={{ textAlign: 'center' }}>Actions</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody>
-                                                    {filteredSurveyResponses.map(resp => {
-                                                        const template = surveyTemplates.find(s => s.id === resp.surveyId);
+                                <div className="do-table-scroll">
+                                    {filteredSurveyResponses.length === 0 ? (
+                                        <div className="do-empty">No survey feedback logs found for this cohort.</div>
+                                    ) : (
+                                        <table className="mlab-table">
+                                            <thead>
+                                                <tr>
+                                                    <th>Date Submitted</th>
+                                                    <th>Participant</th>
+                                                    <th>Survey Template</th>
+                                                    <th>Contact Status</th>
+                                                    <th style={{ textAlign: 'right' }}>Actions</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {paginatedSurveyResponses.map(resp => {
+                                                    const template = surveyTemplates.find(s => s.id === resp.surveyId);
 
-                                                        return (
-                                                            <tr key={resp.id}>
-                                                                <td style={{ whiteSpace: 'nowrap' }}>
-                                                                    {new Date(resp.submittedAt).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                                                                </td>
-                                                                <td>
-                                                                    <div style={{ fontWeight: 'bold', color: 'var(--mlab-blue)' }}>{resp.learnerName || 'Anonymous Participant'}</div>
-                                                                    <div style={{ fontSize: '0.75rem', color: 'var(--mlab-grey)' }}>{resp.learnerEmail || resp.learnerPhone || 'N/A'}</div>
-                                                                </td>
-                                                                <td>
-                                                                    <span style={{ fontWeight: 600, color: 'var(--mlab-blue)' }}>{template?.title || resp.surveyId}</span>
-                                                                </td>
-                                                                <td>
-                                                                    {resp.isVerifiedRespondent
-                                                                        ? <span className="sm-badge-verified"><CheckCircle2 size={12} /> Verified</span>
-                                                                        : <span className="sm-badge-unverified">Unverified</span>
-                                                                    }
-                                                                </td>
-                                                                <td style={{ textAlign: 'center' }}>
-                                                                    <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
-                                                                        <button onClick={() => setViewingSurveyResponse({ response: resp, template })} title="View Submission Details" style={{ background: '#e0f2fe', color: '#0369a1', border: '1px solid #bae6fd', padding: '6px', borderRadius: '4px', cursor: 'pointer' }}>
-                                                                            <Eye size={14} />
-                                                                        </button>
-                                                                        <button onClick={() => handleDeleteCohortResponse(resp.id)} title="Delete Response" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', padding: '6px', borderRadius: '4px', cursor: 'pointer' }}>
-                                                                            <Trash2 size={14} />
-                                                                        </button>
-                                                                    </div>
-                                                                </td>
-                                                            </tr>
-                                                        );
-                                                    })}
-                                                </tbody>
-                                            </table>
-                                        )}
-                                    </div>
+                                                    return (
+                                                        <tr key={resp.id}>
+                                                            <td style={{ whiteSpace: 'nowrap' }}>
+                                                                {new Date(resp.submittedAt).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                                            </td>
+                                                            <td>
+                                                                <div style={{ fontWeight: 700, color: 'var(--do-ink)' }}>{resp.learnerName || 'Anonymous Participant'}</div>
+                                                                <div style={{ fontSize: '0.75rem', color: 'var(--do-muted)' }}>{resp.learnerEmail || resp.learnerPhone || 'N/A'}</div>
+                                                            </td>
+                                                            <td style={{ fontWeight: 600 }}>{template?.title || resp.surveyId}</td>
+                                                            <td>
+                                                                {resp.isVerifiedRespondent
+                                                                    ? <span className="do-status do-t-ok"><CheckCircle2 size={11} /> Verified</span>
+                                                                    : <span className="do-status do-t-neutral">Unverified</span>}
+                                                            </td>
+                                                            <td style={{ textAlign: 'right' }}>
+                                                                <div style={{ display: 'inline-flex', gap: 6 }}>
+                                                                    <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => setViewingSurveyResponse({ response: resp, template })} title="View Submission Details">
+                                                                        <Eye size={12} /> View
+                                                                    </button>
+                                                                    <button type="button" className="do-btn do-btn--crit do-btn--xs" onClick={() => handleDeleteCohortResponse(resp.id)} title="Delete Response">
+                                                                        <Trash2 size={12} />
+                                                                    </button>
+                                                                </div>
+                                                            </td>
+                                                        </tr>
+                                                    );
+                                                })}
+                                            </tbody>
+                                        </table>
+                                    )}
                                 </div>
+
+                                <TablePaginationBar
+                                    totalItems={filteredSurveyResponses.length}
+                                    currentPage={currentPage}
+                                    itemsPerPage={itemsPerPage}
+                                    onPageChange={(p) => updatePaginationParams(p)}
+                                    onPageSizeChange={(sz) => updatePaginationParams(1, sz)}
+                                    itemLabel="responses"
+                                />
                             </div>
                         </div>
                     )}
 
                     {/* ─── TAB 6: COHORT COMMUNITY ─── */}
                     {activeTab === 'community' && (
-                        <div className="animate-fade-in" style={{ height: 'calc(100vh - 250px)' }}>
+                        <div style={{ marginTop: '1rem', height: 'calc(100vh - 250px)' }}>
                             <CommunityHub
                                 cohortId={cohort.id}
                                 user={{
@@ -2586,7 +2648,7 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
                                     fullName: user?.fullName || 'Staff Member',
                                     role: user?.role || 'staff'
                                 }}
-                                cohorts={[cohort]} // Passing only this specific cohort to isolate the view
+                                cohorts={[cohort]}
                             />
                         </div>
                     )}
@@ -2594,72 +2656,74 @@ export const QCTOCohortView: React.FC<{ cohort: any }> = ({ cohort }) => {
             </main>
 
             {/* MODAL: VIEW COHORT SURVEY RESPONSE DETAILS */}
-            {viewingSurveyResponse && (
-                <div className="lfm-overlay" onClick={() => setViewingSurveyResponse(null)} style={{ zIndex: 9999 }}>
-                    <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', maxHeight: '85vh' }}>
-                        <div className="lfm-header">
-                            <h2 className="lfm-header__title"><HelpCircle size={16} /> Participant Feedback</h2>
-                            <button className="lfm-close-btn" onClick={() => setViewingSurveyResponse(null)}><X size={20} /></button>
+            {viewingSurveyResponse && createPortal(
+                <div className="do-page do-modal-overlay" onClick={() => setViewingSurveyResponse(null)}>
+                    <div className="do-modal do-t-info" onClick={e => e.stopPropagation()} style={{ maxWidth: 600 }}>
+                        <div className="do-modal__head">
+                            <div className="do-card__icon"><HelpCircle size={18} /></div>
+                            <div className="do-modal__titles">
+                                <h2>Participant Feedback</h2>
+                                <p>{viewingSurveyResponse.template?.title || viewingSurveyResponse.response.surveyId}</p>
+                            </div>
+                            <button type="button" className="do-modal__close" onClick={() => setViewingSurveyResponse(null)}>
+                                <X size={16} />
+                            </button>
                         </div>
 
-                        <div className="lfm-body" style={{ background: '#f8fafc', padding: 0 }}>
-                            <div style={{ padding: '1.25rem', background: '#fff', borderBottom: '1px solid var(--mlab-border)' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '8px' }}>
-                                    <h3 style={{ margin: 0, fontFamily: 'var(--font-heading)', color: 'var(--mlab-blue)', fontSize: '1.2rem', textTransform: 'uppercase' }}>
-                                        {viewingSurveyResponse.response.learnerName || 'Anonymous'}
-                                    </h3>
+                        <div className="do-modal__body" style={{ maxHeight: '72vh', overflowY: 'auto' }}>
+                            <div className="do-modal__subject">
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                    <span>Respondent</span>
                                     {viewingSurveyResponse.response.isVerifiedRespondent
-                                        ? <span className="sm-badge-verified"><CheckCircle2 size={12} /> Verified Contact</span>
-                                        : <span className="sm-badge-unverified">Unverified</span>
-                                    }
+                                        ? <span className="do-status do-t-ok"><CheckCircle2 size={11} /> Verified Contact</span>
+                                        : <span className="do-status do-t-neutral">Unverified</span>}
                                 </div>
-                                <div style={{ fontSize: '0.85rem', color: 'var(--mlab-grey)', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                                    <span><strong>Survey Form:</strong> {viewingSurveyResponse.template?.title || viewingSurveyResponse.response.surveyId}</span>
-                                    <span><strong>Submitted:</strong> {new Date(viewingSurveyResponse.response.submittedAt).toLocaleString('en-ZA')}</span>
-                                    {viewingSurveyResponse.response.learnerEmail && <span><strong>Email:</strong> {viewingSurveyResponse.response.learnerEmail}</span>}
-                                </div>
+                                <strong>{viewingSurveyResponse.response.learnerName || 'Anonymous'}</strong>
+                                <span style={{ textTransform: 'none', letterSpacing: 0, fontFamily: 'var(--font-body)', fontSize: '0.78rem' }}>
+                                    Submitted {new Date(viewingSurveyResponse.response.submittedAt).toLocaleString('en-ZA')}
+                                    {viewingSurveyResponse.response.learnerEmail ? ` · ${viewingSurveyResponse.response.learnerEmail}` : ''}
+                                </span>
                             </div>
 
-                            <div style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                                <h4 style={{ margin: '0 0 0.5rem 0', fontFamily: 'var(--font-heading)', color: 'var(--mlab-grey)', textTransform: 'uppercase', fontSize: '0.8rem', letterSpacing: '0.05em' }}>Feedback Breakdown</h4>
+                            {viewingSurveyResponse.template?.questions?.map((q: any, idx: number) => {
+                                const answer = viewingSurveyResponse.response.answers?.[q.id];
 
-                                {viewingSurveyResponse.template?.questions?.map((q: any, idx: number) => {
-                                    const answer = viewingSurveyResponse.response.answers?.[q.id];
+                                return (
+                                    <div key={q.id} className="do-modal__subject">
+                                        <span style={{ textTransform: 'none', letterSpacing: 0, fontFamily: 'var(--font-body)', fontSize: '0.82rem', color: 'var(--do-ink)' }}>
+                                            {idx + 1}. {q.label}
+                                        </span>
 
-                                    return (
-                                        <div key={q.id} style={{ background: '#fff', border: '1px solid var(--mlab-border)', borderLeft: '4px solid var(--mlab-blue)', padding: '1rem' }}>
-                                            <div style={{ fontSize: '0.85rem', fontWeight: 'bold', color: 'var(--mlab-midnight)', marginBottom: '8px' }}>
-                                                {idx + 1}. {q.label}
-                                            </div>
-
-                                            <div style={{ fontSize: '0.9rem', color: 'var(--mlab-blue)' }}>
-                                                {answer === undefined || answer === '' ? (
-                                                    <span style={{ color: '#94a3b8', fontStyle: 'italic' }}>Skipped / No Answer</span>
-                                                ) : q.type === 'rating' ? (
-                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                        <Star size={16} color="#f59e0b" fill="#f59e0b" />
-                                                        <strong>{answer}</strong> / {q.maxStars || 5}
+                                        <div style={{ fontSize: '0.86rem', color: 'var(--do-ink)', marginTop: 4 }}>
+                                            {answer === undefined || answer === '' ? (
+                                                <span style={{ color: 'var(--do-muted)', fontStyle: 'italic' }}>Skipped / No Answer</span>
+                                            ) : q.type === 'rating' ? (
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                                    <Star size={15} color="#f59e0b" fill="#f59e0b" />
+                                                    <strong>{answer}</strong> / {q.maxStars || 5}
+                                                </div>
+                                            ) : q.type === 'address' ? (
+                                                <div>
+                                                    <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 4 }}>
+                                                        <MapPin size={12} /> {answer.formattedAddress}
                                                     </div>
-                                                ) : q.type === 'address' ? (
-                                                    <div style={{ background: 'var(--mlab-bg)', padding: '8px', border: '1px solid var(--mlab-border)', fontSize: '0.8rem' }}>
-                                                        <div style={{ fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '4px' }}><MapPin size={12} /> {answer.formattedAddress}</div>
-                                                        {answer.localMunicipality && <div style={{ color: 'var(--mlab-grey)' }}>Municipality: {answer.localMunicipality}</div>}
-                                                    </div>
-                                                ) : (
-                                                    <span style={{ whiteSpace: 'pre-wrap' }}>{String(answer)}</span>
-                                                )}
-                                            </div>
+                                                    {answer.localMunicipality && <div style={{ color: 'var(--do-muted)', fontSize: '0.78rem' }}>Municipality: {answer.localMunicipality}</div>}
+                                                </div>
+                                            ) : (
+                                                <span style={{ whiteSpace: 'pre-wrap' }}>{String(answer)}</span>
+                                            )}
                                         </div>
-                                    );
-                                })}
-                            </div>
+                                    </div>
+                                );
+                            })}
                         </div>
 
-                        <div className="lfm-footer" style={{ justifyContent: 'flex-end' }}>
-                            <button type="button" className="lfm-btn lfm-btn--outline" onClick={() => setViewingSurveyResponse(null)} style={{ background: '#fff', border: '1px solid var(--mlab-border)' }}>Close View</button>
+                        <div className="do-modal__foot">
+                            <button type="button" className="do-btn do-btn--outline" onClick={() => setViewingSurveyResponse(null)}>Close View</button>
                         </div>
                     </div>
-                </div>
+                </div>,
+                document.body
             )}
         </div>
     );

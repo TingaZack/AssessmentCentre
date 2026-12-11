@@ -1,10 +1,12 @@
+// src/components/AdminPortal/EcosystemDashboard/EventDetailsPage.tsx
+
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { createPortal } from 'react-dom';
 import {
     Calendar, Users, Filter, Search, Mail, Phone, Clock, QrCode, X, Eye, ShieldCheck,
     ChevronLeft, Globe, DownloadCloud, Loader2, UploadCloud, Send, FilterX, ChevronRight,
-    Info, Sparkles, FileText
+    Info, Sparkles, FileText, UserCheck
 } from 'lucide-react';
 import moment from 'moment';
 
@@ -13,16 +15,64 @@ import { writeBatch, doc } from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 
 // ─── APP IMPORTS ───
-import { useToast } from '../../../components/common/Toast/Toast';
+import { useToast, ToastContainer } from '../../../components/common/Toast/Toast';
 import { useStore } from '../../../store/useStore';
 import { Sidebar } from '../../../components/dashboard/Sidebar/Sidebar';
 import { NotificationBell } from '../../../components/common/NotificationBell/NotificationBell';
+import { useStickyDockOffset } from '../../../hooks/useStickyDockOffset';
 import type { EcosystemEvent } from '../../../types/ecosystem.types';
 
-import '../../../components/admin/LearnerFormModal/LearnerFormModal.css';
+import '../../../components/views/DashboardOverview/DashboardOverview.css';
 import '../../../pages/CohortDetails/CohortDetailsPage.css';
 import { AIReportWizardModal } from './AiWizard/AIReportWizardModal';
 import { ReportHistoryModal } from './AiWizard/ReportHistoryModal';
+
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const EventStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint }) => (
+    <div className={`do-card do-t-${tone}`} style={{ ['--i' as any]: index }}>
+        <span className="do-card__top">
+            <span className="do-card__icon">{icon}</span>
+            <span className="do-card__label">{label}</span>
+            <span className="do-status">{status}</span>
+        </span>
+
+        <span className="do-card__figure">
+            <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+            {ofText && <span className="do-card__of">{ofText}</span>}
+        </span>
+
+        <SegmentedMeter pct={pct} value={typeof value === 'number' ? value : pct} />
+
+        <span className="do-card__foot">
+            <span>{hint}</span>
+        </span>
+    </div>
+);
 
 // ─── GUEST DETAILS MODAL ──────────────────────────────────────────────────
 const GuestDetailsModal: React.FC<{
@@ -66,108 +116,159 @@ const GuestDetailsModal: React.FC<{
     };
 
     return createPortal(
-        <div className="lfm-overlay" onClick={onClose}>
-            <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px', width: '90%' }}>
-                <div className="lfm-header">
-                    <h2 className="lfm-header__title"><Users size={16} /> Guest Profile {isEditing && "- Edit Mode"}</h2>
-                    <button className="lfm-close-btn" type="button" onClick={onClose} disabled={isSaving}><X size={20} /></button>
+        <div className="do-page do-modal-overlay" onClick={onClose}>
+            <div className="do-modal do-t-info" onClick={e => e.stopPropagation()} style={{ maxWidth: 620 }}>
+                <div className="do-modal__head">
+                    <div className="do-card__icon"><Users size={18} /></div>
+                    <div className="do-modal__titles">
+                        <h2>Guest Profile {isEditing ? '· Edit Mode' : ''}</h2>
+                        <p>Verified event attendance & CRM demographic record</p>
+                    </div>
+                    <button className="do-modal__close" type="button" onClick={onClose} disabled={isSaving}>
+                        <X size={16} />
+                    </button>
                 </div>
-                <div className="lfm-body">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', background: '#f8fafc', padding: '1.25rem', borderRadius: '8px', border: '1px solid var(--mlab-border)' }}>
-                        <div style={{ width: '48px', height: '48px', borderRadius: '8px', background: 'var(--mlab-blue)', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font-heading)', fontSize: '1.5rem', fontWeight: 700 }}>
-                            {editData.guestName?.charAt(0) || '?'}
-                        </div>
-                        <div style={{ flex: 1 }}>
+
+                <div className="do-modal__body" style={{ maxHeight: '75vh', overflowY: 'auto' }}>
+                    <div className="do-modal__subject" style={{ flexDirection: 'row', alignItems: 'center', gap: 12, borderLeftColor: 'var(--do-accent-deep)' }}>
+                        <span className="do-reg-avatar" style={{ width: 42, height: 42, fontSize: '1.1rem' }}>
+                            {editData.guestName?.charAt(0)?.toUpperCase() || '?'}
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
                             {isEditing ? (
                                 <input
-                                    className="lfm-input"
+                                    className="do-field"
                                     value={editData.guestName}
                                     onChange={e => setEditData({ ...editData, guestName: e.target.value })}
                                     placeholder="Full Name"
-                                    style={{ fontSize: '1.1rem', fontWeight: 700, padding: '4px 8px', width: '100%', marginBottom: '4px' }}
+                                    style={{ width: '100%', height: 34, fontWeight: 700 }}
                                 />
                             ) : (
-                                <h3 style={{ margin: 0, color: 'var(--mlab-blue)', fontSize: '1.25rem', fontWeight: 700 }}>{editData.guestName}</h3>
+                                <strong style={{ fontSize: '1rem', display: 'block' }}>{editData.guestName}</strong>
                             )}
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px' }}>
-                                <span className="cdp-status-badge cdp-status-badge--active" style={{ textTransform: 'none', letterSpacing: 'normal', fontSize: '0.65rem' }}>Verified Attendance</span>
-                                {(isYouth || (isEditing && Number(editData.age) >= 18 && Number(editData.age) <= 35)) &&
-                                    <span style={{ background: '#fef3c7', color: '#d97706', border: '1px solid #fde68a', padding: '2px 8px', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase' }}>Youth (18-35)</span>
-                                }
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                                <span className="do-status do-t-ok">Verified Attendance</span>
+                                {(isYouth || (isEditing && Number(editData.age) >= 18 && Number(editData.age) <= 35)) && (
+                                    <span className="do-status do-t-warn">Youth (18–35)</span>
+                                )}
                             </div>
                         </div>
                     </div>
 
-                    <div className="lfm-section-hdr"><ShieldCheck size={13} /> Contact & Demographic Details</div>
-                    <div className="lfm-grid">
-                        <div className="lfm-fg">
-                            <label>Email Address</label>
-                            <div className="lfm-input" style={{ background: '#f1f5f9', color: 'var(--mlab-grey)', border: '1px solid var(--mlab-border)', cursor: 'not-allowed' }}>
-                                {guest.guestEmail || '—'}
-                            </div>
+                    <div style={{ fontFamily: 'var(--font-heading)', fontSize: '0.68rem', fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--do-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <ShieldCheck size={13} color="var(--do-accent-deep)" /> Contact & Demographic Details
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                        <div className="do-modal__subject">
+                            <span>Email Address</span>
+                            <strong style={{ fontSize: '0.82rem', wordBreak: 'break-all' }}>{guest.guestEmail || '—'}</strong>
                         </div>
-                        <div className="lfm-fg">
+
+                        <div className="do-modal__field">
                             <label>Mobile Number</label>
                             {isEditing ? (
-                                <input className="lfm-input" value={editData.phone} onChange={e => setEditData({ ...editData, phone: e.target.value })} placeholder="e.g. 082 123 4567" />
+                                <input
+                                    className="do-field"
+                                    style={{ width: '100%', height: 36 }}
+                                    value={editData.phone}
+                                    onChange={e => setEditData({ ...editData, phone: e.target.value })}
+                                    placeholder="e.g. 082 123 4567"
+                                />
                             ) : (
-                                <div className="lfm-input" style={{ background: '#f8fafc', color: 'var(--mlab-midnight)', border: '1px solid var(--mlab-border)' }}>{editData.phone || '—'}</div>
+                                <div className="do-modal__subject" style={{ padding: '0.55rem 0.75rem' }}>
+                                    <strong>{editData.phone || '—'}</strong>
+                                </div>
                             )}
                         </div>
-                        <div className="lfm-fg lfm-fg--full">
+
+                        <div className="do-modal__field" style={{ gridColumn: '1 / -1' }}>
                             <label>ID / Passport Number</label>
                             {isEditing ? (
-                                <input className="lfm-input" value={editData.idNumber} onChange={e => setEditData({ ...editData, idNumber: e.target.value })} placeholder="ID Number..." />
+                                <input
+                                    className="do-field"
+                                    style={{ width: '100%', height: 36, fontFamily: 'monospace' }}
+                                    value={editData.idNumber}
+                                    onChange={e => setEditData({ ...editData, idNumber: e.target.value })}
+                                    placeholder="ID Number..."
+                                />
                             ) : (
-                                <div className="lfm-input" style={{ background: '#f8fafc', color: 'var(--mlab-midnight)', fontFamily: 'monospace', letterSpacing: '0.05em', border: '1px solid var(--mlab-border)' }}>{editData.idNumber || 'Not provided'}</div>
+                                <div className="do-modal__subject" style={{ padding: '0.55rem 0.75rem' }}>
+                                    <strong style={{ fontFamily: 'monospace', letterSpacing: '0.05em' }}>
+                                        {editData.idNumber || 'Not provided'}
+                                    </strong>
+                                </div>
                             )}
                         </div>
-                        <div className="lfm-fg">
+
+                        <div className="do-modal__field">
                             <label>Gender</label>
                             {isEditing ? (
-                                <select className="lfm-input lfm-select" value={editData.gender} onChange={e => setEditData({ ...editData, gender: e.target.value })}>
+                                <select
+                                    value={editData.gender}
+                                    onChange={e => setEditData({ ...editData, gender: e.target.value })}
+                                >
                                     <option value="">Select Gender...</option>
                                     <option value="Male">Male</option>
                                     <option value="Female">Female</option>
                                     <option value="Other">Other</option>
                                 </select>
                             ) : (
-                                <div className="lfm-input" style={{ background: '#f8fafc', color: 'var(--mlab-midnight)', border: '1px solid var(--mlab-border)' }}>{editData.gender || '—'}</div>
+                                <div className="do-modal__subject" style={{ padding: '0.55rem 0.75rem' }}>
+                                    <strong>{editData.gender || '—'}</strong>
+                                </div>
                             )}
                         </div>
-                        <div className="lfm-fg">
+
+                        <div className="do-modal__field">
                             <label>Age</label>
                             {isEditing ? (
-                                <input className="lfm-input" type="number" value={editData.age} onChange={e => setEditData({ ...editData, age: e.target.value })} placeholder="Age..." />
+                                <input
+                                    className="do-field"
+                                    style={{ width: '100%', height: 36 }}
+                                    type="number"
+                                    value={editData.age}
+                                    onChange={e => setEditData({ ...editData, age: e.target.value })}
+                                    placeholder="Age..."
+                                />
                             ) : (
-                                <div className="lfm-input" style={{ background: '#f8fafc', color: 'var(--mlab-midnight)', border: '1px solid var(--mlab-border)' }}>{editData.age ? `${editData.age} years old` : '—'}</div>
+                                <div className="do-modal__subject" style={{ padding: '0.55rem 0.75rem' }}>
+                                    <strong>{editData.age ? `${editData.age} years old` : '—'}</strong>
+                                </div>
                             )}
                         </div>
-                        <div className="lfm-fg">
-                            <label>POPIA Consent</label>
-                            <div className="lfm-input" style={{ background: '#f8fafc', color: rawPopia ? 'var(--mlab-green-dark)' : 'var(--mlab-grey)', fontWeight: 600, border: '1px solid var(--mlab-border)' }}>{popiaDisplay}</div>
+
+                        <div className="do-modal__subject">
+                            <span>POPIA Consent</span>
+                            <strong style={{ color: rawPopia ? 'var(--do-accent-deep)' : 'var(--do-muted)' }}>{popiaDisplay}</strong>
                         </div>
-                        <div className="lfm-fg">
-                            <label>Marketing Opt-In</label>
-                            <div className="lfm-input" style={{ background: '#f8fafc', color: rawMarketing ? 'var(--mlab-green-dark)' : 'var(--mlab-grey)', fontWeight: 600, border: '1px solid var(--mlab-border)' }}>{marketingDisplay}</div>
+
+                        <div className="do-modal__subject">
+                            <span>Marketing Opt-In</span>
+                            <strong style={{ color: rawMarketing ? 'var(--do-accent-deep)' : 'var(--do-muted)' }}>{marketingDisplay}</strong>
                         </div>
-                        <div className="lfm-fg lfm-fg--full" style={{ borderTop: '1px solid #e2e8f0', paddingTop: '10px', marginTop: '4px' }}>
-                            <label>Event Check-in Time</label>
-                            <div className="lfm-input" style={{ background: '#f8fafc', color: 'var(--mlab-midnight)', border: '1px solid var(--mlab-border)' }}>{moment(safeTime).format('D MMM YYYY, HH:mm')}</div>
+
+                        <div className="do-modal__subject" style={{ gridColumn: '1 / -1' }}>
+                            <span>Event Check-in Time</span>
+                            <strong>{moment(safeTime).format('D MMM YYYY, HH:mm')}</strong>
                         </div>
                     </div>
 
                     {event.guestFormBlueprint && event.guestFormBlueprint.length > 0 && !isEditing && (
                         <>
-                            <div className="lfm-section-hdr" style={{ marginTop: '1rem' }}><Filter size={13} /> Custom Event Responses</div>
-                            <div className="lfm-grid">
+                            <div style={{ fontFamily: 'var(--font-heading)', fontSize: '0.68rem', fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: 'var(--do-muted)', display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                                <Filter size={13} color="var(--do-ink)" /> Custom Event Responses
+                            </div>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                                 {event.guestFormBlueprint.map(field => {
                                     const rawVal = guest.responses?.[field.id];
-                                    const displayVal = typeof rawVal === 'boolean' ? (rawVal ? <span style={{ color: 'var(--mlab-green-dark)', fontWeight: 700 }}>Yes</span> : <span style={{ color: 'var(--mlab-grey)' }}>No</span>) : (rawVal || <span style={{ color: 'var(--mlab-grey)', fontStyle: 'italic' }}>Skipped</span>);
+                                    const displayVal = typeof rawVal === 'boolean'
+                                        ? (rawVal ? <span style={{ color: 'var(--do-accent-deep)' }}>Yes</span> : <span style={{ color: 'var(--do-muted)' }}>No</span>)
+                                        : (rawVal || <span style={{ color: 'var(--do-muted)', fontStyle: 'italic' }}>Skipped</span>);
                                     return (
-                                        <div key={field.id} className="lfm-fg lfm-fg--full">
-                                            <label>{field.label}</label>
-                                            <div className="lfm-input" style={{ background: '#f0f9ff', color: 'var(--mlab-midnight)', border: '1px dashed #0ea5e9' }}>{displayVal}</div>
+                                        <div key={field.id} className="do-modal__subject" style={{ background: 'var(--do-tint)' }}>
+                                            <span>{field.label}</span>
+                                            <strong style={{ fontSize: '0.84rem' }}>{displayVal}</strong>
                                         </div>
                                     );
                                 })}
@@ -175,18 +276,25 @@ const GuestDetailsModal: React.FC<{
                         </>
                     )}
                 </div>
-                <div className="lfm-footer">
+
+                <div className="do-modal__foot">
                     {isEditing ? (
                         <>
-                            <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setIsEditing(false)} disabled={isSaving}>Cancel</button>
-                            <button type="button" className="lfm-btn lfm-btn--primary" onClick={handleSaveClick} disabled={isSaving}>
-                                {isSaving ? <><Loader2 size={14} className="lfm-spin" /> Saving...</> : "Save Changes"}
+                            <button type="button" className="do-btn do-btn--outline" onClick={() => setIsEditing(false)} disabled={isSaving}>
+                                Cancel
+                            </button>
+                            <button type="button" className="do-btn do-btn--accent" onClick={handleSaveClick} disabled={isSaving}>
+                                {isSaving ? <><Loader2 size={14} className="spin" /> Saving…</> : 'Save Changes'}
                             </button>
                         </>
                     ) : (
                         <>
-                            <button type="button" className="lfm-btn lfm-btn--ghost" onClick={onClose}>Close Profile</button>
-                            <button type="button" className="lfm-btn lfm-btn--primary" onClick={() => setIsEditing(true)}>Edit Profile</button>
+                            <button type="button" className="do-btn do-btn--outline" onClick={onClose}>
+                                Close Profile
+                            </button>
+                            <button type="button" className="do-btn do-btn--ink" onClick={() => setIsEditing(true)}>
+                                Edit Profile
+                            </button>
                         </>
                     )}
                 </div>
@@ -202,8 +310,8 @@ export const EventDetailsPage: React.FC = () => {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const toast = useToast();
+    const { dockRef } = useStickyDockOffset();
 
-    // 🚀 Connect to Global Store
     const {
         user, events, checkins: allCheckins, guests, ecosystemLoading,
         fetchEcosystemData, cohorts, learners, enrollments,
@@ -232,7 +340,6 @@ export const EventDetailsPage: React.FC = () => {
     const [syncSessionDescription, setSyncSessionDescription] = useState('');
     const [isSyncing, setIsSyncing] = useState(false);
 
-    // 🚀 Fetch EVERYTHING on load if missing
     useEffect(() => {
         if (fetchEcosystemData) fetchEcosystemData();
         if (fetchCohorts && cohorts.length === 0) fetchCohorts();
@@ -240,7 +347,6 @@ export const EventDetailsPage: React.FC = () => {
         if (fetchEnrollments && enrollments.length === 0) fetchEnrollments();
     }, [fetchEcosystemData, fetchCohorts, fetchLearners, fetchEnrollments]);
 
-    // Debounce search to prevent lag
     useEffect(() => {
         const handler = setTimeout(() => {
             updateUrlParams({ search: localSearchTerm || null });
@@ -341,8 +447,9 @@ export const EventDetailsPage: React.FC = () => {
         });
     }, [checkins, urlSearchTerm, urlSelectedDate]);
 
-    const totalPages = Math.ceil(filteredCheckins.length / ITEMS_PER_PAGE);
-    const paginatedCheckins = filteredCheckins.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
+    const totalPages = Math.max(1, Math.ceil(filteredCheckins.length / ITEMS_PER_PAGE));
+    const safePage = Math.min(currentPage, totalPages);
+    const paginatedCheckins = filteredCheckins.slice((safePage - 1) * ITEMS_PER_PAGE, safePage * ITEMS_PER_PAGE);
 
     const { displayCount, displayLabel, displayPercent } = useMemo(() => {
         if (!event?.maxCapacity || event.maxCapacity <= 0) {
@@ -350,16 +457,16 @@ export const EventDetailsPage: React.FC = () => {
         }
 
         if (urlSelectedDate !== 'all') {
-            const percent = Math.round((filteredCheckins.length / event.maxCapacity) * 100);
+            const percent = Math.min(100, Math.round((filteredCheckins.length / event.maxCapacity) * 100));
             return {
                 displayCount: filteredCheckins.length,
-                displayLabel: `Attendees on ${moment(urlSelectedDate).format('D MMM')}`,
+                displayLabel: `Attendees (${moment(urlSelectedDate).format('D MMM')})`,
                 displayPercent: percent
             };
         } else {
             const activeDaysCount = availableDates.length || 1;
             const avgDailyAttendees = Math.round(checkins.length / activeDaysCount);
-            const avgPercent = Math.round((avgDailyAttendees / event.maxCapacity) * 100);
+            const avgPercent = Math.min(100, Math.round((avgDailyAttendees / event.maxCapacity) * 100));
 
             return {
                 displayCount: avgDailyAttendees,
@@ -384,7 +491,7 @@ export const EventDetailsPage: React.FC = () => {
         return { male, female, unknown };
     }, [filteredCheckins, crmProfiles]);
 
-    // 🚀 AUTO-DETECT COHORTS THAT HAVE ATTENDING LEARNERS IN THIS EVENT
+    // AUTO-DETECT COHORTS THAT HAVE ATTENDING LEARNERS IN THIS EVENT
     const detectedCohortStats = useMemo(() => {
         const checkedInEmails = new Set(filteredCheckins.map(c => String(c.guestEmail || '').toLowerCase().trim()));
         const cohortMap = new Map<string, { cohort: any; count: number; learnerIds: Set<string> }>();
@@ -412,13 +519,11 @@ export const EventDetailsPage: React.FC = () => {
         return Array.from(cohortMap.values());
     }, [filteredCheckins, learners, cohorts]);
 
-    // ─── 🚀 OPEN SYNC MODAL & PRE-SELECT ALL DETECTED COHORTS ───
     const handleOpenSyncModal = () => {
         setSyncSessionTitle(event?.eventName || '');
         setSyncSessionDescription('Automatically synced from Ecosystem Workshop Check-ins.');
         setSyncMode('all_detected');
 
-        // Pre-select all auto-detected cohorts
         const autoDetectedIds = detectedCohortStats.map(d => d.cohort.id);
         setSelectedCohortIds(autoDetectedIds);
         setShowSyncModal(true);
@@ -430,7 +535,7 @@ export const EventDetailsPage: React.FC = () => {
         );
     };
 
-    // ─── 🚀 MULTI-COHORT DUAL-WRITE SYNC ENGINE (8 HOURS CREDIT + METADATA) ───
+    // MULTI-COHORT DUAL-WRITE SYNC ENGINE (8 HOURS CREDIT + METADATA)
     const executeCohortSync = async () => {
         const targetCohortList = syncMode === 'all_detected'
             ? detectedCohortStats.map(d => d.cohort.id)
@@ -441,9 +546,8 @@ export const EventDetailsPage: React.FC = () => {
 
         try {
             const batch = writeBatch(db);
-            const EIGHT_HOURS_MINUTES = 480; // Standard 8 Hours
+            const EIGHT_HOURS_MINUTES = 480;
 
-            // 1. Group checkins strictly by event date
             const checkinsByDate: Record<string, any[]> = {};
             filteredCheckins.forEach(c => {
                 const email = String(c.guestEmail || '').toLowerCase().trim();
@@ -462,7 +566,6 @@ export const EventDetailsPage: React.FC = () => {
 
             let grandTotalPresencesSynced = 0;
 
-            // 2. Iterate through EVERY target cohort
             targetCohortList.forEach(targetCohortId => {
                 const cohortEnrollments = enrollments.filter(e => e.cohortId === targetCohortId);
                 const cohortLearnerIds = cohortEnrollments.map(e => e.learnerId);
@@ -470,7 +573,6 @@ export const EventDetailsPage: React.FC = () => {
 
                 if (cohortLearners.length === 0) return;
 
-                // 3. Process each distinct date for this cohort
                 uniqueDates.forEach(syncDate => {
                     const dayCheckins = checkinsByDate[syncDate];
                     const attendedEmails = new Set(dayCheckins.map(c => String(c.guestEmail || '').toLowerCase().trim()));
@@ -496,8 +598,6 @@ export const EventDetailsPage: React.FC = () => {
                                 }]
                             });
 
-                            // ─── A. WRITE DIRECTLY TO DAILY COMPLIANCE LOGBOOK ('attendance') ───
-                            // Full 8-hour credit + metadata payload for UI badges
                             const dailyLogbookRef = doc(db, 'attendance', `${targetCohortId}_${syncDate}_${learner.id}`);
                             batch.set(dailyLogbookRef, {
                                 cohortId: targetCohortId,
@@ -519,7 +619,6 @@ export const EventDetailsPage: React.FC = () => {
                             }, { merge: true });
                         }
 
-                        // ─── B. WRITE TO SESSION RECORDS ('attendance_records') ───
                         const recId = `${targetCohortId}_${syncDate}_${learner.id}`;
                         const recRef = doc(db, 'attendance_records', recId);
 
@@ -535,7 +634,6 @@ export const EventDetailsPage: React.FC = () => {
                         }, { merge: true });
                     });
 
-                    // ─── C. WRITE MASTER SESSION LOG ('attendance_logs') ───
                     const logId = `${targetCohortId}_${syncDate}_ecosystem_${event?.id}`;
                     const logRef = doc(db, 'attendance_logs', logId);
 
@@ -644,7 +742,7 @@ export const EventDetailsPage: React.FC = () => {
                     ) : (
                         <div style={{ textAlign: 'center', color: 'var(--mlab-grey)' }}>
                             <h2>Event Not Found</h2>
-                            <button className="mlab-btn mlab-btn--outline" onClick={() => navigate(-1)} style={{ marginTop: '1rem' }}>
+                            <button className="do-btn do-btn--outline" onClick={() => navigate(-1)} style={{ marginTop: '1rem' }}>
                                 Return to Ecosystem
                             </button>
                         </div>
@@ -654,8 +752,12 @@ export const EventDetailsPage: React.FC = () => {
         );
     }
 
+    const femalePct = filteredCheckins.length > 0 ? Math.round((genderStats.female / filteredCheckins.length) * 100) : 0;
+    const activeDaysVal = urlSelectedDate === 'all' ? (availableDates.length || 1) : 1;
+
     return (
         <div className="cdp-layout">
+            <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
             <Sidebar role={user?.role} currentNav="ecosystem" setCurrentNav={nav => navigate(`/admin?tab=${nav}`)} onLogout={() => navigate('/login')} />
 
             {selectedGuest && (
@@ -685,149 +787,169 @@ export const EventDetailsPage: React.FC = () => {
                 />
             )}
 
-            {/* 🚀 MULTI-COHORT SYNC MODAL WITH SCOPE TOGGLE */}
+            {/* MULTI-COHORT SYNC MODAL */}
             {showSyncModal && createPortal(
-                <div className="lfm-overlay" onClick={() => setShowSyncModal(false)}>
-                    <div className="lfm-modal animate-fade-in" onClick={e => e.stopPropagation()} style={{ maxWidth: '600px' }}>
-                        <div className="lfm-header">
-                            <h2 className="lfm-header__title"><UploadCloud size={16} /> Sync Attendance to Cohorts</h2>
-                            <button className="lfm-close-btn" type="button" onClick={() => setShowSyncModal(false)}><X size={20} /></button>
+                <div className="do-page do-modal-overlay" onClick={() => setShowSyncModal(false)}>
+                    <div className="do-modal do-t-info" onClick={e => e.stopPropagation()} style={{ maxWidth: 620 }}>
+                        <div className="do-modal__head">
+                            <div className="do-card__icon"><UploadCloud size={18} /></div>
+                            <div className="do-modal__titles">
+                                <h2>Sync Attendance to Cohorts</h2>
+                                <p>Push verified event check-ins directly to cohort compliance registers.</p>
+                            </div>
+                            <button className="do-modal__close" type="button" onClick={() => setShowSyncModal(false)}>
+                                <X size={16} />
+                            </button>
                         </div>
-                        <div className="lfm-body">
-                            <div className="lfm-section-hdr"><Info size={13} /> Sync Summary &amp; Cohort Detection</div>
-                            <div style={{ background: '#f0f9ff', padding: '1rem', borderRadius: '8px', border: '1px dashed #0ea5e9', marginBottom: '1.25rem' }}>
-                                <p style={{ margin: 0, fontSize: '0.85rem', color: '#0c4a6e', lineHeight: 1.5 }}>
-                                    Pushing <strong>{filteredCheckins.length}</strong> check-ins across <strong>{urlSelectedDate !== 'all' ? `1 day` : `${availableDates.length} day(s)`}</strong>. Matched learners will receive an <strong>8-Hour Full Day Credit (Present - Workshop)</strong> on their compliance logbooks.
+
+                        <div className="do-modal__body" style={{ maxHeight: '75vh', overflowY: 'auto' }}>
+                            <div className="do-modal__subject" style={{ borderLeftColor: 'var(--do-ink)', background: 'var(--do-tint)' }}>
+                                <span>Sync Summary & Cohort Detection</span>
+                                <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--do-ink)', lineHeight: 1.5 }}>
+                                    Pushing <strong>{filteredCheckins.length}</strong> check-ins across <strong>{urlSelectedDate !== 'all' ? '1 day' : `${availableDates.length} day(s)`}</strong>. Matched learners will receive an <strong>8-Hour Full Day Credit (Present - Workshop)</strong> on their compliance logbooks.
                                 </p>
                             </div>
 
-                            <div className="lfm-grid">
-                                <div className="lfm-fg lfm-fg--full">
-                                    <label style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--mlab-midnight)', marginBottom: '8px', display: 'block' }}>
-                                        Target Cohort Sync Scope
-                                    </label>
+                            <div className="do-modal__field">
+                                <label>Target Cohort Sync Scope</label>
 
-                                    {/* MASTER TOGGLE 1: ALL DETECTED COHORTS */}
-                                    <label style={{
-                                        display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 12px',
-                                        background: syncMode === 'all_detected' ? '#f0fdf4' : '#f8fafc',
-                                        border: `1px solid ${syncMode === 'all_detected' ? '#86efac' : '#cbd5e1'}`,
-                                        borderRadius: '6px', marginBottom: '8px', cursor: 'pointer'
-                                    }}>
-                                        <input
-                                            type="radio"
-                                            name="syncScope"
-                                            checked={syncMode === 'all_detected'}
-                                            onChange={() => {
-                                                setSyncMode('all_detected');
-                                                setSelectedCohortIds(detectedCohortStats.map(d => d.cohort.id));
-                                            }}
-                                            style={{ accentColor: 'var(--mlab-green)' }}
-                                        />
-                                        <div>
-                                            <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#166534' }}>
-                                                All Cohorts with Attending Learners ({detectedCohortStats.length} Detected)
-                                            </div>
-                                            <div style={{ fontSize: '0.72rem', color: '#475569' }}>
-                                                Automatically syncs to every active cohort that has attending learners present in this event.
-                                            </div>
-                                        </div>
-                                    </label>
-
-                                    {/* MASTER TOGGLE 2: SPECIFIC COHORTS ONLY */}
-                                    <label style={{
-                                        display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 12px',
-                                        background: syncMode === 'custom' ? '#f0f9ff' : '#f8fafc',
-                                        border: `1px solid ${syncMode === 'custom' ? '#7dd3fc' : '#cbd5e1'}`,
-                                        borderRadius: '6px', marginBottom: '10px', cursor: 'pointer'
-                                    }}>
-                                        <input
-                                            type="radio"
-                                            name="syncScope"
-                                            checked={syncMode === 'custom'}
-                                            onChange={() => setSyncMode('custom')}
-                                            style={{ accentColor: 'var(--mlab-blue)' }}
-                                        />
-                                        <div>
-                                            <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--mlab-blue)' }}>
-                                                Select Specific Cohorts Manually
-                                            </div>
-                                            <div style={{ fontSize: '0.72rem', color: '#475569' }}>
-                                                Choose manually from a list of active cohorts.
-                                            </div>
-                                        </div>
-                                    </label>
-
-                                    {/* GRANULAR CHECKBOX LIST (SHOWN WHEN 'CUSTOM' IS SELECTED) */}
-                                    {syncMode === 'custom' && (
-                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '160px', overflowY: 'auto', background: 'white', border: '1px solid var(--mlab-border)', padding: '8px', borderRadius: '6px' }}>
-                                            {cohorts.filter(c => !c.isArchived).map(c => {
-                                                const isChecked = selectedCohortIds.includes(c.id);
-                                                const detectedInfo = detectedCohortStats.find(d => d.cohort.id === c.id);
-
-                                                return (
-                                                    <label
-                                                        key={c.id}
-                                                        style={{
-                                                            display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px',
-                                                            borderRadius: '4px', background: isChecked ? '#e0f2fe' : 'white', border: `1px solid ${isChecked ? '#bae6fd' : '#e2e8f0'}`,
-                                                            cursor: 'pointer'
-                                                        }}
-                                                    >
-                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                            <input
-                                                                type="checkbox"
-                                                                checked={isChecked}
-                                                                onChange={() => toggleCohortSelection(c.id)}
-                                                                style={{ accentColor: 'var(--mlab-blue)' }}
-                                                            />
-                                                            <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--mlab-midnight)' }}>{c.name}</span>
-                                                        </div>
-                                                        {detectedInfo && (
-                                                            <span style={{ fontSize: '0.68rem', fontWeight: 800, background: '#f3e8ff', color: '#6b21a8', padding: '2px 6px', borderRadius: '4px' }}>
-                                                                {detectedInfo.count} matched
-                                                            </span>
-                                                        )}
-                                                    </label>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                </div>
-
-                                <div className="lfm-fg lfm-fg--full">
-                                    <label>Custom Session Title</label>
+                                <label
+                                    style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 10,
+                                        padding: '10px 12px',
+                                        background: syncMode === 'all_detected' ? 'var(--do-accent-bg)' : 'var(--do-canvas)',
+                                        border: `1px solid ${syncMode === 'all_detected' ? 'var(--do-accent-deep)' : 'var(--do-line)'}`,
+                                        cursor: 'pointer'
+                                    }}
+                                >
                                     <input
-                                        type="text"
-                                        className="lfm-input"
-                                        placeholder="Enter the title for the register"
-                                        value={syncSessionTitle}
-                                        onChange={e => setSyncSessionTitle(e.target.value)}
-                                        maxLength={100}
+                                        type="radio"
+                                        name="syncScope"
+                                        checked={syncMode === 'all_detected'}
+                                        onChange={() => {
+                                            setSyncMode('all_detected');
+                                            setSelectedCohortIds(detectedCohortStats.map(d => d.cohort.id));
+                                        }}
+                                        style={{ accentColor: 'var(--do-ink)' }}
                                     />
-                                </div>
-                                <div className="lfm-fg lfm-fg--full">
-                                    <label>Session Description</label>
-                                    <textarea
-                                        className="lfm-input"
-                                        placeholder="Enter a description for this session..."
-                                        rows={2}
-                                        value={syncSessionDescription}
-                                        onChange={e => setSyncSessionDescription(e.target.value)}
-                                        style={{ resize: 'vertical' }}
+                                    <div>
+                                        <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--do-accent-deep)' }}>
+                                            All Cohorts with Attending Learners ({detectedCohortStats.length} Detected)
+                                        </div>
+                                        <div style={{ fontSize: '0.72rem', color: 'var(--do-muted)' }}>
+                                            Automatically syncs to every active cohort that has attending learners present in this event.
+                                        </div>
+                                    </div>
+                                </label>
+
+                                <label
+                                    style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 10,
+                                        padding: '10px 12px',
+                                        background: syncMode === 'custom' ? 'var(--do-tint)' : 'var(--do-canvas)',
+                                        border: `1px solid ${syncMode === 'custom' ? 'var(--do-ink)' : 'var(--do-line)'}`,
+                                        cursor: 'pointer'
+                                    }}
+                                >
+                                    <input
+                                        type="radio"
+                                        name="syncScope"
+                                        checked={syncMode === 'custom'}
+                                        onChange={() => setSyncMode('custom')}
+                                        style={{ accentColor: 'var(--do-ink)' }}
                                     />
-                                </div>
+                                    <div>
+                                        <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--do-ink)' }}>
+                                            Select Specific Cohorts Manually
+                                        </div>
+                                        <div style={{ fontSize: '0.72rem', color: 'var(--do-muted)' }}>
+                                            Choose manually from a list of active cohorts.
+                                        </div>
+                                    </div>
+                                </label>
+
+                                {syncMode === 'custom' && (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 165, overflowY: 'auto', background: 'var(--do-surface)', border: '1px solid var(--do-line)', padding: 8 }}>
+                                        {cohorts.filter(c => !c.isArchived).map(c => {
+                                            const isChecked = selectedCohortIds.includes(c.id);
+                                            const detectedInfo = detectedCohortStats.find(d => d.cohort.id === c.id);
+
+                                            return (
+                                                <label
+                                                    key={c.id}
+                                                    style={{
+                                                        display: 'flex',
+                                                        alignItems: 'center',
+                                                        justifyContent: 'space-between',
+                                                        padding: '6px 10px',
+                                                        background: isChecked ? 'var(--do-tint)' : 'var(--do-surface)',
+                                                        border: `1px solid ${isChecked ? 'var(--do-ink)' : 'var(--do-line)'}`,
+                                                        cursor: 'pointer'
+                                                    }}
+                                                >
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={isChecked}
+                                                            onChange={() => toggleCohortSelection(c.id)}
+                                                            style={{ accentColor: 'var(--do-ink)' }}
+                                                        />
+                                                        <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--do-ink)' }}>{c.name}</span>
+                                                    </div>
+                                                    {detectedInfo && (
+                                                        <span className="do-status do-t-violet">{detectedInfo.count} matched</span>
+                                                    )}
+                                                </label>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="do-modal__field">
+                                <label>Custom Session Title</label>
+                                <input
+                                    type="text"
+                                    className="do-field"
+                                    style={{ width: '100%', height: 38 }}
+                                    placeholder="Enter the title for the register"
+                                    value={syncSessionTitle}
+                                    onChange={e => setSyncSessionTitle(e.target.value)}
+                                    maxLength={100}
+                                />
+                            </div>
+
+                            <div className="do-modal__field">
+                                <label>Session Description</label>
+                                <textarea
+                                    placeholder="Enter a description for this session..."
+                                    rows={2}
+                                    value={syncSessionDescription}
+                                    onChange={e => setSyncSessionDescription(e.target.value)}
+                                    style={{ resize: 'vertical' }}
+                                />
                             </div>
                         </div>
-                        <div className="lfm-footer">
-                            <button type="button" className="lfm-btn lfm-btn--ghost" onClick={() => setShowSyncModal(false)} disabled={isSyncing}>Cancel</button>
+
+                        <div className="do-modal__foot">
+                            <button type="button" className="do-btn do-btn--outline" onClick={() => setShowSyncModal(false)} disabled={isSyncing}>
+                                Cancel
+                            </button>
                             <button
                                 type="button"
-                                className="lfm-btn lfm-btn--primary"
+                                className="do-btn do-btn--accent"
                                 onClick={executeCohortSync}
                                 disabled={isSyncing || (syncMode === 'custom' && selectedCohortIds.length === 0)}
                             >
-                                {isSyncing ? <><Loader2 size={16} className="lfm-spin" /> Executing Sync...</> : <><Send size={14} /> Push to {syncMode === 'all_detected' ? detectedCohortStats.length : selectedCohortIds.length} Cohort Register(s)</>}
+                                {isSyncing ? (
+                                    <><Loader2 size={14} className="spin" /> Executing Sync…</>
+                                ) : (
+                                    <><Send size={13} /> Push to {syncMode === 'all_detected' ? detectedCohortStats.length : selectedCohortIds.length} Cohort Register(s)</>
+                                )}
                             </button>
                         </div>
                     </div>
@@ -835,268 +957,289 @@ export const EventDetailsPage: React.FC = () => {
                 document.body
             )}
 
-            <main className="cdp-main">
-                <header className="cdp-header">
-                    <div className="cdp-header__left">
-                        <button className="cdp-header__back" onClick={() => navigate(-1)}>
-                            <ChevronLeft size={14} /> Back to Ecosystem
-                        </button>
-                        <div className="cdp-header__eyebrow">
-                            <Calendar size={12} /> Event Overview
-                        </div>
-                        <h1 className="cdp-header__title">{event.eventName}</h1>
-                        <p className="cdp-header__sub">
-                            <Globe size={12} className="cdp-header__sub-icon" /> {event.location.split(',')[0]}
-                            <span className="cdp-header__status cdp-header__status--active" style={{ marginLeft: '8px' }}>
-                                Roster Management
-                            </span>
-                        </p>
-                    </div>
-                    <div className="cdp-header__right">
-                        <div className="cdp-header__actions">
-
-                            <button className="cdp-btn" style={{ background: 'var(--mlab-green)', color: 'white', border: 'none' }} onClick={() => setShowReportWizard(true)}>
-                                <Sparkles size={13} fill="white" /> Generate AI Report
-                            </button>
-
-                            <button className="cdp-btn cdp-btn--outline" onClick={() => setShowReportHistory(true)}>
-                                <FileText size={13} /> Report History
-                            </button>
-
-                            <button className="cdp-btn" style={{ background: '#f8fafc', color: 'var(--mlab-blue)', border: '1px solid #cbd5e1' }} onClick={handleOpenSyncModal}>
-                                <UploadCloud size={13} /> Sync to Cohort
-                            </button>
-                            <button className="cdp-btn cdp-btn--outline" onClick={exportToCSV}>
-                                <DownloadCloud size={13} /> Export Roster
-                            </button>
-                            <button className="cdp-btn cdp-btn--sky" onClick={() => window.open(`/event-kiosk/${event.id}`, '_blank')}>
-                                <QrCode size={13} /> Open TV Kiosk
-                            </button>
-                        </div>
-                        <NotificationBell />
-                    </div>
-                </header>
-
-                <div className="cdp-content">
-                    <div className="cdp-stat-row" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
-                        <div className="cdp-stat-card cdp-stat-card--blue">
-                            <div className="cdp-stat-card__icon"><Users size={20} /></div>
-                            <div className="cdp-stat-card__body">
-                                <span className="cdp-stat-card__value">{displayCount}</span>
-                                <span className="cdp-stat-card__label">{displayLabel}</span>
+            <main className="cdp-main" style={{ padding: 0, background: 'var(--do-canvas)' }}>
+                <div className="do-page do-reg-page">
+                    {/* ── LAYER 1 · HERO ── */}
+                    <header className="do-hero">
+                        <div className="do-hero__left">
+                            <div className="do-hero__icon"><Calendar size={28} /></div>
+                            <div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
+                                    <button type="button" className="do-hero__back" onClick={() => navigate(-1)}>
+                                        <ChevronLeft size={13} /> Back to Ecosystem
+                                    </button>
+                                    <span className="do-hero__eyebrow" style={{ margin: 0 }}>Event Roster & Impact</span>
+                                </div>
+                                <h1 className="do-hero__title">{event.eventName}</h1>
+                                <p className="do-hero__sub">
+                                    {event.location.split(',')[0]}
+                                    {event.eventType ? ` · ${event.eventType}` : ''}
+                                    {` · ${checkins.length} Total Scan${checkins.length !== 1 ? 's' : ''}`}
+                                </p>
                             </div>
                         </div>
-                        <div className="cdp-stat-card cdp-stat-card--green">
-                            <div className="cdp-stat-card__icon"><Calendar size={20} /></div>
-                            <div className="cdp-stat-card__body">
-                                <span className="cdp-stat-card__value">{urlSelectedDate === 'all' ? availableDates.length || 1 : 1}</span>
-                                <span className="cdp-stat-card__label">{urlSelectedDate === 'all' ? 'Total Active Days' : 'Selected Day'}</span>
-                            </div>
-                        </div>
-                        <div className="cdp-stat-card cdp-stat-card--amber">
-                            <div className="cdp-stat-card__icon"><Clock size={20} /></div>
-                            <div className="cdp-stat-card__body">
-                                <span className="cdp-stat-card__value">{displayPercent}%</span>
-                                <span className="cdp-stat-card__label">Daily Capacity Usage</span>
-                            </div>
-                        </div>
-                        <div className="cdp-stat-card cdp-stat-card--blue" style={{ borderLeftColor: '#8b5cf6' }}>
-                            <div className="cdp-stat-card__icon" style={{ background: '#ede9fe', color: '#8b5cf6' }}><Users size={20} /></div>
-                            <div className="cdp-stat-card__body">
-                                <span className="cdp-stat-card__value" style={{ fontSize: '1.2rem' }}>
-                                    {genderStats.female}F | {genderStats.male}M | {genderStats.unknown}U
+
+                        <div className="do-hero__right">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                <span className="do-pill is-ok">
+                                    <UserCheck size={12} /> Roster Management
                                 </span>
-                                <span className="cdp-stat-card__label">Gender Breakdown</span>
+                                <NotificationBell />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                                <button type="button" className="do-btn do-btn--accent" onClick={() => setShowReportWizard(true)}>
+                                    <Sparkles size={13} /> Generate AI Report
+                                </button>
+                                <button type="button" className="do-btn do-btn--hero-ghost" onClick={() => setShowReportHistory(true)}>
+                                    <FileText size={13} /> Report History
+                                </button>
+                                <button type="button" className="do-btn do-btn--hero-ghost" onClick={handleOpenSyncModal}>
+                                    <UploadCloud size={13} /> Sync to Cohort
+                                </button>
+                                <button type="button" className="do-btn do-btn--hero-ghost" onClick={exportToCSV}>
+                                    <DownloadCloud size={13} /> Export Roster
+                                </button>
+                                <button type="button" className="do-btn do-btn--hero-ghost" onClick={() => window.open(`/event-kiosk/${event.id}`, '_blank')}>
+                                    <QrCode size={13} /> TV Kiosk
+                                </button>
                             </div>
                         </div>
-                    </div>
+                    </header>
 
-                    <div className="cdp-panel animate-fade-in" style={{ border: 'none', background: 'transparent' }}>
-                        <div className="vp-card" style={{ marginBottom: 0, minHeight: '650px', display: 'flex', flexDirection: 'column' }}>
-                            <div className="vp-card-header" style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', justifyContent: 'space-between' }}>
-                                <div className="vp-card-title-group" style={{ width: '100%', justifyContent: 'space-between', display: 'flex' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                                        <Users size={18} color="var(--mlab-blue)" />
-                                        <h3 style={{ margin: 0, fontFamily: 'var(--font-heading)', color: 'var(--mlab-blue)', textTransform: 'uppercase' }}>
-                                            Event Check-ins ({filteredCheckins.length})
-                                        </h3>
-                                    </div>
-                                    {hasActiveFilters && (
+                    {/* ── LAYER 2 · FLOATING KPI CARDS ── */}
+                    <section className="do-actions" aria-label="Event Attendance Metrics">
+                        <EventStatCard
+                            index={0}
+                            tone="info"
+                            icon={<Users size={18} />}
+                            label={displayLabel}
+                            status={`${displayPercent}% capacity`}
+                            value={displayCount}
+                            pct={displayPercent}
+                            ofText={event.maxCapacity ? `of ${event.maxCapacity} max` : 'attendees'}
+                            hint={`${activeDaysVal} active day${activeDaysVal !== 1 ? 's' : ''} · ${checkins.length} total check-ins`}
+                        />
+                        <EventStatCard
+                            index={1}
+                            tone="ok"
+                            icon={<Clock size={18} />}
+                            label="Daily Capacity Usage"
+                            status={displayPercent >= 80 ? 'High turnout' : 'Active'}
+                            value={`${displayPercent}%`}
+                            pct={displayPercent}
+                            ofText="utilization"
+                            hint={`${detectedCohortStats.length} active cohort${detectedCohortStats.length !== 1 ? 's' : ''} detected in roster`}
+                        />
+                        <EventStatCard
+                            index={2}
+                            tone="violet"
+                            icon={<Users size={18} />}
+                            label="Gender Breakdown"
+                            status={`${femalePct}% female`}
+                            value={`${genderStats.female}F / ${genderStats.male}M`}
+                            pct={femalePct}
+                            ofText={genderStats.unknown > 0 ? `(${genderStats.unknown} unknown)` : 'verified'}
+                            hint="Filtered guest demographic split"
+                        />
+                    </section>
+
+                    {/* ── LAYER 3 · STICKY CONTROL DOCK (Search & Date Filter) ── */}
+                    <div ref={dockRef} className="do-sticky-dock">
+                        <div className="do-toolbar" style={{ borderTop: 'none' }}>
+                            <div className="do-toolbar__left" style={{ flex: 1 }}>
+                                <div className="do-field" style={{ flex: '1 1 240px', maxWidth: 360 }}>
+                                    <Search size={14} />
+                                    <input
+                                        type="text"
+                                        placeholder="Search attendee name or email…"
+                                        value={localSearchTerm}
+                                        onChange={(e) => setLocalSearchTerm(e.target.value)}
+                                        style={{ width: '100%' }}
+                                    />
+                                    {localSearchTerm && (
                                         <button
-                                            onClick={handleClearFilters}
-                                            className="mlab-btn mlab-btn--sm animate-fade-in"
-                                            style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5' }}
+                                            type="button"
+                                            onClick={() => setLocalSearchTerm('')}
+                                            style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
                                         >
-                                            <FilterX size={14} /> Clear Filters
+                                            <X size={13} color="var(--do-muted)" />
                                         </button>
                                     )}
                                 </div>
 
-                                <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', width: '100%' }}>
-                                    <div className="mlab-search" style={{ width: '250px', background: '#f8fafc', border: '1px solid var(--mlab-border)', borderRadius: '6px', padding: '4px 10px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                        <Search size={16} color="var(--mlab-grey)" />
-                                        <input
-                                            type="text"
-                                            placeholder="Search name or email..."
-                                            value={localSearchTerm}
-                                            onChange={(e) => setLocalSearchTerm(e.target.value)}
-                                            style={{ border: 'none', outline: 'none', background: 'transparent', width: '100%', fontSize: '0.8rem' }}
-                                        />
-                                    </div>
-
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'white', padding: '4px 10px', borderRadius: '6px', border: '1px solid var(--mlab-border)' }}>
-                                        <Filter size={14} color="var(--mlab-grey)" />
-                                        <select
-                                            className="lfm-select"
-                                            style={{ border: 'none', outline: 'none', background: 'transparent', padding: '2px', fontSize: '0.8rem' }}
-                                            value={urlSelectedDate}
-                                            onChange={(e) => updateUrlParams({ date: e.target.value })}
-                                        >
-                                            <option value="all">All Dates</option>
-                                            {availableDates.map(d => (
-                                                <option key={d} value={d}>{moment(d).format('D MMM YYYY')}</option>
-                                            ))}
-                                        </select>
-                                    </div>
+                                <div className="do-field">
+                                    <Filter size={13} />
+                                    <span>Event Date:</span>
+                                    <select
+                                        value={urlSelectedDate}
+                                        onChange={(e) => updateUrlParams({ date: e.target.value })}
+                                    >
+                                        <option value="all">All Dates ({availableDates.length || 1})</option>
+                                        {availableDates.map(d => (
+                                            <option key={d} value={d}>{moment(d).format('D MMM YYYY')}</option>
+                                        ))}
+                                    </select>
                                 </div>
                             </div>
 
-                            <div className="mlab-table-wrap" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflowX: 'auto', width: '100%' }}>
-                                <table className="mlab-table" style={{ width: '100%', minWidth: '1000px' }}>
-                                    <thead>
-                                        <tr>
-                                            <th>Attendee Info</th>
-                                            <th style={{ width: '160px' }}>Check-In Date</th>
-                                            {event.guestFormBlueprint?.slice(0, 2).map(f => (
-                                                <th key={f.id}>{f.label}</th>
-                                            ))}
-                                            <th className="att-td--right" style={{ width: '130px' }}>Action</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {paginatedCheckins.length > 0 ? paginatedCheckins.map((c) => {
-                                            const safeTime = getSafeTime(c.timestamp);
-                                            const profile = crmProfiles[c.guestEmail?.toLowerCase() || ''] || {};
-                                            const displayPhone = profile.phone || c.guestPhone;
+                            <div className="do-toolbar__right">
+                                {hasActiveFilters && (
+                                    <button type="button" className="do-btn do-btn--crit" onClick={handleClearFilters}>
+                                        <FilterX size={13} /> Clear Filters
+                                    </button>
+                                )}
+                                <span className="do-chip">
+                                    {filteredCheckins.length} Check-In{filteredCheckins.length !== 1 ? 's' : ''}
+                                </span>
+                            </div>
+                        </div>
+                    </div>
 
-                                            const gender = profile.gender || 'Unknown';
-                                            const genderIcon = gender === 'Female' ? '♀' : gender === 'Male' ? '♂' : '?';
-                                            const genderColor = gender === 'Female' ? '#db2777' : gender === 'Male' ? '#2563eb' : '#64748b';
-                                            const genderBg = gender === 'Female' ? '#fce7f3' : gender === 'Male' ? '#dbeafe' : '#f1f5f9';
+                    {/* ── LAYER 4 · EVENT CHECK-INS TABLE PANEL ── */}
+                    <div className="do-panel do-panel--sticky-table">
+                        <div className="do-panel__head">
+                            <h3><Users size={16} /> Event Check-ins ({filteredCheckins.length})</h3>
+                            <span className="do-chip">
+                                Page {safePage} of {totalPages}
+                            </span>
+                        </div>
 
-                                            return (
-                                                <tr key={c.id} className="animate-fade-in" style={{ transition: 'all 0.3s ease' }}>
-                                                    <td>
-                                                        <div className="cdp-learner-cell">
-                                                            <div className="cdp-learner-avatar" style={{ backgroundColor: 'var(--mlab-green)' }}>
-                                                                {c.guestName?.charAt(0) || '?'}
-                                                            </div>
-                                                            <div className="cdp-learner-cell__info">
-                                                                <span className="cdp-learner-cell__name" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                    {c.guestName}
-                                                                    <span
-                                                                        title={`Gender: ${gender}`}
-                                                                        style={{
-                                                                            display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                                                                            width: '18px', height: '18px', borderRadius: '50%',
-                                                                            fontSize: '10px', fontWeight: 'bold',
-                                                                            color: genderColor, backgroundColor: genderBg, border: `1px solid ${genderColor}40`
-                                                                        }}
-                                                                    >
-                                                                        {genderIcon}
-                                                                    </span>
+                        <div className="do-table-scroll">
+                            <table className="mlab-table do-table--fixed">
+                                <colgroup>
+                                    <col style={{ width: '36%' }} />
+                                    <col style={{ width: '16%' }} />
+                                    {event.guestFormBlueprint?.slice(0, 2).map(f => (
+                                        <col key={f.id} style={{ width: '18%' }} />
+                                    ))}
+                                    <col style={{ width: '12%' }} />
+                                </colgroup>
+                                <thead>
+                                    <tr>
+                                        <th>Attendee Info</th>
+                                        <th>Check-In Date</th>
+                                        {event.guestFormBlueprint?.slice(0, 2).map(f => (
+                                            <th key={f.id}>{f.label}</th>
+                                        ))}
+                                        <th style={{ textAlign: 'right' }}>Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {paginatedCheckins.length > 0 ? paginatedCheckins.map((c) => {
+                                        const safeTime = getSafeTime(c.timestamp);
+                                        const profile = crmProfiles[c.guestEmail?.toLowerCase() || ''] || {};
+                                        const displayPhone = profile.phone || c.guestPhone;
+                                        const gender = profile.gender || 'Unknown';
+                                        const genderTone: Tone = gender === 'Female' ? 'violet' : gender === 'Male' ? 'info' : 'neutral';
+
+                                        return (
+                                            <tr key={c.id} className="do-reg-row do-t-ok">
+                                                <td>
+                                                    <div className="do-reg-learner">
+                                                        <span className="do-reg-avatar">
+                                                            {c.guestName?.charAt(0)?.toUpperCase() || '?'}
+                                                        </span>
+                                                        <div className="do-reg-learner__meta">
+                                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                                                <strong title={c.guestName}>{c.guestName}</strong>
+                                                                <span className={`do-status do-t-${genderTone}`} style={{ padding: '1px 5px', fontSize: '0.56rem', flexShrink: 0 }}>
+                                                                    {gender}
                                                                 </span>
-                                                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', color: 'var(--mlab-grey)', marginTop: '2px' }}>
-                                                                    <Mail size={10} /> {c.guestEmail}
-                                                                </div>
-                                                                {displayPhone && (
-                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', color: 'var(--mlab-grey)', marginTop: '2px' }}>
-                                                                        <Phone size={10} /> {displayPhone}
-                                                                    </div>
-                                                                )}
                                                             </div>
+                                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                                                                <span><Mail size={10} style={{ display: 'inline', marginRight: 3 }} />{c.guestEmail}</span>
+                                                                {displayPhone && (
+                                                                    <span><Phone size={10} style={{ display: 'inline', marginRight: 3 }} />{displayPhone}</span>
+                                                                )}
+                                                            </span>
                                                         </div>
-                                                    </td>
-                                                    <td>
-                                                        <span className="cdp-status-badge cdp-status-badge--active" style={{ textTransform: 'none', letterSpacing: 'normal' }}>
+                                                    </div>
+                                                </td>
+
+                                                <td>
+                                                    <div className="do-cell-stack">
+                                                        <span className="do-cell-stack__main">
                                                             {moment(safeTime).format('D MMM YYYY')}
                                                         </span>
-                                                        <div style={{ fontSize: '0.7rem', color: 'var(--mlab-grey)', marginTop: '4px', marginLeft: '4px' }}>
-                                                            {moment(safeTime).format('HH:mm')}
-                                                        </div>
-                                                    </td>
+                                                        <span className="do-cell-stack__sub">
+                                                            <Clock size={10} /> {moment(safeTime).format('HH:mm')}
+                                                        </span>
+                                                    </div>
+                                                </td>
 
-                                                    {event.guestFormBlueprint?.slice(0, 2).map(f => {
-                                                        const val = c.responses?.[f.id];
-                                                        return (
-                                                            <td key={f.id} style={{ fontSize: '0.85rem', color: '#475569' }}>
-                                                                {typeof val === 'boolean' ? (
-                                                                    val ? <span style={{ color: 'var(--mlab-green-dark)', fontWeight: 600 }}>Yes</span> : <span style={{ color: 'var(--mlab-grey)' }}>No</span>
-                                                                ) : (
-                                                                    <span style={{ maxWidth: '200px', display: 'inline-block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                                                        {val || '—'}
-                                                                    </span>
-                                                                )}
-                                                            </td>
-                                                        );
-                                                    })}
+                                                {event.guestFormBlueprint?.slice(0, 2).map(f => {
+                                                    const val = c.responses?.[f.id];
+                                                    return (
+                                                        <td key={f.id}>
+                                                            {typeof val === 'boolean' ? (
+                                                                <span className={`do-status ${val ? 'do-t-ok' : 'do-t-neutral'}`}>
+                                                                    {val ? 'Yes' : 'No'}
+                                                                </span>
+                                                            ) : (
+                                                                <span className="do-cell-stack__sub" title={val || ''}>
+                                                                    {val || '—'}
+                                                                </span>
+                                                            )}
+                                                        </td>
+                                                    );
+                                                })}
 
-                                                    <td className="att-td--right">
+                                                <td style={{ textAlign: 'right' }}>
+                                                    <div className="do-act-row">
                                                         <button
-                                                            className="cdp-btn cdp-btn--sky"
+                                                            type="button"
+                                                            className="do-btn do-btn--ink"
                                                             onClick={() => setSelectedGuest(c)}
                                                         >
-                                                            <Eye size={12} /> View Profile
+                                                            <Eye size={12} /> Profile
                                                         </button>
-                                                    </td>
-                                                </tr>
-                                            );
-                                        }) : (
-                                            <tr>
-                                                <td colSpan={4 + Math.min(event.guestFormBlueprint?.length || 0, 2)} style={{ padding: '4rem', textAlign: 'center', color: 'var(--mlab-grey)' }}>
-                                                    <Search size={32} style={{ margin: '0 auto 1rem', opacity: 0.4 }} />
-                                                    <p style={{ margin: 0, fontWeight: 500 }}>No attendees match your current filters.</p>
+                                                    </div>
                                                 </td>
                                             </tr>
-                                        )}
-                                    </tbody>
-                                </table>
-                            </div>
-
-                            {totalPages > 1 && (
-                                <div style={{
-                                    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                                    padding: '1rem 1.5rem', background: '#f8fafc', borderTop: '1px solid var(--mlab-border)',
-                                    marginTop: 'auto'
-                                }}>
-                                    <div style={{ fontSize: '0.85rem', color: 'var(--mlab-grey)', fontWeight: 500 }}>
-                                        Showing <strong>{(currentPage - 1) * ITEMS_PER_PAGE + 1}</strong> to <strong>{Math.min(currentPage * ITEMS_PER_PAGE, filteredCheckins.length)}</strong> of <strong>{filteredCheckins.length}</strong> attendees
-                                    </div>
-                                    <div style={{ display: 'flex', gap: '8px' }}>
-                                        <button
-                                            onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                                            disabled={currentPage === 1}
-                                            className="wm-btn wm-btn--ghost"
-                                            style={{ padding: '6px 12px', border: '1px solid #cbd5e1', display: 'flex', alignItems: 'center', gap: '6px', opacity: currentPage === 1 ? 0.5 : 1 }}
-                                        >
-                                            <ChevronLeft size={14} /> Previous
-                                        </button>
-                                        <div style={{ display: 'flex', alignItems: 'center', padding: '0 8px', fontSize: '0.85rem', fontWeight: 600, color: 'var(--mlab-midnight)' }}>
-                                            Page {currentPage} of {totalPages}
-                                        </div>
-                                        <button
-                                            onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                                            disabled={currentPage === totalPages}
-                                            className="wm-btn wm-btn--ghost"
-                                            style={{ padding: '6px 12px', border: '1px solid #cbd5e1', display: 'flex', alignItems: 'center', gap: '6px', opacity: currentPage === totalPages ? 0.5 : 1 }}
-                                        >
-                                            Next <ChevronRight size={14} />
-                                        </button>
-                                    </div>
-                                </div>
-                            )}
-
+                                        );
+                                    }) : (
+                                        <tr>
+                                            <td colSpan={3 + Math.min(event.guestFormBlueprint?.length || 0, 2)}>
+                                                <div className="do-empty">
+                                                    No attendees match your current filters.
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    )}
+                                </tbody>
+                            </table>
                         </div>
+
+                        {totalPages > 1 && (
+                            <div className="do-pagination">
+                                <span>
+                                    Showing <strong>{(safePage - 1) * ITEMS_PER_PAGE + 1}</strong>–<strong>{Math.min(safePage * ITEMS_PER_PAGE, filteredCheckins.length)}</strong> of <strong>{filteredCheckins.length}</strong> attendees
+                                </span>
+
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                    <button
+                                        type="button"
+                                        className="do-btn do-btn--outline"
+                                        onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                                        disabled={safePage === 1}
+                                    >
+                                        <ChevronLeft size={14} /> Prev
+                                    </button>
+                                    <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.78rem', fontWeight: 700, padding: '0 6px', color: 'var(--do-ink)' }}>
+                                        Page {safePage} of {totalPages}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        className="do-btn do-btn--outline"
+                                        onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                                        disabled={safePage >= totalPages}
+                                    >
+                                        Next <ChevronRight size={14} />
+                                    </button>
+                                </div>
+                            </div>
+                        )}
                     </div>
                 </div>
             </main>

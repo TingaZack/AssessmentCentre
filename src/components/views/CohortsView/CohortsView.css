@@ -1,365 +1,126 @@
-/* ─────────────────────────────────────────────────────────────────────────────
-   CohortsView.css
-   mLab Corporate Identity Brand Guide 2019
-   Consistent with LearnersView.css · QualificationsView.css
-                   WorkplacesManager.css · Sidebar.css
-
-   Colours:
-     --mlab-blue:   #073f4e  (Midnight Blue)
-     --mlab-green:  #94c73d  (Green – primary accent)
-     --mlab-grey:   #6b6b6b  (Grey – secondary text)
-     --mlab-white:  #ffffff
-
-   Typefaces:
-     Oswald       – headings, labels, buttons (uppercase)
-     Trebuchet MS – body, data text
-───────────────────────────────────────────────────────────────────────────── */
-
-@import url("https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600;700&display=swap");
-
-/* ── CSS Variables ─────────────────────────────────────────────────────────── */
-:root {
-  --mlab-blue: #073f4e;
-  --mlab-blue-dark: #052e3a;
-  --mlab-green: #94c73d;
-  --mlab-green-dark: #7aaa2e;
-  --mlab-grey: #6b6b6b;
-  --mlab-white: #ffffff;
-  --mlab-light-blue: #e8f0f3;
-  --mlab-light-green: #f0f7e1;
-  --mlab-amber: #d97706;
-  --mlab-red: #ef4444;
-  --mlab-border: #d1dde3;
-  --mlab-bg: #f4f7f9;
-
-  --font-heading: "Oswald", "Trebuchet MS", sans-serif;
-  --font-body:
-    "Trebuchet MS", "Lucida Grande", "Lucida Sans Unicode", Arial, sans-serif;
-
-  --radius-sm: 3px;
-  --radius-md: 8px;
-  --transition: 0.18s ease;
+/* CohortsView.css — inherits all architectural tokens from DashboardOverview.css */
+.do-cohorts-page .do-actions {
+  margin-bottom: 1.5rem;
 }
 
-/* ══════════════════════════════════════════════════════════════════════════════
-   WRAPPER
-══════════════════════════════════════════════════════════════════════════════ */
-.mlab-cohorts {
-  font-family: var(--font-body);
-  color: var(--mlab-blue);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════════
-   HEADER ROW
-══════════════════════════════════════════════════════════════════════════════ */
-.mlab-cohorts__header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 1rem;
-  padding-bottom: 1.25rem;
-  margin-bottom: 1.75rem;
-  border-bottom: 3px solid var(--mlab-blue);
-}
-
-.mlab-cohorts__title {
-  font-family: var(--font-heading);
-  font-size: 1.3rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--mlab-blue);
-  margin: 0;
-}
-
-/* ══════════════════════════════════════════════════════════════════════════════
-   BUTTONS
-══════════════════════════════════════════════════════════════════════════════ */
-.mlab-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.4rem;
-  padding: 0.6rem 1.25rem;
-  border: 2px solid transparent;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  font-family: var(--font-heading);
-  font-weight: 600;
-  font-size: 0.8rem;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  transition:
-    background var(--transition),
-    border-color var(--transition),
-    opacity var(--transition);
-  outline: none;
-  white-space: nowrap;
-}
-.mlab-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.mlab-btn--green {
-  background: var(--mlab-green);
-  color: var(--mlab-white);
-  border-color: var(--mlab-green);
-}
-.mlab-btn--green:hover:not(:disabled) {
-  background: var(--mlab-green-dark);
-  border-color: var(--mlab-green-dark);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════════
-   ICON BUTTONS
-══════════════════════════════════════════════════════════════════════════════ */
-.mlab-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  background: transparent;
-  border: 1.5px solid currentColor;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  transition:
-    opacity var(--transition),
-    transform var(--transition);
-  padding: 0;
-  outline: none;
-  flex-shrink: 0;
-}
-.mlab-icon-btn:hover {
-  opacity: 0.75;
-  transform: scale(1.1);
-}
-.mlab-icon-btn--blue {
-  color: var(--mlab-blue);
-}
-.mlab-icon-btn--amber {
-  color: var(--mlab-amber);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════════
-   CARD GRID
-══════════════════════════════════════════════════════════════════════════════ */
-.mlab-cohort-grid {
+.do-cohort-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 1.25rem;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 1.15rem;
 }
 
-/* ══════════════════════════════════════════════════════════════════════════════
-   COHORT CARD
-══════════════════════════════════════════════════════════════════════════════ */
-.mlab-cohort-card {
-  background: var(--mlab-white);
-  border: 1px solid var(--mlab-border);
-  border-top: 4px solid var(--mlab-blue);
-  /* border-radius: var(--radius-md); */
+.do-cohort-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
   padding: 1.25rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
+  background: var(--do-surface);
+  border: 1px solid var(--do-line);
+  border-top: 3px solid var(--t, var(--do-ink));
+  box-shadow: var(--do-sh-1);
   transition:
-    box-shadow var(--transition),
-    transform var(--transition);
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.2s ease,
+    border-color 0.2s ease;
 }
-.mlab-cohort-card:hover {
-  box-shadow: 0 6px 20px rgba(7, 63, 78, 0.1);
+
+.do-cohort-card:hover {
   transform: translateY(-2px);
+  box-shadow: var(--do-sh-2);
+  border-color: #c5d5dc;
 }
 
-/* ── Card header ───────────────────────────────────────────────────────────── */
-.mlab-cohort-card__header {
+.do-cohort-card__head {
   display: flex;
-  justify-content: space-between;
   align-items: flex-start;
-  margin-bottom: 0.85rem;
-  gap: 0.5rem;
+  justify-content: space-between;
+  gap: 0.75rem;
 }
 
-.mlab-cohort-card__name {
-  font-family: var(--font-heading);
-  font-size: 1rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--mlab-blue);
-  margin: 0;
-  flex: 1;
-  line-height: 1.3;
-}
-
-.mlab-cohort-card__actions {
-  display: flex;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-/* ── Date range ────────────────────────────────────────────────────────────── */
-.mlab-cohort-card__dates {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.82rem;
-  color: var(--mlab-grey);
-  margin-bottom: 1rem;
-  padding: 0.4rem 0.75rem;
-  background: var(--mlab-light-blue);
-  border-left: 3px solid var(--mlab-green);
-}
-
-/* ── Role list ─────────────────────────────────────────────────────────────── */
-.mlab-cohort-card__roles {
+.do-cohort-card__title-wrap {
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
-  flex: 1;
-  margin-bottom: 0.25rem;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
 }
 
-.mlab-role-row {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-size: 0.82rem;
-}
-
-.mlab-role-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.mlab-role-dot--blue {
-  background: var(--mlab-blue);
-}
-.mlab-role-dot--red {
-  background: var(--mlab-red);
-}
-.mlab-role-dot--green {
-  background: var(--mlab-green);
-}
-
-.mlab-role-label {
-  color: var(--mlab-grey);
-  min-width: 76px;
-  flex-shrink: 0;
-}
-
-.mlab-role-name {
-  font-weight: 700;
-  color: var(--mlab-blue);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* ── Card footer ───────────────────────────────────────────────────────────── */
-.mlab-cohort-card__footer {
-  margin-top: 1.1rem;
-  padding-top: 0.9rem;
-  border-top: 1px solid var(--mlab-border);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.mlab-cohort-card__learner-count {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-size: 0.82rem;
-  color: var(--mlab-grey);
-}
-.mlab-cohort-card__learner-count strong {
+.do-cohort-card__name {
+  margin: 0;
   font-family: var(--font-heading);
   font-size: 1rem;
   font-weight: 700;
-  color: var(--mlab-blue);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  line-height: 1.25;
+  color: var(--do-ink);
 }
 
-/* Manage → button */
-.mlab-cohort-card__manage {
+.do-cohort-card__icon-actions {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-family: var(--font-heading);
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--mlab-white);
-  background: var(--mlab-blue);
-  border: 2px solid var(--mlab-blue);
-  border-radius: var(--radius-sm);
-  padding: 0.4rem 0.85rem;
-  cursor: pointer;
-  transition:
-    background var(--transition),
-    border-color var(--transition);
-  outline: none;
-  white-space: nowrap;
   flex-shrink: 0;
 }
-.mlab-cohort-card__manage:hover {
-  background: var(--mlab-blue-dark);
-  border-color: var(--mlab-blue-dark);
-}
 
-/* ══════════════════════════════════════════════════════════════════════════════
-   EMPTY STATE
-   spans full grid width
-══════════════════════════════════════════════════════════════════════════════ */
-.mlab-cohort-empty {
-  grid-column: 1 / -1;
-  text-align: center;
-  padding: 4rem 2rem;
-  background: var(--mlab-light-blue);
-  border-top: 4px solid var(--mlab-green);
-}
-
-.mlab-cohort-empty__title {
+.do-cohort-card__dates {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  background: var(--do-canvas);
+  border: 1px solid var(--do-line);
   font-family: var(--font-heading);
-  font-size: 1.1rem;
-  font-weight: 700;
+  font-size: 0.72rem;
+  font-weight: 600;
   letter-spacing: 0.06em;
+  color: var(--do-muted);
+}
+
+.do-cohort-card__roles {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--do-line);
+  border-bottom: 1px solid var(--do-line);
+  flex: 1;
+}
+
+.do-cohort-role {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.do-cohort-role__dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+}
+
+.do-cohort-role__label {
+  font-family: var(--font-heading);
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--mlab-blue);
-  margin: 1rem 0 0.4rem;
+  color: var(--do-muted);
+  min-width: 76px;
 }
 
-.mlab-cohort-empty__desc {
-  font-size: 0.86rem;
-  color: var(--mlab-grey);
-  margin: 0;
-  line-height: 1.6;
+.do-cohort-role__val {
+  font-weight: 600;
+  color: var(--do-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* ══════════════════════════════════════════════════════════════════════════════
-   RESPONSIVE
-══════════════════════════════════════════════════════════════════════════════ */
-@media (max-width: 900px) {
-  .mlab-cohort-grid {
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 1rem;
-  }
-}
-
-@media (max-width: 640px) {
-  .mlab-cohort-grid {
-    grid-template-columns: 1fr;
-  }
-  .mlab-cohorts__header {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-  .mlab-cohort-empty {
-    padding: 3rem 1.25rem;
-  }
+.do-cohort-card__foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
 }

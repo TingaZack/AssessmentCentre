@@ -1,18 +1,19 @@
 // src/components/admin/LearnerProfileView/LearnerProfileView.tsx
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
     User, Mail, Phone, FileText, Edit3, Save, X,
     Fingerprint, GraduationCap, AlertCircle, Loader2,
     BookOpen, Calendar, CheckCircle, Users,
-    ExternalLink, History, Code, TrendingUp, ChevronDown, ChevronUp, Plus, Clock, Award
+    ExternalLink, History, Code, TrendingUp, ChevronDown, ChevronUp, Plus, Clock, Award, ArrowLeft
 } from 'lucide-react';
 import type { DashboardLearner } from '../../../types';
+import '../../../components/views/DashboardOverview/DashboardOverview.css';
 import './LearnerProfileView.css';
 import { useStore } from '../../../store/useStore';
-import { PageHeader, type HeaderTheme } from '../../common/PageHeader/PageHeader';
 import { Sidebar } from '../../dashboard/Sidebar/Sidebar';
+import { NotificationBell } from '../../common/NotificationBell/NotificationBell';
 
 /* ─── SKILL PROGRESSION TYPES ──────────────────────────────────────────────── */
 
@@ -33,6 +34,8 @@ export interface SkillItemWithTimeline {
     currentLevel: CompetencyLevel;
     history?: SkillHistoryLog[];
 }
+
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
 
 const LEVEL_WEIGHTS: Record<CompetencyLevel, number> = {
     Novice: 25,
@@ -58,18 +61,12 @@ export const LearnerProfileView: React.FC = () => {
     const [newSkillCurrent, setNewSkillCurrent] = useState<CompetencyLevel>('Novice');
     const [showAddSkillForm, setShowAddSkillForm] = useState(false);
 
-    const headerTheme = useMemo((): HeaderTheme => {
-        if (!user?.role) return 'default';
-        if (user.role === 'learner') return 'student';
-        return user.role as HeaderTheme;
-    }, [user?.role]);
-
     useEffect(() => {
         if (learners.length === 0) fetchLearners();
         if (cohorts.length === 0) fetchCohorts();
     }, [learners.length, cohorts.length, fetchLearners, fetchCohorts]);
 
-    const learnerEnrollments = useMemo(() => {
+    const learnerEnrollments = React.useMemo(() => {
         if (!learnerId) return [];
         return learners.filter(l => l.learnerId === learnerId || l.id === learnerId);
     }, [learners, learnerId]);
@@ -181,9 +178,15 @@ export const LearnerProfileView: React.FC = () => {
         return (
             <div className="admin-layout lpv-full-screen">
                 <Sidebar currentNav="directory" onLogout={() => { }} />
-                <main className="main-wrapper lpv-centered">
-                    <Loader2 size={40} className="lpv-spin" />
-                    <p className="lpv-loading-label">Loading 360° Profile…</p>
+                <main className="main-wrapper lpv-centered" style={{ background: 'var(--do-canvas)' }}>
+                    <div className="do-panel" style={{ maxWidth: 400, width: '100%', borderTop: '3px solid var(--do-ink)' }}>
+                        <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, padding: '2rem' }}>
+                            <div className="do-card__icon"><Loader2 size={22} className="spin" /></div>
+                            <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.88rem', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--do-ink)' }}>
+                                Loading 360° Profile…
+                            </span>
+                        </div>
+                    </div>
                 </main>
             </div>
         );
@@ -194,19 +197,23 @@ export const LearnerProfileView: React.FC = () => {
         return (
             <div className="admin-layout lpv-full-screen">
                 <Sidebar currentNav="directory" onLogout={() => { }} />
-                <main className="main-wrapper">
-                    <PageHeader
-                        theme={headerTheme} variant="compact"
-                        title="Profile Not Found"
-                        onBack={() => navigate('/admin', { state: { activeTab: 'directory' } })}
-                        backLabel="Back to Directory"
-                    />
-                    <div className="lpv-not-found">
-                        <AlertCircle size={40} className="lpv-not-found__icon" />
-                        <p className="lpv-not-found__title">Learner Not Found</p>
-                        <p className="lpv-not-found__desc">
-                            The requested learner profile does not exist or has been deleted.
-                        </p>
+                <main className="main-wrapper" style={{ background: 'var(--do-canvas)', overflowY: 'auto' }}>
+                    <div className="do-page do-reg-page">
+                        <header className="do-hero" style={{ paddingBottom: '1.75rem', marginBottom: '1.25rem' }}>
+                            <div className="do-hero__left">
+                                <div className="do-hero__icon"><AlertCircle size={28} /></div>
+                                <div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
+                                        <button type="button" className="do-hero__back" onClick={() => navigate('/admin', { state: { activeTab: 'directory' } })}>
+                                            <ArrowLeft size={13} /> Back to Directory
+                                        </button>
+                                        <span className="do-hero__eyebrow" style={{ margin: 0 }}>Learner Directory</span>
+                                    </div>
+                                    <h1 className="do-hero__title">Profile Not Found</h1>
+                                    <p className="do-hero__sub">The requested learner profile does not exist or has been deleted.</p>
+                                </div>
+                            </div>
+                        </header>
                     </div>
                 </main>
             </div>
@@ -214,56 +221,85 @@ export const LearnerProfileView: React.FC = () => {
     }
 
     const isVerified = profile.authStatus === 'active';
+    const distinctClassesCount = new Set(learnerEnrollments.map(e => e.cohortId)).size;
 
     return (
         <div className="admin-layout lpv-full-screen">
             <Sidebar currentNav="directory" onLogout={() => { }} />
 
-            <main className="main-wrapper" style={{ display: 'flex', flexDirection: 'column', width: "100%" }}>
+            <main className="main-wrapper" style={{ display: 'flex', flexDirection: 'column', width: '100%', background: 'var(--do-canvas)', overflowY: 'auto' }}>
+                <div className="do-page do-reg-page">
 
-                <PageHeader
-                    theme={headerTheme}
-                    variant="hero"
-                    eyebrow="Student Record"
-                    title={profile.fullName}
-                    description={`ID: ${profile.idNumber}`}
-                    icon={<User size={24} />}
-                    onBack={() => navigate('/admin', { state: { activeTab: 'directory' } })}
-                    backLabel="Back to Master Directory"
-                    status={{
-                        label: isVerified ? 'Active User' : 'Pending Invite',
-                        variant: isVerified ? 'active' : 'draft',
-                    }}
-                    actions={
-                        <PageHeader.Btn variant="outline" icon={<Edit3 size={14} />} onClick={() => setIsEditing(true)}>
-                            Edit Identity
-                        </PageHeader.Btn>
-                    }
-                />
+                    {/* ── LAYER 1 · HERO (Compact, no floating card overlap) ── */}
+                    <header className="do-hero" style={{ paddingBottom: '1.75rem', marginBottom: '1.25rem' }}>
+                        <div className="do-hero__left">
+                            <div className="do-hero__icon"><User size={28} /></div>
+                            <div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
+                                    <button
+                                        type="button"
+                                        className="do-hero__back"
+                                        onClick={() => navigate('/admin', { state: { activeTab: 'directory' } })}
+                                    >
+                                        <ArrowLeft size={13} /> Back to Master Directory
+                                    </button>
+                                    <span className="do-hero__eyebrow" style={{ margin: 0 }}>Student 360° Record</span>
+                                </div>
+                                <h1 className="do-hero__title">{profile.fullName}</h1>
+                                <p className="do-hero__sub">
+                                    ID: {profile.idNumber} · {profile.email}
+                                </p>
+                            </div>
+                        </div>
 
-                <div className="admin-content lpv-scroll-area">
-                    <div className="lpv-wrapper">
-                        <div className="lpv-layout">
+                        <div className="do-hero__right">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                <span className={`do-pill ${isVerified ? 'is-ok' : 'is-warn'}`}>
+                                    <CheckCircle size={12} /> {isVerified ? 'Active User' : 'Pending Invite'}
+                                </span>
+                                <NotificationBell />
+                            </div>
 
-                            {/* ══ MAIN STACK ══ */}
-                            <div className="lpv-main-stack">
+                            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                                {isEditing ? (
+                                    <>
+                                        <button type="button" className="do-btn do-btn--hero-ghost" onClick={() => setIsEditing(false)}>
+                                            <X size={13} /> Cancel
+                                        </button>
+                                        <button type="button" className="do-btn do-btn--accent" onClick={handleSave} disabled={saving}>
+                                            {saving ? <><Loader2 size={13} className="spin" /> Saving…</> : <><Save size={13} /> Save Identity</>}
+                                        </button>
+                                    </>
+                                ) : (
+                                    <button type="button" className="do-btn do-btn--accent" onClick={() => setIsEditing(true)}>
+                                        <Edit3 size={13} /> Edit Identity
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </header>
 
-                                {/* ── Identity & Contact ── */}
-                                <section className="lpv-panel">
-                                    <div className="lpv-panel__header">
-                                        <h3 className="lpv-panel__title">
-                                            <User size={15} /> Identity &amp; Contact
-                                        </h3>
-                                        {!isEditing && (
-                                            <button className="lpv-edit-trigger" onClick={() => setIsEditing(true)}>
-                                                <Edit3 size={12} /> Edit
-                                            </button>
-                                        )}
-                                    </div>
+                    {/* ── LAYER 2 · TWO-COLUMN WORKSPACE ── */}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.25rem', alignItems: 'flex-start' }}>
 
+                        {/* ══ MAIN STACK ══ */}
+                        <div style={{ flex: '1 1 60%', minWidth: 340, display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+
+                            {/* ── Identity & Contact ── */}
+                            <section className="do-panel">
+                                <div className="do-panel__head">
+                                    <h3><User size={15} /> Identity & Contact</h3>
+                                    {!isEditing && (
+                                        <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => setIsEditing(true)}>
+                                            <Edit3 size={11} /> Edit
+                                        </button>
+                                    )}
+                                </div>
+
+                                <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
                                     {/* Avatar + name banner */}
-                                    <div className="lpv-identity-banner">
-                                        <div className="lpv-avatar">
+                                    <div className="lpv-identity-banner" style={{ margin: 0, borderRadius: 0, border: '1px solid var(--do-line)', background: 'var(--do-canvas)' }}>
+                                        <div className="lpv-avatar" style={{ borderRadius: 0, border: '2px solid var(--do-ink)' }}>
                                             {(profile as any).profilePhotoUrl ? (
                                                 <img
                                                     src={(profile as any).profilePhotoUrl}
@@ -271,19 +307,19 @@ export const LearnerProfileView: React.FC = () => {
                                                     className="lpv-avatar__img"
                                                 />
                                             ) : (
-                                                <User size={34} className="lpv-avatar__placeholder" />
+                                                <User size={32} className="lpv-avatar__placeholder" />
                                             )}
                                         </div>
                                         <div className="lpv-identity-banner__info">
-                                            <p className="lpv-identity-banner__name">
+                                            <p className="lpv-identity-banner__name" style={{ fontFamily: 'var(--font-heading)', color: 'var(--do-ink)', textTransform: 'uppercase' }}>
                                                 {formData.fullName || profile.fullName}
                                             </p>
-                                            <p className="lpv-identity-banner__email">{profile.email}</p>
+                                            <p className="lpv-identity-banner__email" style={{ color: 'var(--do-muted)' }}>{profile.email}</p>
                                         </div>
-                                        <div className={`lpv-status-chip lpv-status-chip--${isVerified ? 'active' : 'pending'}`}>
+                                        <span className={`do-status ${isVerified ? 'do-t-ok' : 'do-t-warn'}`}>
                                             <CheckCircle size={11} />
                                             {isVerified ? 'Verified' : 'Pending'}
-                                        </div>
+                                        </span>
                                     </div>
 
                                     {/* Editable fields */}
@@ -292,166 +328,172 @@ export const LearnerProfileView: React.FC = () => {
                                         <EditField label="National ID / Passport" value={formData.idNumber} icon={<Fingerprint size={12} />} isEditing={isEditing} onChange={v => update('idNumber', v)} />
                                         <EditField label="Contact Number" value={formData.phone} icon={<Phone size={12} />} isEditing={isEditing} onChange={v => update('phone', v)} />
                                         <EditField label="Email Address" value={formData.email} icon={<Mail size={12} />} isEditing={isEditing} onChange={v => update('email', v)} />
-                                    </div>
-
-                                    <div className="lpv-divider" />
-
-                                    <div className="lpv-grid-2">
                                         <EditField label="Date of Birth" value={formData.dateOfBirth} icon={<Calendar size={12} />} isEditing={isEditing} onChange={v => update('dateOfBirth', v)} type="date" />
                                     </div>
 
                                     {isEditing && (
-                                        <div className="lpv-edit-actions">
-                                            <button className="lpv-btn lpv-btn--ghost" onClick={() => setIsEditing(false)}>
+                                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 8, borderTop: '1px solid var(--do-line-soft)' }}>
+                                            <button type="button" className="do-btn do-btn--outline" onClick={() => setIsEditing(false)}>
                                                 <X size={13} /> Cancel
                                             </button>
-                                            <button className="lpv-btn lpv-btn--primary" onClick={handleSave} disabled={saving}>
+                                            <button type="button" className="do-btn do-btn--accent" onClick={handleSave} disabled={saving}>
                                                 {saving
-                                                    ? <><Loader2 size={13} className="lpv-spin" /> Saving…</>
+                                                    ? <><Loader2 size={13} className="spin" /> Saving…</>
                                                     : <><Save size={13} /> Save Identity</>
                                                 }
                                             </button>
                                         </div>
                                     )}
-                                </section>
+                                </div>
+                            </section>
 
-                                {/* ── Technical Skills & Progression Timeline ── */}
-                                <section className="lpv-panel">
-                                    <div className="lpv-panel__header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                        <h3 className="lpv-panel__title">
-                                            <Code size={15} /> Technical Competencies &amp; Growth Timeline
-                                        </h3>
-                                        {isEditing && (
-                                            <button
-                                                className="lpv-btn lpv-btn--primary"
-                                                style={{ padding: '4px 10px', fontSize: '0.75rem', height: 'auto' }}
-                                                onClick={() => setShowAddSkillForm(true)}
-                                            >
-                                                <Plus size={12} /> Add Skill
-                                            </button>
-                                        )}
-                                    </div>
+                            {/* ── Technical Skills & Progression Timeline ── */}
+                            <section className="do-panel" style={{ borderTopColor: 'var(--do-accent-deep)' }}>
+                                <div className="do-panel__head">
+                                    <h3><Code size={15} /> Technical Competencies & Growth Timeline</h3>
+                                    {isEditing ? (
+                                        <button
+                                            type="button"
+                                            className="do-btn do-btn--ink do-btn--xs"
+                                            onClick={() => setShowAddSkillForm(true)}
+                                        >
+                                            <Plus size={12} /> Add Skill
+                                        </button>
+                                    ) : (
+                                        <span className="do-chip">{(formData.skills || []).length} Skill{(formData.skills || []).length !== 1 ? 's' : ''}</span>
+                                    )}
+                                </div>
 
-                                    {/* Modal / Form to Add Skill */}
+                                <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                                    {/* Form to Add Skill */}
                                     {showAddSkillForm && (
-                                        <div style={{ background: '#f8fafc', padding: '12px', border: '1px solid #cbd5e1', marginBottom: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                                            <div style={{ fontWeight: 700, fontSize: '0.8rem', color: 'var(--mlab-blue)' }}>Add New Skill Baseline</div>
+                                        <div style={{ background: 'var(--do-canvas)', padding: '1rem', border: '1px solid var(--do-line)', borderLeft: '3px solid var(--do-ink)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                            <div style={{ fontFamily: 'var(--font-heading)', fontWeight: 700, fontSize: '0.72rem', letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--do-ink)' }}>
+                                                Add New Skill Baseline
+                                            </div>
                                             <input
                                                 type="text"
+                                                className="do-field"
+                                                style={{ width: '100%', height: 36 }}
                                                 placeholder="Skill Name (e.g. Node.js, Python, Figma)"
                                                 value={newSkillName}
                                                 onChange={e => setNewSkillName(e.target.value)}
-                                                style={{ padding: '6px 8px', border: '1px solid #cbd5e1', fontSize: '0.8rem' }}
                                             />
-                                            <div style={{ display: 'flex', gap: '12px' }}>
-                                                <div style={{ flex: 1 }}>
-                                                    <label style={{ fontSize: '0.7rem', fontWeight: 600, color: '#64748b', display: 'block' }}>Initial Level (Onboard)</label>
-                                                    <select value={newSkillInitial} onChange={e => setNewSkillInitial(e.target.value as CompetencyLevel)} style={{ width: '100%', padding: '6px', fontSize: '0.8rem', border: '1px solid #cbd5e1' }}>
+                                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                                                <div className="do-modal__field">
+                                                    <label>Initial Level (Onboard)</label>
+                                                    <select value={newSkillInitial} onChange={e => setNewSkillInitial(e.target.value as CompetencyLevel)}>
                                                         {LEVEL_ORDER.map(l => <option key={l} value={l}>{l}</option>)}
                                                     </select>
                                                 </div>
-                                                <div style={{ flex: 1 }}>
-                                                    <label style={{ fontSize: '0.7rem', fontWeight: 600, color: '#64748b', display: 'block' }}>Current Level</label>
-                                                    <select value={newSkillCurrent} onChange={e => setNewSkillCurrent(e.target.value as CompetencyLevel)} style={{ width: '100%', padding: '6px', fontSize: '0.8rem', border: '1px solid #cbd5e1' }}>
+                                                <div className="do-modal__field">
+                                                    <label>Current Level</label>
+                                                    <select value={newSkillCurrent} onChange={e => setNewSkillCurrent(e.target.value as CompetencyLevel)}>
                                                         {LEVEL_ORDER.map(l => <option key={l} value={l}>{l}</option>)}
                                                     </select>
                                                 </div>
                                             </div>
-                                            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '4px' }}>
-                                                <button onClick={() => setShowAddSkillForm(false)} style={{ padding: '4px 10px', fontSize: '0.75rem', background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}>Cancel</button>
-                                                <button onClick={handleAddSkill} style={{ padding: '4px 12px', fontSize: '0.75rem', background: 'var(--mlab-blue)', color: 'white', border: 'none', cursor: 'pointer', fontWeight: 700 }}>Add Skill</button>
+                                            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                                                <button type="button" className="do-btn do-btn--outline do-btn--xs" onClick={() => setShowAddSkillForm(false)}>Cancel</button>
+                                                <button type="button" className="do-btn do-btn--accent do-btn--xs" onClick={handleAddSkill}>Add Skill</button>
                                             </div>
                                         </div>
                                     )}
 
                                     {/* Skills List with Growth Trackers */}
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', padding: '0.5rem 0' }}>
-                                        {(formData.skills || []).length === 0 ? (
-                                            <div style={{ color: '#94a3b8', fontStyle: 'italic', fontSize: '0.85rem' }}>
-                                                No technical skills or timeline markers logged for this student.
-                                            </div>
-                                        ) : (
-                                            (formData.skills || []).map(skill => {
+                                    {(formData.skills || []).length === 0 ? (
+                                        <div className="do-empty" style={{ minHeight: 80 }}>
+                                            No technical skills or timeline markers logged for this student.
+                                        </div>
+                                    ) : (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                                            {(formData.skills || []).map(skill => {
                                                 const initialWeight = LEVEL_WEIGHTS[skill.initialLevel] || 25;
                                                 const currentWeight = LEVEL_WEIGHTS[skill.currentLevel] || 25;
                                                 const growth = currentWeight - initialWeight;
                                                 const isExpanded = expandedSkillId === skill.id;
 
                                                 return (
-                                                    <div key={skill.id} style={{ background: '#ffffff', border: '1px solid #cbd5e1', padding: '1rem', borderRadius: '0', transition: 'all 0.2s' }}>
-
-                                                        {/* Skill Card Header */}
-                                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '8px' }}>
+                                                    <div
+                                                        key={skill.id}
+                                                        style={{
+                                                            background: 'var(--do-surface)',
+                                                            border: '1px solid var(--do-line)',
+                                                            borderLeft: `3px solid ${growth > 0 ? 'var(--do-accent-deep)' : 'var(--do-ink)'}`,
+                                                            padding: '0.9rem 1rem'
+                                                        }}
+                                                    >
+                                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, marginBottom: 8 }}>
                                                             <div>
-                                                                <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 700, color: 'var(--mlab-midnight)' }}>
+                                                                <strong style={{ fontSize: '0.9rem', color: 'var(--do-ink)', display: 'block' }}>
                                                                     {skill.name}
-                                                                </h4>
-                                                                <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>
+                                                                </strong>
+                                                                <span style={{ fontSize: '0.72rem', color: 'var(--do-muted)', fontWeight: 600 }}>
                                                                     {skill.category || 'Technical Skill'}
                                                                 </span>
                                                             </div>
 
-                                                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                                {/* Growth Badge */}
+                                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                                                                 {growth > 0 ? (
-                                                                    <span style={{ background: '#dcfce7', color: '#166534', border: '1px solid #bbf7d0', fontSize: '0.68rem', fontWeight: 800, padding: '2px 8px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                                                        <TrendingUp size={12} /> +{growth}% Growth
+                                                                    <span className="do-status do-t-ok">
+                                                                        <TrendingUp size={11} /> +{growth}% Growth
                                                                     </span>
                                                                 ) : (
-                                                                    <span style={{ background: '#f1f5f9', color: '#475569', fontSize: '0.68rem', fontWeight: 700, padding: '2px 8px' }}>
+                                                                    <span className="do-status do-t-neutral">
                                                                         Baseline Maintained
                                                                     </span>
                                                                 )}
 
-                                                                {/* Expand Timeline Toggle */}
                                                                 <button
+                                                                    type="button"
+                                                                    className="do-btn do-btn--outline do-btn--xs"
+                                                                    style={{ padding: '0 6px' }}
                                                                     onClick={() => setExpandedSkillId(isExpanded ? null : skill.id)}
-                                                                    style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748b', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.75rem', fontWeight: 600 }}
+                                                                    title="Toggle Milestone History"
                                                                 >
-                                                                    {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                                                                    {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                                                                 </button>
                                                             </div>
                                                         </div>
 
                                                         {/* Dual Layer Progress Bar */}
-                                                        <div style={{ marginTop: '10px' }}>
-                                                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
-                                                                <span>Started: <strong style={{ color: '#64748b' }}>{skill.initialLevel}</strong></span>
-                                                                <span>Current: <strong style={{ color: 'var(--mlab-blue)' }}>{skill.currentLevel}</strong></span>
+                                                        <div>
+                                                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 600, color: 'var(--do-muted)', marginBottom: 4 }}>
+                                                                <span>Started: <strong style={{ color: 'var(--do-ink)' }}>{skill.initialLevel}</strong></span>
+                                                                <span>Current: <strong style={{ color: growth > 0 ? 'var(--do-accent-deep)' : 'var(--do-ink)' }}>{skill.currentLevel}</strong></span>
                                                             </div>
 
-                                                            <div style={{ position: 'relative', width: '100%', height: '10px', background: '#e2e8f0', overflow: 'hidden' }}>
-                                                                {/* Layer 1: Baseline Initial Level (Muted) */}
+                                                            <div style={{ position: 'relative', width: '100%', height: 8, background: 'var(--do-canvas)', border: '1px solid var(--do-line-soft)', overflow: 'hidden' }}>
                                                                 <div
                                                                     style={{
                                                                         position: 'absolute', top: 0, left: 0, bottom: 0,
                                                                         width: `${initialWeight}%`,
                                                                         background: '#94a3b8',
-                                                                        opacity: 0.6
+                                                                        opacity: 0.55
                                                                     }}
                                                                     title={`Started at ${skill.initialLevel}`}
                                                                 />
-                                                                {/* Layer 2: Current Level Overlay (Vibrant Growth) */}
                                                                 <div
                                                                     style={{
                                                                         position: 'absolute', top: 0, left: 0, bottom: 0,
                                                                         width: `${currentWeight}%`,
-                                                                        background: growth > 0 ? 'var(--mlab-green)' : 'var(--mlab-blue)',
-                                                                        transition: 'width 0.6s ease'
+                                                                        background: growth > 0 ? 'var(--do-accent)' : 'var(--do-ink)',
+                                                                        transition: 'width 0.4s ease'
                                                                     }}
                                                                     title={`Current level: ${skill.currentLevel}`}
                                                                 />
                                                             </div>
                                                         </div>
 
-                                                        {/* Quick Level Update Dropdown (Only in Edit Mode) */}
+                                                        {/* Quick Level Update Dropdown (Edit Mode) */}
                                                         {isEditing && (
-                                                            <div style={{ marginTop: '10px', paddingTop: '8px', borderTop: '1px dashed #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                                                <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#475569' }}>Promote Skill Competency:</span>
+                                                            <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px dashed var(--do-line)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                                                <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--do-muted)' }}>Promote Skill Competency:</span>
                                                                 <select
+                                                                    className="do-field"
+                                                                    style={{ height: 30, fontSize: '0.75rem', fontWeight: 700 }}
                                                                     value={skill.currentLevel}
                                                                     onChange={e => handleUpdateSkillCurrentLevel(skill.id, e.target.value as CompetencyLevel)}
-                                                                    style={{ padding: '2px 8px', fontSize: '0.75rem', border: '1px solid #cbd5e1', fontWeight: 700, color: 'var(--mlab-blue)' }}
                                                                 >
                                                                     {LEVEL_ORDER.map((lvl, indx) => <option key={indx} value={lvl}>{lvl}</option>)}
                                                                 </select>
@@ -460,24 +502,24 @@ export const LearnerProfileView: React.FC = () => {
 
                                                         {/* EXPANDABLE TIMELINE DRAWER */}
                                                         {isExpanded && (
-                                                            <div className="animate-fade-in" style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid #e2e8f0', background: '#fafbfc', padding: '10px' }}>
-                                                                <div style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--mlab-midnight)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                                                    <Clock size={12} color="var(--mlab-blue)" /> Historical Milestone Logs
+                                                            <div style={{ marginTop: 10, padding: 10, borderTop: '1px solid var(--do-line)', background: 'var(--do-canvas)' }}>
+                                                                <div style={{ fontFamily: 'var(--font-heading)', fontSize: '0.66rem', fontWeight: 700, color: 'var(--do-ink)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8, display: 'flex', alignItems: 'center', gap: 5 }}>
+                                                                    <Clock size={11} color="var(--do-accent-deep)" /> Historical Milestone Logs
                                                                 </div>
 
                                                                 {(skill.history || []).length === 0 ? (
-                                                                    <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>No historical milestone updates recorded yet.</div>
+                                                                    <div style={{ fontSize: '0.75rem', color: 'var(--do-muted)' }}>No historical milestone updates recorded yet.</div>
                                                                 ) : (
-                                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                                                                         {skill.history?.map((log, lIdx) => (
-                                                                            <div key={lIdx} style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '0.78rem', color: '#334155', background: 'white', padding: '6px 10px', border: '1px solid #e2e8f0' }}>
-                                                                                <Award size={14} color="var(--mlab-blue)" style={{ flexShrink: 0, marginTop: '2px' }} />
+                                                                            <div key={lIdx} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: '0.78rem', color: 'var(--do-ink)', background: 'var(--do-surface)', padding: '6px 10px', border: '1px solid var(--do-line)' }}>
+                                                                                <Award size={13} color="var(--do-accent-deep)" style={{ flexShrink: 0, marginTop: 2 }} />
                                                                                 <div style={{ flex: 1 }}>
                                                                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                                                                        <strong style={{ color: 'var(--mlab-midnight)' }}>{log.level}</strong>
-                                                                                        <span style={{ fontSize: '0.68rem', color: '#64748b' }}>{new Date(log.updatedAt).toLocaleDateString()}</span>
+                                                                                        <strong>{log.level}</strong>
+                                                                                        <span style={{ fontSize: '0.68rem', color: 'var(--do-muted)' }}>{new Date(log.updatedAt).toLocaleDateString()}</span>
                                                                                     </div>
-                                                                                    {log.note && <div style={{ fontSize: '0.72rem', color: '#475569', marginTop: '2px' }}>{log.note}</div>}
+                                                                                    {log.note && <div style={{ fontSize: '0.72rem', color: 'var(--do-muted)', marginTop: 2 }}>{log.note}</div>}
                                                                                 </div>
                                                                             </div>
                                                                         ))}
@@ -487,18 +529,19 @@ export const LearnerProfileView: React.FC = () => {
                                                         )}
                                                     </div>
                                                 );
-                                            })
-                                        )}
-                                    </div>
-                                </section>
+                                            })}
+                                        </div>
+                                    )}
+                                </div>
+                            </section>
 
-                                {/* ── QCTO Demographics ── */}
-                                <section className="lpv-panel">
-                                    <div className="lpv-panel__header">
-                                        <h3 className="lpv-panel__title">
-                                            <BookOpen size={15} /> QCTO Demographics
-                                        </h3>
-                                    </div>
+                            {/* ── QCTO Demographics ── */}
+                            <section className="do-panel">
+                                <div className="do-panel__head">
+                                    <h3><BookOpen size={15} /> QCTO Demographics</h3>
+                                    <span className="do-chip">NLRD Fields</span>
+                                </div>
+                                <div className="do-panel__body">
                                     <div className="lpv-grid-3">
                                         <ROField label="Equity" value={getDemo('equity', 'equityCode')} />
                                         <ROField label="Gender" value={getDemo('gender', 'genderCode')} />
@@ -508,88 +551,109 @@ export const LearnerProfileView: React.FC = () => {
                                         <ROField label="Province" value={getDemo('province', 'provinceCode')} />
                                         <ROField label="Employment Status" value={getDemo('employmentStatus', 'employmentStatus')} />
                                     </div>
-                                </section>
-                            </div>
+                                </div>
+                            </section>
+                        </div>
 
-                            {/* ══ ASIDE ══ */}
-                            <aside className="lpv-aside">
+                        {/* ══ ASIDE ══ */}
+                        <aside style={{ flex: '1 1 32%', minWidth: 300, display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
 
-                                {/* Academic history overview */}
-                                <div className="lpv-overview-card">
-                                    <div className="lpv-overview-card__eyebrow">
+                            {/* Academic history overview */}
+                            <div
+                                className="do-panel"
+                                style={{
+                                    background: 'var(--do-ink)',
+                                    borderTop: '3px solid var(--do-accent)',
+                                    color: 'var(--do-surface)'
+                                }}
+                            >
+                                <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                    <div style={{ fontFamily: 'var(--font-heading)', fontSize: '0.66rem', textTransform: 'uppercase', letterSpacing: '0.12em', color: 'var(--do-accent)', display: 'flex', alignItems: 'center', gap: 6 }}>
                                         <History size={12} /> Academic History Overview
                                     </div>
-                                    <p className="lpv-overview-card__count">
-                                        {learnerEnrollments.length} Total{' '}
-                                        {learnerEnrollments.length === 1 ? 'Enrollment' : 'Enrollments'}
+                                    <p style={{ margin: 0, fontSize: '1.25rem', fontWeight: 700, fontFamily: 'var(--font-heading)', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                                        {learnerEnrollments.length} Total {learnerEnrollments.length === 1 ? 'Enrollment' : 'Enrollments'}
                                     </p>
-                                    <span className="lpv-overview-card__sub">
-                                        Across{' '}
-                                        {new Set(learnerEnrollments.map(e => e.cohortId)).size} distinct{' '}
-                                        {new Set(learnerEnrollments.map(e => e.cohortId)).size === 1 ? 'class' : 'classes'}
+                                    <span style={{ fontSize: '0.76rem', color: 'rgba(255,255,255,0.72)' }}>
+                                        Across {distinctClassesCount} distinct {distinctClassesCount === 1 ? 'class' : 'classes'}
                                     </span>
                                 </div>
+                            </div>
 
-                                {/* Compliance vault */}
-                                <div className="lpv-card">
-                                    <h4 className="lpv-card__title">
-                                        <FileText size={14} /> Compliance Vault
-                                    </h4>
-                                    <div className="lpv-vault-links">
-                                        <DocVaultLink label="ID Document" url={(profile as any)?.documents?.idUrl || null} />
-                                        <DocVaultLink label="Highest Qualification" url={(profile as any)?.documents?.qualUrl || null} />
-                                        <DocVaultLink label="Comprehensive CV" url={(profile as any)?.documents?.cvUrl || null} />
-                                    </div>
+                            {/* Compliance vault */}
+                            <div className="do-panel">
+                                <div className="do-panel__head">
+                                    <h3><FileText size={15} /> Compliance Vault</h3>
+                                    <span className="do-chip">3 Docs</span>
                                 </div>
+                                <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                    <DocVaultLink label="ID Document" url={(profile as any)?.documents?.idUrl || null} />
+                                    <DocVaultLink label="Highest Qualification" url={(profile as any)?.documents?.qualUrl || null} />
+                                    <DocVaultLink label="Comprehensive CV" url={(profile as any)?.documents?.cvUrl || null} />
+                                </div>
+                            </div>
 
-                                {/* Course enrollments */}
-                                <div className="lpv-card">
-                                    <h4 className="lpv-card__title">
-                                        <GraduationCap size={14} /> Course Enrollments
-                                    </h4>
-                                    <div className="lpv-enrollments">
-                                        {learnerEnrollments.map((enrollment, idx) => {
-                                            const cohortObj = cohorts.find(c => c.id === enrollment.cohortId);
-                                            const cohortName = cohortObj
-                                                ? cohortObj.name
-                                                : enrollment.cohortId === 'Unassigned'
-                                                    ? 'Unassigned'
-                                                    : 'Unknown Class';
+                            {/* Course enrollments */}
+                            <div className="do-panel">
+                                <div className="do-panel__head">
+                                    <h3><GraduationCap size={15} /> Course Enrollments</h3>
+                                    <span className="do-chip">{learnerEnrollments.length}</span>
+                                </div>
+                                <div className="do-panel__body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                    {learnerEnrollments.map((enrollment, idx) => {
+                                        const cohortObj = cohorts.find(c => c.id === enrollment.cohortId);
+                                        const cohortName = cohortObj
+                                            ? cohortObj.name
+                                            : enrollment.cohortId === 'Unassigned'
+                                                ? 'Unassigned'
+                                                : 'Unknown Class';
 
-                                            const isCompleted = enrollment.status === 'completed';
-                                            const isDropped = enrollment.status === 'dropped';
-                                            const statusKey = isCompleted ? 'completed' : isDropped ? 'dropped' : 'active';
+                                        const isCompleted = enrollment.status === 'completed';
+                                        const isDropped = enrollment.status === 'dropped';
+                                        const tone: Tone = isCompleted ? 'ok' : isDropped ? 'crit' : 'info';
 
-                                            return (
-                                                <div
-                                                    key={enrollment.enrollmentId || idx}
-                                                    className={`lpv-enrollment-card lpv-enrollment-card--${statusKey}`}
-                                                >
-                                                    <p className="lpv-enrollment-card__qual">
-                                                        {enrollment.qualification?.name || 'Unknown Qualification'}
-                                                    </p>
-                                                    <div className="lpv-enrollment-card__meta">
-                                                        <span><Users size={11} /> {cohortName}</span>
-                                                        <span><Calendar size={11} /> {enrollment.trainingStartDate}</span>
-                                                    </div>
-                                                    <div className="lpv-enrollment-card__footer">
-                                                        <span className={`lpv-status-pill lpv-status-pill--${statusKey}`}>
-                                                            {isCompleted ? 'Completed' : isDropped ? 'Dropped' : 'In Progress'}
+                                        return (
+                                            <div
+                                                key={enrollment.enrollmentId || idx}
+                                                className="do-modal__subject"
+                                                style={{
+                                                    borderLeftColor: isCompleted ? 'var(--do-accent-deep)' : isDropped ? '#dc2626' : 'var(--do-ink)',
+                                                    gap: 6
+                                                }}
+                                            >
+                                                <strong style={{ fontSize: '0.84rem' }}>
+                                                    {enrollment.qualification?.name || 'Unknown Qualification'}
+                                                </strong>
+
+                                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: '0.73rem', color: 'var(--do-muted)' }}>
+                                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                        <Users size={11} /> {cohortName}
+                                                    </span>
+                                                    {enrollment.trainingStartDate && (
+                                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                                            <Calendar size={11} /> {enrollment.trainingStartDate}
                                                         </span>
-                                                        <button
-                                                            className="lpv-sor-link"
-                                                            onClick={() => navigate(`/sor/${enrollment.enrollmentId}`)}
-                                                        >
-                                                            View SOR <ExternalLink size={11} />
-                                                        </button>
-                                                    </div>
+                                                    )}
                                                 </div>
-                                            );
-                                        })}
-                                    </div>
+
+                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4, paddingTop: 6, borderTop: '1px solid var(--do-line-soft)' }}>
+                                                    <span className={`do-status do-t-${tone}`}>
+                                                        {isCompleted ? 'Completed' : isDropped ? 'Dropped' : 'In Progress'}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        className="do-btn do-btn--outline do-btn--xs"
+                                                        onClick={() => navigate(`/sor/${enrollment.enrollmentId}`)}
+                                                    >
+                                                        View SoR <ExternalLink size={11} />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
                                 </div>
-                            </aside>
-                        </div>
+                            </div>
+                        </aside>
                     </div>
                 </div>
             </main>
@@ -602,11 +666,11 @@ export const LearnerProfileView: React.FC = () => {
 const ROField = ({
     label, value, icon,
 }: { label: string; value?: string; icon?: React.ReactNode }) => (
-    <div className="lpv-field">
-        <span className="lpv-field__label">{icon && icon}{label}</span>
-        <span className={`lpv-field__value ${!value || value === 'N/A' ? 'lpv-field__value--empty' : ''}`}>
+    <div className="do-modal__subject">
+        <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>{icon}{label}</span>
+        <strong style={{ color: value && value !== 'N/A' ? 'var(--do-ink)' : 'var(--do-muted)', fontWeight: value && value !== 'N/A' ? 700 : 500 }}>
             {value || '—'}
-        </span>
+        </strong>
     </div>
 );
 
@@ -615,37 +679,46 @@ const EditField = ({
 }: {
     label: string; value?: string; isEditing: boolean;
     onChange: (val: string) => void; icon?: React.ReactNode; type?: string;
-}) => (
-    <div className="lpv-field">
-        <span className="lpv-field__label">{icon && icon}{label}</span>
-        {isEditing ? (
+}) => {
+    if (!isEditing) {
+        return <ROField label={label} value={value} icon={icon} />;
+    }
+    return (
+        <div className="do-modal__field">
+            <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>{icon}{label}</label>
             <input
                 type={type}
-                className="lpv-input"
+                className="do-field"
+                style={{ width: '100%', height: 36 }}
                 value={value || ''}
                 onChange={e => onChange(e.target.value)}
             />
-        ) : (
-            <span className={`lpv-field__value ${!value ? 'lpv-field__value--empty' : ''}`}>
-                {value || '—'}
-            </span>
-        )}
-    </div>
-);
+        </div>
+    );
+};
 
 const DocVaultLink = ({ label, url }: { label: string; url?: string | null }) => (
     <a
         href={url || '#'}
         target={url ? '_blank' : '_self'}
         rel="noopener noreferrer"
-        className="lpv-doc-link-wrap"
+        className="do-modal__subject"
+        style={{
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            textDecoration: 'none',
+            borderLeftColor: url ? 'var(--do-accent-deep)' : '#dc2626',
+            background: url ? 'var(--do-canvas)' : '#fef2f2',
+            pointerEvents: url ? 'auto' : 'none'
+        }}
     >
-        <div className={`lpv-doc-link ${url ? 'lpv-doc-link--available' : 'lpv-doc-link--missing'}`}>
-            <span className="lpv-doc-link__name"><FileText size={13} /> {label}</span>
-            {url
-                ? <ExternalLink size={12} className="lpv-doc-link__icon" />
-                : <AlertCircle size={12} className="lpv-doc-link__icon" />
-            }
-        </div>
+        <strong style={{ fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: 6, color: url ? 'var(--do-ink)' : '#b91c1c' }}>
+            <FileText size={13} color={url ? 'var(--do-accent-deep)' : '#dc2626'} /> {label}
+        </strong>
+        {url
+            ? <ExternalLink size={12} color="var(--do-ink)" />
+            : <AlertCircle size={12} color="#dc2626" />
+        }
     </a>
 );

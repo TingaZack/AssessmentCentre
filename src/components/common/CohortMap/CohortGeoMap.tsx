@@ -71,10 +71,7 @@ export const extractGeoLevels = (learners: DashboardLearner[]) => {
 
 // ─── DYNAMIC GEOCODING HOOK ─────────────────────────────────────────────────
 
-// 1. Setup a memory cache so we don't look up the same city twice
 const geoCache = new Map<string, [number, number]>();
-
-// 2. Setup a queue to ensure we only make 1 request per second
 let isGeocoding = false;
 const geoQueue: Array<() => Promise<void>> = [];
 
@@ -86,7 +83,6 @@ const processGeoQueue = async () => {
         const task = geoQueue.shift();
         if (task) {
             await task();
-            // IMPORTANT: Wait 1.1 seconds between requests to respect Nominatim's strict usage policy
             await new Promise(resolve => setTimeout(resolve, 1100));
         }
     }
@@ -193,86 +189,117 @@ const SearchableLocationDropdown: React.FC<{
     const showUnspecified = geoLevels.hasUnspecified && search.toLowerCase().includes('not');
 
     return (
-        <div ref={ref} style={{ position: 'relative', zIndex: 1001 }}>
+        <div ref={ref} className="do-map-dropdown">
             <button
+                type="button"
+                className="do-map-dropdown__trigger"
                 onClick={() => setIsOpen(!isOpen)}
-                style={{
-                    padding: '6px 12px', border: '1px solid rgba(255,255,255,0.2)', background: 'rgba(255,255,255,0.1)',
-                    color: 'var(--mlab-white)', fontFamily: 'var(--font-heading)', fontWeight: 700,
-                    fontSize: '0.75rem', textTransform: 'uppercase', cursor: 'pointer', borderRadius: 0, outline: 'none',
-                    display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'space-between', minWidth: '240px'
-                }}
             >
-                <span style={{ display: 'flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    <MapPin size={14} />
+                <span className="do-map-dropdown__label">
+                    <MapPin size={13} />
                     {selected || 'All Locations'}
                 </span>
-                <ChevronDown size={14} style={{ flexShrink: 0 }} />
+                <ChevronDown size={13} />
             </button>
 
             {isOpen && (
-                <div style={{ position: 'absolute', top: 'calc(100% + 4px)', left: 0, right: 0, background: 'var(--mlab-white)', border: '1px solid var(--mlab-border)', boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.1)', zIndex: 1002 }}>
-                    <div style={{ padding: '8px', borderBottom: '1px solid var(--mlab-border)', display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--mlab-bg)' }}>
-                        <Search size={14} color="var(--mlab-grey)" />
+                <div className="do-map-dropdown__menu">
+                    <div className="do-map-dropdown__search">
+                        <Search size={13} />
                         <input
                             type="text"
                             autoFocus
                             placeholder="Search any location level..."
                             value={search}
                             onChange={e => setSearch(e.target.value)}
-                            style={{ width: '100%', border: 'none', outline: 'none', background: 'transparent', fontFamily: 'var(--font-body)', fontSize: '0.8rem', color: 'var(--mlab-midnight)' }}
                         />
                     </div>
 
-                    <div style={{ maxHeight: '400px', overflowY: 'auto' }}>
-                        <div onClick={() => handleSelect(null)} style={{ padding: '8px 12px', cursor: 'pointer', background: !selected ? 'var(--mlab-light-blue)' : 'var(--mlab-white)', color: 'var(--mlab-blue)', fontWeight: !selected ? 700 : 500, fontSize: '0.8rem' }} onMouseOver={(e) => e.currentTarget.style.background = !selected ? 'var(--mlab-light-blue)' : 'var(--mlab-bg)'} onMouseOut={(e) => e.currentTarget.style.background = !selected ? 'var(--mlab-light-blue)' : 'var(--mlab-white)'}>
+                    <div className="do-map-dropdown__list">
+                        <button
+                            type="button"
+                            className={`do-map-dropdown__item ${!selected ? 'is-selected' : ''}`}
+                            onClick={() => handleSelect(null)}
+                        >
                             🌍 All Locations
-                        </div>
+                        </button>
 
                         {filteredProvinces.length > 0 && (
                             <>
-                                <div style={{ padding: '4px 12px', fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase', color: '#64748b', background: '#f1f5f9', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '4px' }}>🏛️ Provinces ({filteredProvinces.length})</div>
+                                <div className="do-map-dropdown__group">🏛️ Provinces ({filteredProvinces.length})</div>
                                 {filteredProvinces.map(loc => (
-                                    <div key={loc} onClick={() => handleSelect(loc)} style={{ padding: '8px 12px', cursor: 'pointer', background: selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)', color: 'var(--mlab-blue)', fontWeight: selected === loc ? 700 : 500, fontSize: '0.8rem' }} onMouseOver={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-bg)'} onMouseOut={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)'}>{loc}</div>
+                                    <button
+                                        key={loc}
+                                        type="button"
+                                        className={`do-map-dropdown__item ${selected === loc ? 'is-selected' : ''}`}
+                                        onClick={() => handleSelect(loc)}
+                                    >
+                                        {loc}
+                                    </button>
                                 ))}
                             </>
                         )}
 
                         {filteredDistricts.length > 0 && (
                             <>
-                                <div style={{ padding: '4px 12px', fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase', color: '#64748b', background: '#f1f5f9', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '4px' }}>🏘️ Districts & Metros ({filteredDistricts.length})</div>
+                                <div className="do-map-dropdown__group">🏘️ Districts & Metros ({filteredDistricts.length})</div>
                                 {filteredDistricts.map(loc => (
-                                    <div key={loc} onClick={() => handleSelect(loc)} style={{ padding: '8px 12px', cursor: 'pointer', background: selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)', color: 'var(--mlab-blue)', fontWeight: selected === loc ? 700 : 500, fontSize: '0.8rem' }} onMouseOver={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-bg)'} onMouseOut={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)'}>{loc}</div>
+                                    <button
+                                        key={loc}
+                                        type="button"
+                                        className={`do-map-dropdown__item ${selected === loc ? 'is-selected' : ''}`}
+                                        onClick={() => handleSelect(loc)}
+                                    >
+                                        {loc}
+                                    </button>
                                 ))}
                             </>
                         )}
 
                         {filteredMunicipalities.length > 0 && (
                             <>
-                                <div style={{ padding: '4px 12px', fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase', color: '#64748b', background: '#f1f5f9', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '4px' }}>🏢 Local Municipalities ({filteredMunicipalities.length})</div>
+                                <div className="do-map-dropdown__group">🏢 Local Municipalities ({filteredMunicipalities.length})</div>
                                 {filteredMunicipalities.map(loc => (
-                                    <div key={loc} onClick={() => handleSelect(loc)} style={{ padding: '8px 12px', cursor: 'pointer', background: selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)', color: 'var(--mlab-blue)', fontWeight: selected === loc ? 700 : 500, fontSize: '0.8rem' }} onMouseOver={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-bg)'} onMouseOut={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)'}>{loc}</div>
+                                    <button
+                                        key={loc}
+                                        type="button"
+                                        className={`do-map-dropdown__item ${selected === loc ? 'is-selected' : ''}`}
+                                        onClick={() => handleSelect(loc)}
+                                    >
+                                        {loc}
+                                    </button>
                                 ))}
                             </>
                         )}
 
                         {filteredCities.length > 0 && (
                             <>
-                                <div style={{ padding: '4px 12px', fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase', color: '#64748b', background: '#f1f5f9', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '4px' }}>🏙️ Cities & Towns ({filteredCities.length})</div>
+                                <div className="do-map-dropdown__group">🏙️ Cities & Towns ({filteredCities.length})</div>
                                 {filteredCities.map(loc => (
-                                    <div key={loc} onClick={() => handleSelect(loc)} style={{ padding: '8px 12px', cursor: 'pointer', background: selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)', color: 'var(--mlab-blue)', fontWeight: selected === loc ? 700 : 500, fontSize: '0.8rem' }} onMouseOver={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-bg)'} onMouseOut={(e) => e.currentTarget.style.background = selected === loc ? 'var(--mlab-light-blue)' : 'var(--mlab-white)'}>{loc}</div>
+                                    <button
+                                        key={loc}
+                                        type="button"
+                                        className={`do-map-dropdown__item ${selected === loc ? 'is-selected' : ''}`}
+                                        onClick={() => handleSelect(loc)}
+                                    >
+                                        {loc}
+                                    </button>
                                 ))}
                             </>
                         )}
 
                         {showUnspecified && (
-                            <div onClick={() => handleSelect('Not specified')} style={{ padding: '8px 12px', cursor: 'pointer', background: selected === 'Not specified' ? 'var(--mlab-light-blue)' : 'var(--mlab-white)', color: 'var(--mlab-blue)', fontWeight: selected === 'Not specified' ? 700 : 500, fontSize: '0.8rem' }}>
+                            <button
+                                type="button"
+                                className={`do-map-dropdown__item ${selected === 'Not specified' ? 'is-selected' : ''}`}
+                                onClick={() => handleSelect('Not specified')}
+                            >
                                 ❓ Not specified
-                            </div>
+                            </button>
                         )}
 
                         {!hasResults && !showUnspecified && (
-                            <div style={{ padding: '12px', textAlign: 'center', color: 'var(--mlab-grey)', fontSize: '0.8rem' }}>
+                            <div className="do-map-dropdown__empty">
                                 No locations found matching "{search}"
                             </div>
                         )}
@@ -283,7 +310,7 @@ const SearchableLocationDropdown: React.FC<{
     );
 };
 
-// ─── 🚀 UPDATED MAP CONTROLLER WITH SMART DYNAMIC ZOOM ────────────────────────
+// ─── UPDATED MAP CONTROLLER WITH SMART DYNAMIC ZOOM ─────────────────────────
 
 const MapController: React.FC<{
     target: [number, number] | null;
@@ -295,21 +322,17 @@ const MapController: React.FC<{
 
     useEffect(() => {
         if (target) {
-            // 1. User explicitly selected a location -> Use the smart targetZoom
             map.flyTo(target, targetZoom || (isFullscreen ? 10 : 8), { duration: 1.2 });
         } else if (markers.length > 0) {
-            // 2. Auto-fit to all currently filtered markers on the map
             const lats = markers.map(m => m.lat);
             const lngs = markers.map(m => m.lng);
 
             const southWest: [number, number] = [Math.min(...lats), Math.min(...lngs)];
             const northEast: [number, number] = [Math.max(...lats), Math.max(...lngs)];
 
-            // If only one unique coordinate exists
             if (southWest[0] === northEast[0] && southWest[1] === northEast[1]) {
                 map.flyTo(southWest, isFullscreen ? 10 : 8, { duration: 1.2 });
             } else {
-                // Smoothly draw a box around all points and zoom to fit with padding
                 map.flyToBounds([southWest, northEast], {
                     padding: [40, 40],
                     duration: 1.2,
@@ -317,7 +340,6 @@ const MapController: React.FC<{
                 });
             }
         } else {
-            // 3. Fallback: No markers match the filters -> Reset to SA overview
             map.flyTo([-28.4793, 24.6727], isFullscreen ? 6 : 5, { duration: 1.2 });
         }
     }, [target, markers, isFullscreen, targetZoom, map]);
@@ -338,10 +360,7 @@ export const CohortGeoMap: React.FC<{
     onExport?: () => void;
 }> = ({ learners, allLearners, selectedLocation, onSelectLocation, isFullscreen, onToggleFullscreen, visibleGeoLevels = ['province', 'district', 'municipality', 'city'], onExport }) => {
 
-    // Populate dropdowns with allLearners so options aren't lost when filtering
     const geoLevels = useMemo(() => extractGeoLevels(allLearners || learners), [allLearners, learners]);
-
-    // Key used to force react-leaflet to redraw CircleMarkers on Granularity change
     const geoLevelDep = visibleGeoLevels.sort().join('-');
 
     const { locationStats, locationsNeedingCoords } = useMemo(() => {
@@ -411,29 +430,23 @@ export const CohortGeoMap: React.FC<{
         return found ? [found.lat, found.lng] as [number, number] : null;
     }, [selectedLocation, finalLocationStats]);
 
-    // 🚀 NEW: Calculate the perfect zoom level based on the geographic scale of the selection
     const idealZoom = useMemo(() => {
         if (!selectedLocation) return undefined;
-
-        // Leaflet Zoom Guide: 6 = Country, 7 = Province, 9 = District, 10-11 = City
         if (geoLevels.provinces.includes(selectedLocation)) return isFullscreen ? 7 : 6;
         if (geoLevels.districts.includes(selectedLocation)) return isFullscreen ? 9 : 8;
         if (geoLevels.municipalities.includes(selectedLocation)) return isFullscreen ? 10 : 9;
-
-        return isFullscreen ? 12 : 11; // Default to tight zoom for specific Cities/Towns
+        return isFullscreen ? 12 : 11;
     }, [selectedLocation, geoLevels, isFullscreen]);
 
     return (
-        <div style={{ height: '100%', display: 'flex', flexDirection: 'column', backgroundColor: 'var(--mlab-white)' }}>
-            <div className="lfm-header" style={{ padding: isFullscreen ? '1rem 1.5rem' : '1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <MapPin size={isFullscreen ? 20 : 16} />
-                    <h2 style={{ margin: 0, fontFamily: 'var(--font-heading)', fontSize: isFullscreen ? '1.2rem' : '0.9rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                        Applicant Geo-Concentration {isFullscreen ? "(Fullscreen)" : ""}
-                    </h2>
-                </div>
+        <div className={`do-panel ${isFullscreen ? 'do-panel--full' : 'do-panel--map'}`}>
+            <div className="do-panel__head">
+                <h3>
+                    <MapPin size={16} />
+                    {isFullscreen ? 'Applicant Geo-Concentration · Full Screen' : 'Applicant Geo-Concentration'}
+                </h3>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <div className="do-map-controls">
                     <SearchableLocationDropdown
                         selected={selectedLocation}
                         onSelect={onSelectLocation}
@@ -441,52 +454,39 @@ export const CohortGeoMap: React.FC<{
                     />
 
                     {isFullscreen && onExport && (
-                        <button
-                            onClick={onExport}
-                            style={{
-                                background: 'var(--mlab-green)',
-                                color: 'var(--mlab-blue)',
-                                border: 'none',
-                                padding: '8px 16px',
-                                cursor: 'pointer',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '8px',
-                                fontWeight: 700,
-                                fontFamily: 'var(--font-heading)',
-                                textTransform: 'uppercase',
-                                borderRadius: 0,
-                                boxShadow: '0 4px 12px rgba(148,199,61,0.4)'
-                            }}
-                        >
-                            <DownloadCloud size={16} /> Export Data
+                        <button type="button" className="do-btn-export" onClick={onExport}>
+                            <DownloadCloud size={15} /> Export Data
                         </button>
                     )}
 
                     {isFullscreen ? (
-                        <button onClick={() => onToggleFullscreen(false)} style={{ background: 'var(--mlab-red)', color: 'white', border: 'none', padding: '8px 16px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontFamily: 'var(--font-heading)', textTransform: 'uppercase', borderRadius: 0, boxShadow: '0 4px 12px rgba(239,68,68,0.4)' }}>
-                            <Minimize size={16} /> Exit Fullscreen
+                        <button type="button" className="do-btn-exit" onClick={() => onToggleFullscreen(false)}>
+                            <Minimize size={15} /> Exit Full Screen
                         </button>
                     ) : (
-                        <button onClick={() => onToggleFullscreen(true)} style={{ background: 'var(--mlab-white)', border: '2px solid var(--mlab-blue)', padding: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--mlab-blue)', borderRadius: 0 }} title="View Full Screen">
+                        <button
+                            type="button"
+                            className="do-map__expand"
+                            onClick={() => onToggleFullscreen(true)}
+                            title="View full screen"
+                            aria-label="View map full screen"
+                        >
                             <Maximize size={16} />
                         </button>
                     )}
                 </div>
             </div>
 
-            <div style={{ height: isFullscreen ? 'calc(100vh - 65px)' : '350px', width: '100%', position: 'relative', flex: isFullscreen ? 1 : 'none' }}>
+            <div className="do-map">
                 <MapContainer key={isFullscreen ? "fs" : "inline"} center={[-28.4793, 24.6727]} zoom={isFullscreen ? 6 : 5} style={{ height: '100%', width: '100%', zIndex: 1 }} zoomControl={false}>
-
-                    {/* Free OpenStreetMap Tiles */}
                     <TileLayer
                         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                        className="do-map-tiles"
                     />
 
                     {isFullscreen && <ZoomControl position="bottomleft" />}
 
-                    {/* 🚀 Pass the ideal zoom level down to the controller */}
                     <MapController
                         target={targetCoords}
                         markers={finalLocationStats}
@@ -509,10 +509,12 @@ export const CohortGeoMap: React.FC<{
                                 eventHandlers={{ click: () => onSelectLocation(isSelected ? null : loc.name) }}
                             >
                                 <LeafletTooltip>
-                                    <div style={{ fontFamily: 'var(--font-body)', fontSize: '0.8rem', textAlign: 'center' }}>
-                                        <strong>{loc.name}</strong><br />
-                                        {loc.count} Learner{loc.count !== 1 ? 's' : ''}<br />
-                                        <span style={{ fontSize: '0.7rem', color: isSelected ? '#dc2626' : '#2563eb', fontWeight: 700 }}>{isSelected ? 'Click to clear' : 'Click to filter'}</span>
+                                    <div className="do-map-tooltip">
+                                        <strong>{loc.name}</strong>
+                                        <span>{loc.count} Learner{loc.count !== 1 ? 's' : ''}</span>
+                                        <em className={isSelected ? 'is-clear' : ''}>
+                                            {isSelected ? 'Click to clear' : 'Click to filter'}
+                                        </em>
                                     </div>
                                 </LeafletTooltip>
                             </CircleMarker>

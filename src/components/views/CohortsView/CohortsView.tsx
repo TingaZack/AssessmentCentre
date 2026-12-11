@@ -1,19 +1,22 @@
 // src/components/views/CohortsView.tsx
 
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
     Plus, Archive, Calendar, Layers, ArrowRight,
-    Edit, DownloadCloud, Loader2, FileSpreadsheet, Zap
+    Edit, DownloadCloud, Loader2, FileSpreadsheet, Zap,
+    Search, Filter, Users, GraduationCap, MapPin,
+    ChevronLeft, ChevronRight, X, CheckCircle2
 } from 'lucide-react';
 import { collection, query, where, documentId, getDocs } from 'firebase/firestore';
 import * as XLSX from 'xlsx';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { StaffMember } from '../../../store/useStore';
 import type { Cohort } from '../../../types';
 import { db } from '../../../lib/firebase';
 import { useStore } from '../../../store/useStore';
 import { useToast } from '../../common/Toast/Toast';
-import '../../admin/WorkplacesManager/WorkplacesManager.css';
+import { useStickyDockOffset } from '../../../hooks/useStickyDockOffset';
+// import './DashboardOverview/DashboardOverview.css';
 import './CohortsView.css';
 
 interface CohortsViewProps {
@@ -23,6 +26,67 @@ interface CohortsViewProps {
     onEdit: (cohort: Cohort) => void;
     onArchive: (cohort: Cohort) => void;
 }
+
+const PAGE_SIZE_OPTIONS = [12, 24, 48] as const;
+const DEFAULT_PAGE_SIZE = 12;
+
+type Tone = 'ok' | 'info' | 'warn' | 'crit' | 'neutral' | 'violet';
+
+const SEGMENTS = 24;
+
+const SegmentedMeter: React.FC<{ pct: number; value: number }> = ({ pct, value }) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const filled = value > 0 ? Math.max(1, Math.round((clamped / 100) * SEGMENTS)) : 0;
+    return (
+        <div className="do-meter" role="img" aria-label={`${clamped} percent`}>
+            {Array.from({ length: SEGMENTS }).map((_, i) => (
+                <span key={i} className={`do-meter__seg ${i < filled ? 'is-on' : ''}`} style={{ ['--i' as any]: i }} />
+            ))}
+        </div>
+    );
+};
+
+const CohortOverviewStatCard: React.FC<{
+    index?: number;
+    tone: Tone;
+    icon: React.ReactNode;
+    label: string;
+    status: string;
+    value: number | string;
+    pct: number;
+    ofText?: string;
+    hint: string;
+    onClick?: () => void;
+}> = ({ index = 0, tone, icon, label, status, value, pct, ofText, hint, onClick }) => {
+    const Tag: any = onClick ? 'button' : 'div';
+    const numericVal = typeof value === 'number' ? value : pct;
+
+    return (
+        <Tag
+            type={onClick ? 'button' : undefined}
+            onClick={onClick}
+            className={`do-card do-t-${tone} ${onClick ? 'is-link' : ''}`}
+            style={{ ['--i' as any]: index }}
+        >
+            <span className="do-card__top">
+                <span className="do-card__icon">{icon}</span>
+                <span className="do-card__label">{label}</span>
+                <span className="do-status">{status}</span>
+            </span>
+
+            <span className="do-card__figure">
+                <span className="do-card__value">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+                {ofText && <span className="do-card__of">{ofText}</span>}
+            </span>
+
+            <SegmentedMeter pct={pct} value={numericVal} />
+
+            <span className="do-card__foot">
+                <span>{hint}</span>
+            </span>
+        </Tag>
+    );
+};
 
 // ─── QCTO HELPERS ────────────────────────────────────────────────────────
 
@@ -46,7 +110,7 @@ const getDOBFromID = (idNumber: string) => {
         const currentYearShort = new Date().getFullYear() % 100;
         year += year <= currentYearShort ? 2000 : 1900;
         return `${year}${month}${day}`;
-    } catch (e) {
+    } catch {
         return '';
     }
 };
@@ -60,12 +124,125 @@ const createTextCell = (val: any) => ({
 export const CohortsView: React.FC<CohortsViewProps> = ({ cohorts, staff, onAdd, onEdit, onArchive }) => {
     const navigate = useNavigate();
     const toast = useToast();
+    const [searchParams, setSearchParams] = useSearchParams();
     const { settings, user, programmes } = useStore();
+    const { dockRef } = useStickyDockOffset();
 
     const [exportingCohort, setExportingCohort] = useState<string | null>(null);
     const [isMasterExporting, setIsMasterExporting] = useState(false);
 
+    // ─── URL-BOUND FILTER & PAGINATION STATE ───
+    const urlSearch = searchParams.get('q') || '';
+    const typeFilter = (searchParams.get('type') as 'all' | 'qcto' | 'bootcamp') || 'all';
+    const rawLimit = parseInt(searchParams.get('limit') || String(DEFAULT_PAGE_SIZE), 10);
+    const itemsPerPage = PAGE_SIZE_OPTIONS.includes(rawLimit as any) ? rawLimit : DEFAULT_PAGE_SIZE;
+    const rawPage = parseInt(searchParams.get('page') || '1', 10);
+    const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+
+    const [localSearch, setLocalSearch] = useState(urlSearch);
+
+    const updateUrlParam = (key: string, value: string | number | null) => {
+        const nextParams = new URLSearchParams(searchParams);
+        const isDefaultLimit = key === 'limit' && Number(value) === DEFAULT_PAGE_SIZE;
+
+        if (!value || value === 'all' || isDefaultLimit) {
+            nextParams.delete(key);
+        } else {
+            nextParams.set(key, String(value));
+        }
+
+        if (key !== 'page') {
+            nextParams.delete('page');
+        }
+
+        setSearchParams(nextParams, { replace: true });
+    };
+
+    useEffect(() => {
+        setLocalSearch(urlSearch);
+    }, [urlSearch]);
+
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            if (localSearch !== urlSearch) {
+                updateUrlParam('q', localSearch || null);
+            }
+        }, 300);
+        return () => clearTimeout(timer);
+    }, [localSearch]);
+
+    const handleClearFilters = () => {
+        const nextParams = new URLSearchParams(searchParams);
+        ['q', 'type', 'page'].forEach(k => nextParams.delete(k));
+        setLocalSearch('');
+        setSearchParams(nextParams, { replace: true });
+    };
+
+    const hasActiveFilters = urlSearch !== '' || typeFilter !== 'all';
+
     const getStaffName = (id: string) => staff.find(s => s.id === id)?.fullName || 'Unassigned';
+
+    // ─── AGGREGATE METRICS & FILTERING ───
+    const cohortMetrics = useMemo(() => {
+        const total = cohorts.length;
+        let bootcampCount = 0;
+        let qctoCount = 0;
+        let totalLearnerSeats = 0;
+
+        cohorts.forEach(c => {
+            const isBc = (c as any).type === 'bootcamp' || (c as any).isBootcamp === true;
+            if (isBc) bootcampCount++;
+            else qctoCount++;
+            totalLearnerSeats += c.learnerIds?.length || 0;
+        });
+
+        return {
+            total,
+            qctoCount,
+            bootcampCount,
+            totalLearnerSeats,
+            qctoPct: total > 0 ? Math.round((qctoCount / total) * 100) : 0,
+            bootcampPct: total > 0 ? Math.round((bootcampCount / total) * 100) : 0,
+        };
+    }, [cohorts]);
+
+    const filteredCohorts = useMemo(() => {
+        const s = urlSearch.trim().toLowerCase();
+        return cohorts.filter(cohort => {
+            const isBc = (cohort as any).type === 'bootcamp' || (cohort as any).isBootcamp === true;
+            if (typeFilter === 'bootcamp' && !isBc) return false;
+            if (typeFilter === 'qcto' && isBc) return false;
+
+            if (s) {
+                const facilitatorName = getStaffName(cohort.facilitatorId).toLowerCase();
+                const campusName = (settings?.campuses?.find((c: any) => c.id === cohort.campusId)?.name || '').toLowerCase();
+                return (
+                    (cohort.name || '').toLowerCase().includes(s) ||
+                    facilitatorName.includes(s) ||
+                    campusName.includes(s)
+                );
+            }
+
+            return true;
+        });
+    }, [cohorts, typeFilter, urlSearch, staff, settings?.campuses]);
+
+    const totalPages = Math.max(1, Math.ceil(filteredCohorts.length / itemsPerPage));
+    const safePage = Math.min(currentPage, totalPages);
+
+    useEffect(() => {
+        if (currentPage > totalPages && filteredCohorts.length > 0) {
+            updateUrlParam('page', totalPages);
+        }
+    }, [currentPage, totalPages, filteredCohorts.length]);
+
+    const paginatedCohorts = useMemo(() => {
+        const startIdx = (safePage - 1) * itemsPerPage;
+        return filteredCohorts.slice(startIdx, startIdx + itemsPerPage);
+    }, [filteredCohorts, safePage, itemsPerPage]);
+
+    const rangeStart = filteredCohorts.length === 0 ? 0 : (safePage - 1) * itemsPerPage + 1;
+    const rangeEnd = Math.min(safePage * itemsPerPage, filteredCohorts.length);
 
     const handleMasterInstitutionalExport = async () => {
         const allLearnerIds = Array.from(new Set(cohorts.flatMap(c => c.learnerIds)));
@@ -182,7 +359,6 @@ export const CohortsView: React.FC<CohortsViewProps> = ({ cohorts, staff, onAdd,
                 const firstNames = names.join(' ');
                 const title = d.learnerTitle || (d.genderCode === 'F' ? 'Ms' : 'Mr');
 
-                // RESOLVE DB KEYS ROBUSTLY
                 const actualSorStatus = d.statementOfResultsStatus || (d as any).sorStatus || "02";
                 const actualSorDate = d.statementOfResultsIssueDate || (d as any).sorIssueDate || "";
                 const actualEisaId = d.learnerReadinessForEISATypeId || (d as any).eisaReadinessId || "1";
@@ -256,7 +432,6 @@ export const CohortsView: React.FC<CohortsViewProps> = ({ cohorts, staff, onAdd,
                     d.popiActAgree === 'No' ? 'N' : 'Y',
                     formattedPopiDate,
                     formattedExpCompletion,
-
                     actualSorStatus,
                     actualSorStatus === "01" ? formattedSorDate : "",
                     d.assessmentCentreCode || "",
@@ -302,7 +477,6 @@ export const CohortsView: React.FC<CohortsViewProps> = ({ cohorts, staff, onAdd,
 
             XLSX.writeFile(wb, fileName);
             toast.success(`QCTO Compliant file generated: ${fileName}`);
-
         } catch (error) {
             console.error(error);
             toast.error("Export failed. Ensure institutional settings are configured.");
@@ -312,122 +486,320 @@ export const CohortsView: React.FC<CohortsViewProps> = ({ cohorts, staff, onAdd,
     };
 
     return (
-        <div className="wm-root animate-fade-in">
+        <div className="do-page do-cohorts-page" style={{ padding: 0 }}>
 
-            {/* ── PAGE HEADER (Reusing wm-page-header styling) ── */}
-            <div className="wm-page-header">
-                <div className="wm-page-header__left">
-                    <div className="wm-page-header__icon"><Layers size={22} /></div>
+            {/* ── LAYER 1 · HERO (Scrolls away naturally) ── */}
+            <header className="do-hero">
+                <div className="do-hero__left">
+                    <div className="do-hero__icon"><Layers size={28} /></div>
                     <div>
-                        <h1 className="wm-page-header__title">Active Classes (Cohorts)</h1>
-                        <p className="wm-page-header__desc">Manage training groups and generate compliant QCTO reports.</p>
+                        <span className="do-hero__eyebrow">People & Cohorts · Delivery</span>
+                        <h1 className="do-hero__title">Active Classes (Cohorts)</h1>
+                        <p className="do-hero__sub">
+                            Manage training groups, facilitator assignments, and compliant QCTO LEISA reporting.
+                        </p>
                     </div>
                 </div>
-                <div style={{ display: 'flex', gap: '10px' }}>
-                    <button className="wm-btn wm-btn--ghost" onClick={handleMasterInstitutionalExport} disabled={isMasterExporting} style={{ background: 'rgba(255,255,255,0.1)', color: 'white', borderColor: 'rgba(255,255,255,0.2)' }}>
-                        {isMasterExporting ? <Loader2 size={14} className="spin" /> : <FileSpreadsheet size={14} />} Master Export
-                    </button>
-                    <button className="wm-btn wm-btn--primary" onClick={onAdd}>
-                        <Plus size={14} /> Create New Cohort
-                    </button>
+
+                <div className="do-hero__right">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            className="do-btn do-btn--hero-ghost"
+                            onClick={handleMasterInstitutionalExport}
+                            disabled={isMasterExporting}
+                        >
+                            {isMasterExporting ? <Loader2 size={14} className="spin" /> : <FileSpreadsheet size={14} />}
+                            Master Export
+                        </button>
+                        <button
+                            type="button"
+                            className="do-btn do-btn--accent"
+                            onClick={onAdd}
+                        >
+                            <Plus size={14} /> Create New Cohort
+                        </button>
+                    </div>
+                    <span className="do-pill is-ok">
+                        <CheckCircle2 size={12} /> {cohortMetrics.total} Active Cohort{cohortMetrics.total !== 1 ? 's' : ''}
+                    </span>
+                </div>
+            </header>
+
+            {/* ── LAYER 2 · FLOATING KPI CARDS (Scrolls away naturally) ── */}
+            <section className="do-actions" aria-label="Cohort Overview Metrics">
+                <CohortOverviewStatCard
+                    index={0}
+                    tone="info"
+                    icon={<Layers size={18} />}
+                    label="Active Classes"
+                    status="In delivery"
+                    value={cohortMetrics.total}
+                    pct={100}
+                    ofText="total cohorts"
+                    hint={`${cohortMetrics.totalLearnerSeats.toLocaleString()} total assigned learner seats`}
+                    onClick={() => updateUrlParam('type', 'all')}
+                />
+                <CohortOverviewStatCard
+                    index={1}
+                    tone="ok"
+                    icon={<GraduationCap size={18} />}
+                    label="QCTO Programmes"
+                    status={`${cohortMetrics.qctoPct}% of classes`}
+                    value={cohortMetrics.qctoCount}
+                    pct={cohortMetrics.qctoPct}
+                    ofText={`of ${cohortMetrics.total} cohorts`}
+                    hint="Accredited full qualifications with LEISA export"
+                    onClick={() => updateUrlParam('type', 'qcto')}
+                />
+                <CohortOverviewStatCard
+                    index={2}
+                    tone="warn"
+                    icon={<Zap size={18} />}
+                    label="Bootcamp Cohorts"
+                    status={`${cohortMetrics.bootcampPct}% of classes`}
+                    value={cohortMetrics.bootcampCount}
+                    pct={cohortMetrics.bootcampPct}
+                    ofText={`of ${cohortMetrics.total} cohorts`}
+                    hint="Pre-selection & short-course delivery tracks"
+                    onClick={() => updateUrlParam('type', 'bootcamp')}
+                />
+            </section>
+
+            {/* ── LAYER 3 · STICKY CONTROL DOCK (Locks cleanly at top: 0) ── */}
+            <div ref={dockRef} className="do-sticky-dock">
+                <div className="do-toolbar">
+                    <div className="do-toolbar__left" style={{ flex: 1 }}>
+                        <div className="do-field" style={{ flex: 1, minWidth: 260, maxWidth: 420 }}>
+                            <Search size={14} />
+                            <input
+                                type="text"
+                                placeholder="Search by cohort name, facilitator, or location…"
+                                value={localSearch}
+                                onChange={e => setLocalSearch(e.target.value)}
+                                style={{ width: '100%' }}
+                            />
+                            {localSearch && (
+                                <button
+                                    type="button"
+                                    onClick={() => updateUrlParam('q', null)}
+                                    aria-label="Clear search"
+                                    style={{ background: 'none', border: 'none', cursor: 'pointer', display: 'flex', padding: 0 }}
+                                >
+                                    <X size={13} color="var(--do-muted)" />
+                                </button>
+                            )}
+                        </div>
+
+                        <div className="do-field">
+                            <Filter size={13} />
+                            <span>Track:</span>
+                            <select
+                                value={typeFilter}
+                                onChange={e => updateUrlParam('type', e.target.value)}
+                            >
+                                <option value="all">All Tracks ({cohortMetrics.total})</option>
+                                <option value="qcto">QCTO Programmes ({cohortMetrics.qctoCount})</option>
+                                <option value="bootcamp">Bootcamps ({cohortMetrics.bootcampCount})</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div className="do-toolbar__right">
+                        {hasActiveFilters && (
+                            <button type="button" className="do-btn do-btn--crit" onClick={handleClearFilters}>
+                                <X size={13} /> Clear Filters
+                            </button>
+                        )}
+
+                        <div className="do-field">
+                            <span>Per page:</span>
+                            <select
+                                value={itemsPerPage}
+                                onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                                aria-label="Cohorts per page"
+                            >
+                                {PAGE_SIZE_OPTIONS.map(opt => (
+                                    <option key={opt} value={opt}>{opt}</option>
+                                ))}
+                            </select>
+                        </div>
+
+                        <span className="do-chip">
+                            Showing {rangeStart}–{rangeEnd} of {filteredCohorts.length}
+                        </span>
+                    </div>
                 </div>
             </div>
 
-            <div className="mlab-cohort-grid" style={{ padding: '0 1.5rem' }}>
-                {cohorts.map(cohort => {
-                    const isBootcamp = (cohort as any).type === 'bootcamp' || (cohort as any).isBootcamp === true;
+            {/* ── LAYER 4 · SCROLLING COHORT CARDS GRID ── */}
+            {paginatedCohorts.length > 0 ? (
+                <div className="do-cohort-grid" style={{ marginTop: '1rem' }}>
+                    {paginatedCohorts.map(cohort => {
+                        const isBootcamp = (cohort as any).type === 'bootcamp' || (cohort as any).isBootcamp === true;
+                        const campusName = settings?.campuses?.find((c: any) => c.id === cohort.campusId)?.name || 'Online / Hybrid';
+                        const seatCount = cohort.learnerIds?.length || 0;
 
-                    return (
-                        <div key={cohort.id} className="mlab-cohort-card animate-fade-in">
-                            <div className="mlab-cohort-card__header">
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                    <h3 className="mlab-cohort-card__name">{cohort.name}</h3>
-                                    {/* 🚀 BOOTCAMP BADGE INDICATOR */}
-                                    {isBootcamp && (
-                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#fef3c7', color: '#d97706', padding: '2px 6px', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', border: '1px solid #fde68a' }}>
-                                            <Zap size={10} /> Bootcamp
+                        return (
+                            <article
+                                key={cohort.id}
+                                className={`do-cohort-card ${isBootcamp ? 'do-t-warn' : 'do-t-ok'}`}
+                            >
+                                <div className="do-cohort-card__head">
+                                    <div className="do-cohort-card__title-wrap">
+                                        <span className={`do-status ${isBootcamp ? 'do-t-warn' : 'do-t-ok'}`}>
+                                            {isBootcamp ? <><Zap size={10} /> Bootcamp</> : <><GraduationCap size={10} /> QCTO</>}
                                         </span>
+                                        <h3 className="do-cohort-card__name">{cohort.name}</h3>
+                                    </div>
+
+                                    <div className="do-cohort-card__icon-actions">
+                                        <button
+                                            type="button"
+                                            className="do-btn do-btn--outline do-btn--xs"
+                                            onClick={() => onEdit(cohort)}
+                                            title="Edit Details"
+                                            aria-label="Edit Details"
+                                        >
+                                            <Edit size={13} />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="do-btn do-btn--outline do-btn--xs"
+                                            onClick={() => onArchive(cohort)}
+                                            title="Archive Class"
+                                            aria-label="Archive Class"
+                                        >
+                                            <Archive size={13} />
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div className="do-cohort-card__dates">
+                                    <Calendar size={13} />
+                                    <span>{cohort.startDate} — {cohort.endDate}</span>
+                                </div>
+
+                                <div className="do-cohort-card__roles">
+                                    <div className="do-cohort-role">
+                                        <span className="do-cohort-role__dot" style={{ background: 'var(--do-ink)' }} />
+                                        <span className="do-cohort-role__label">Facilitator</span>
+                                        <span className="do-cohort-role__val">{getStaffName(cohort.facilitatorId)}</span>
+                                    </div>
+
+                                    {!isBootcamp ? (
+                                        <>
+                                            <div className="do-cohort-role">
+                                                <span className="do-cohort-role__dot" style={{ background: '#dc2626' }} />
+                                                <span className="do-cohort-role__label">Assessor</span>
+                                                <span className="do-cohort-role__val">{getStaffName(cohort.assessorId)}</span>
+                                            </div>
+                                            <div className="do-cohort-role">
+                                                <span className="do-cohort-role__dot" style={{ background: 'var(--do-accent-deep)' }} />
+                                                <span className="do-cohort-role__label">Moderator</span>
+                                                <span className="do-cohort-role__val">{getStaffName(cohort.moderatorId)}</span>
+                                            </div>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <div className="do-cohort-role">
+                                                <MapPin size={12} color="#7c3aed" />
+                                                <span className="do-cohort-role__label">Location</span>
+                                                <span className="do-cohort-role__val">{campusName}</span>
+                                            </div>
+                                            <div className="do-cohort-role">
+                                                <Users size={12} color="#d97706" />
+                                                <span className="do-cohort-role__label">Applicants</span>
+                                                <span className="do-cohort-role__val">{seatCount} Registered</span>
+                                            </div>
+                                        </>
                                     )}
                                 </div>
-                                <div className="mlab-cohort-card__actions">
-                                    <button className="mlab-icon-btn mlab-icon-btn--blue" onClick={() => onEdit(cohort)} title="Edit Details"><Edit size={15} /></button>
-                                    <button className="mlab-icon-btn mlab-icon-btn--amber" onClick={() => onArchive(cohort)} title="Archive Class"><Archive size={15} /></button>
-                                </div>
-                            </div>
 
-                            <div className="mlab-cohort-card__dates">
-                                <Calendar size={14} />
-                                <span>{cohort.startDate} — {cohort.endDate}</span>
-                            </div>
-
-                            <div className="mlab-role-row-stack">
-                                <div className="mlab-role-row">
-                                    <div className="mlab-role-dot mlab-role-dot--blue" />
-                                    <span className="mlab-role-label">Facilitator:</span>
-                                    <span className="mlab-role-name">{getStaffName(cohort.facilitatorId)}</span>
-                                </div>
-
-                                {!isBootcamp ? (
-                                    <>
-                                        {/* QCTO ROLES */}
-                                        <div className="mlab-role-row">
-                                            <div className="mlab-role-dot mlab-role-dot--red" />
-                                            <span className="mlab-role-label">Assessor:</span>
-                                            <span className="mlab-role-name">{getStaffName(cohort.assessorId)}</span>
-                                        </div>
-                                        <div className="mlab-role-row">
-                                            <div className="mlab-role-dot mlab-role-dot--green" />
-                                            <span className="mlab-role-label">Moderator:</span>
-                                            <span className="mlab-role-name">{getStaffName(cohort.moderatorId)}</span>
-                                        </div>
-                                    </>
-                                ) : (
-                                    <>
-                                        {/* BOOTCAMP METRICS (Fills the white space) */}
-                                        <div className="mlab-role-row">
-                                            <div className="mlab-role-dot" style={{ background: '#8b5cf6' }} />
-                                            <span className="mlab-role-label">Location:</span>
-                                            <span className="mlab-role-name">
-                                                {settings?.campuses?.find((c: any) => c.id === cohort.campusId)?.name || 'Online / Hybrid'}
-                                            </span>
-                                        </div>
-                                        <div className="mlab-role-row">
-                                            <div className="mlab-role-dot" style={{ background: '#f59e0b' }} />
-                                            <span className="mlab-role-label">Applicants:</span>
-                                            <span className="mlab-role-name">{cohort.learnerIds?.length || 0} Registered</span>
-                                        </div>
-                                    </>
-                                )}
-                            </div>
-
-                            <div style={{ display: 'flex', width: '100%', justifyContent: 'space-between', gap: '10px', marginTop: 16 }}>
-                                {!isBootcamp && (
+                                <div className="do-cohort-card__foot">
+                                    {!isBootcamp && (
+                                        <button
+                                            type="button"
+                                            className="do-btn do-btn--outline"
+                                            style={{ flex: 1, justifyContent: 'center' }}
+                                            onClick={() => handleQCTOExport(cohort)}
+                                            disabled={exportingCohort === cohort.id}
+                                        >
+                                            {exportingCohort === cohort.id
+                                                ? <><Loader2 className="spin" size={13} /> Compiling…</>
+                                                : <><DownloadCloud size={13} /> Export LEISA</>}
+                                        </button>
+                                    )}
                                     <button
-                                        className="mlab-btn mlab-btn--outline-blue"
-                                        style={{ flex: 1, padding: '0.4rem', fontSize: '0.75rem', display: 'flex', justifyContent: 'center' }}
-                                        onClick={() => handleQCTOExport(cohort)}
-                                        disabled={exportingCohort === cohort.id}
+                                        type="button"
+                                        className="do-btn do-btn--ink"
+                                        style={{ flex: 1, justifyContent: 'center' }}
+                                        onClick={() => navigate(`/cohorts/${cohort.id}`)}
                                     >
-                                        {exportingCohort === cohort.id ? <><Loader2 className="spin" size={13} /> Compiling...</> : <><DownloadCloud size={13} /> Export LEISA</>}
+                                        Manage <ArrowRight size={13} />
                                     </button>
-                                )}
-                                <button className="mlab-cohort-card__manage" style={{ flex: 1, justifyContent: 'center' }} onClick={() => navigate(`/cohorts/${cohort.id}`)}>
-                                    Manage <ArrowRight size={13} />
-                                </button>
-                            </div>
-                        </div>
-                    );
-                })}
-
-                {cohorts.length === 0 && (
-                    <div className="mlab-cohort-empty" style={{ gridColumn: '1 / -1', margin: '2rem 0' }}>
-                        <Layers size={44} color="var(--mlab-green)" style={{ opacity: 0.5 }} />
-                        <p className="mlab-cohort-empty__title">No Cohorts Yet</p>
-                        <p className="mlab-cohort-empty__desc">Create a class to get started with learner tracking.</p>
+                                </div>
+                            </article>
+                        );
+                    })}
+                </div>
+            ) : (
+                <div className="do-panel" style={{ marginTop: '1rem' }}>
+                    <div className="do-empty">
+                        {hasActiveFilters
+                            ? 'No cohorts match your current search or filter criteria.'
+                            : 'No cohorts yet. Create a class to get started with learner tracking.'}
                     </div>
-                )}
-            </div>
+                </div>
+            )}
+
+            {/* ── PAGINATION BAR ── */}
+            {filteredCohorts.length > 0 && (
+                <div className="do-panel" style={{ marginTop: '1.25rem' }}>
+                    <div className="do-pagination">
+                        <span>
+                            Showing <strong>{rangeStart}</strong>–<strong>{rangeEnd}</strong> of <strong>{filteredCohorts.length}</strong> cohort{filteredCohorts.length !== 1 ? 's' : ''}
+                        </span>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <div className="do-field" style={{ height: 32 }}>
+                                <span>Per page:</span>
+                                <select
+                                    value={itemsPerPage}
+                                    onChange={e => updateUrlParam('limit', Number(e.target.value))}
+                                    aria-label="Select cohorts per page"
+                                >
+                                    {PAGE_SIZE_OPTIONS.map(opt => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <button
+                                type="button"
+                                className="do-btn do-btn--outline"
+                                onClick={() => updateUrlParam('page', safePage - 1)}
+                                disabled={safePage <= 1}
+                            >
+                                <ChevronLeft size={14} /> Prev
+                            </button>
+
+                            <span style={{ fontFamily: 'var(--font-heading)', fontSize: '0.78rem', fontWeight: 700, padding: '0 6px', color: 'var(--do-ink)' }}>
+                                Page {safePage} of {totalPages}
+                            </span>
+
+                            <button
+                                type="button"
+                                className="do-btn do-btn--outline"
+                                onClick={() => updateUrlParam('page', safePage + 1)}
+                                disabled={safePage >= totalPages}
+                            >
+                                Next <ChevronRight size={14} />
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 };
-
