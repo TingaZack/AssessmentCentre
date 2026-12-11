@@ -6,7 +6,6 @@ import { ShieldAlert } from "lucide-react";
 import { useStore } from "../store/useStore";
 import { auth } from "../lib/firebase";
 import Loader from "../components/common/Loader/Loader";
-import { MandatoryPolicyModal } from "../components/common/MandatoryPolicyModal/MandatoryPolicyModal";
 import { VerifyEmail } from "../components/auth/VerifyEmail";
 import { SignatureSetupModal } from "../components/auth/SignatureSetupModal";
 
