@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom';
 import { signOut } from 'firebase/auth';
 import { auth, db } from '../../lib/firebase';
 import { doc, writeBatch, updateDoc, collection, where, query, getDocs } from 'firebase/firestore';
-import { Menu, X, ShieldAlert, ArrowLeft } from 'lucide-react';
+import { Menu, X, ShieldAlert, ArrowLeft, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { useStore, type StaffMember } from '../../store/useStore';
 import type { DashboardLearner, ProgrammeTemplate, Cohort, Employer } from '../../types';
 
@@ -103,7 +103,38 @@ export const AdminDashboard: React.FC = () => {
     };
 
     const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+    const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
+        try {
+            return localStorage.getItem('mlab_admin_sidebar_collapsed') === 'true';
+        } catch {
+            return false;
+        }
+    });
     const [selectedCompanyForInsights, setSelectedCompanyForInsights] = useState<Employer | null>(null);
+
+    const toggleSidebarCollapse = () => {
+        setIsSidebarCollapsed(prev => {
+            const next = !prev;
+            try {
+                localStorage.setItem('mlab_admin_sidebar_collapsed', String(next));
+            } catch { /* ignore storage restrictions */ }
+            return next;
+        });
+    };
+
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+                const tag = (e.target as HTMLElement)?.tagName;
+                const isEditable = (e.target as HTMLElement)?.isContentEditable;
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isEditable) return;
+                e.preventDefault();
+                toggleSidebarCollapse();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, []);
     const [viewingStaffProfile, setViewingStaffProfile] = useState<StaffMember | null>(null);
 
     const activeCompanyForInsights = selectedCompanyForInsights || store.employers.find((e: Employer) => e.id === employerIdParam);
@@ -465,11 +496,23 @@ export const AdminDashboard: React.FC = () => {
                 <div className="admin-sidebar-overlay" onClick={() => setIsMobileMenuOpen(false)} />
             )}
 
-            <div className={`admin-sidebar-wrapper ${isMobileMenuOpen ? 'open' : ''}`}>
+            <div className={`admin-sidebar-wrapper ${isMobileMenuOpen ? 'open' : ''} ${isSidebarCollapsed ? 'is-collapsed' : ''}`}>
                 <button className="admin-close-btn" onClick={() => setIsMobileMenuOpen(false)}>
                     <X size={24} />
                 </button>
-                <Sidebar currentNav={currentNav} setCurrentNav={setCurrentNav} onLogout={handleLogout} />
+                <button
+                    type="button"
+                    className="admin-sidebar-collapse-btn"
+                    onClick={toggleSidebarCollapse}
+                    title={isSidebarCollapsed ? 'Expand navigation menu (Ctrl+B)' : 'Collapse navigation menu (Ctrl+B)'}
+                    aria-label={isSidebarCollapsed ? 'Expand navigation menu' : 'Collapse navigation menu'}
+                    aria-expanded={!isSidebarCollapsed}
+                >
+                    {isSidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+                </button>
+                <div className="admin-sidebar-inner">
+                    <Sidebar currentNav={currentNav} setCurrentNav={setCurrentNav} onLogout={handleLogout} />
+                </div>
             </div>
 
             <main className={`main-wrapper ${currentNav === 'workplace-verification' ? 'mentor-verify-override' : ''}`} style={{ padding: currentNav === 'workplace-verification' ? 0 : 16, paddingBottom: currentNav === 'workplace-verification' ? 0 : '5%' }}>

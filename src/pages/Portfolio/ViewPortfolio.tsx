@@ -2371,7 +2371,7 @@ export const ViewPortfolio: React.FC = () => {
                 <Sidebar role={user?.role} currentNav={user?.role === 'learner' ? 'dashboard' : 'learners'} onLogout={() => signOut(auth).then(() => navigate('/login'))} />
             </div>
 
-            <main className="main-wrapper" style={{ padding: 0, background: 'var(--do-canvas)', overflowY: 'auto' }}>
+            <main className="main-wrapper" style={{ padding: 16, background: 'var(--do-canvas)', overflowY: 'auto' }}>
                 <div className="do-page do-reg-page" style={{ paddingBottom: '4rem' }}>
 
                     {/* ── LAYER 1 · HERO ── */}
