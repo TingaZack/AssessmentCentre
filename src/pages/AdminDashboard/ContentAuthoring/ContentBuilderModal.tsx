@@ -40,6 +40,7 @@ import {
     TagSelector,
     type FacilitatorInfo
 } from '../../../components/common/CourseMetadataSettingsPanel/CourseMetadataSettingsPanel';
+import { AssessmentPickerDropdown } from '../../../components/common/AssessmentPickerDropdown/AssessmentPickerDropdown';
 
 import './ContentAuthoring.css';
 
@@ -542,7 +543,7 @@ const MemoizedCheckpointEditor = memo(({ ic, onUpdateField }: { ic: InteractiveC
 });
 
 const MemoizedLessonRow = memo(({
-    lesson, packageAssessments, loadingAssessments, isPreviewActive, isDragging,
+    lesson, packageAssessments, cohorts, loadingAssessments, isPreviewActive, isDragging,
     isLockedInPreview, isFetchingDur, isUploadingAtt, attachmentUploadProgress, readOnly,
     onDragStart, onDrop, onPreviewSelect, onUpdateDraftLesson, onUpdateAssessmentGateSlot,
     onUpdateInteractiveCheck, onToggleSettings, onRemoveDraftLesson, onVideoUrlChange,
@@ -566,43 +567,17 @@ const MemoizedLessonRow = memo(({
         debounceRef.current = setTimeout(() => { onUpdateDraftLesson(lesson.id, 'contentHtml', val); }, 600);
     };
 
-    const renderAssessmentSelector = (selectedId: string | null, onSelect: (id: string | null) => void, slotType: 'formative' | 'summative' | 'other') => {
-        const formatives = packageAssessments.filter((a: any) => ['formative', 'Developmental Activity', 'Practice Set'].includes(a.type));
-        const summatives = packageAssessments.filter((a: any) => ['summative', 'Practical Observation', 'Workplace Logbook'].includes(a.type));
-        const others = packageAssessments.filter((a: any) => !formatives.includes(a) && !summatives.includes(a));
-
-        return (
-            <select
-                className="lfm-input lfm-select"
-                value={selectedId || ''}
-                onChange={e => onSelect(e.target.value.trim() || null)}
-                disabled={loadingAssessments || readOnly}
-            >
-                <option value="">-- Select Assessment Instrument --</option>
-                {slotType === 'formative' && formatives.length > 0 && (
-                    <optgroup label="Formative Assessments & Practice Drills">
-                        {formatives.map((ast: any) => (
-                            <option key={ast.id} value={ast.id}>[{ast.moduleType?.toUpperCase() || 'KM'}] {ast.title} ({ast.totalMarks || 0} Marks)</option>
-                        ))}
-                    </optgroup>
-                )}
-                {slotType === 'summative' && summatives.length > 0 && (
-                    <optgroup label="Formal Summative Assessments & FISA">
-                        {summatives.map((ast: any) => (
-                            <option key={ast.id} value={ast.id}>[{ast.moduleType?.toUpperCase() || 'KM'}] {ast.title} ({ast.totalMarks || 0} Marks)</option>
-                        ))}
-                    </optgroup>
-                )}
-                {slotType === 'other' && others.length > 0 && (
-                    <optgroup label="Assignments & Project Tasks">
-                        {others.map((ast: any) => (
-                            <option key={ast.id} value={ast.id}>[{ast.type?.toUpperCase() || 'TASK'}] {ast.title} ({ast.totalMarks || 0} Marks)</option>
-                        ))}
-                    </optgroup>
-                )}
-            </select>
-        );
-    };
+    const renderAssessmentSelector = (selectedId: string | null, onSelect: (id: string | null) => void, slotType: 'formative' | 'summative' | 'other') => (
+        <AssessmentPickerDropdown
+            assessments={packageAssessments}
+            cohorts={cohorts}
+            selectedId={selectedId}
+            onSelect={onSelect}
+            slotType={slotType}
+            loading={loadingAssessments}
+            disabled={readOnly}
+        />
+    );
 
     return (
         <div
@@ -1098,6 +1073,9 @@ const MemoizedLessonRow = memo(({
 }, (prev, next) => {
     if (prev.lesson.id !== next.lesson.id) return false;
     if (prev.lesson._expanded !== next.lesson._expanded) return false;
+    if (prev.packageAssessments !== next.packageAssessments) return false;
+    if (prev.cohorts !== next.cohorts) return false;
+    if (prev.loadingAssessments !== next.loadingAssessments) return false;
     if (prev.isPreviewActive !== next.isPreviewActive) return false;
     if (prev.isDragging !== next.isDragging) return false;
     if (prev.isLockedInPreview !== next.isLockedInPreview) return false;
@@ -1121,6 +1099,14 @@ export const ContentBuilderModal: React.FC<ContentBuilderModalProps> = ({
 }) => {
     const toast = useToast();
     const user = useStore((s: any) => s.user);
+    const cohorts = useStore((s: any) => s.cohorts) || [];
+    const fetchCohorts = useStore((s: any) => s.fetchCohorts);
+
+    useEffect(() => {
+        if (cohorts.length === 0 && fetchCohorts) {
+            fetchCohorts();
+        }
+    }, [cohorts.length, fetchCohorts]);
 
     const currentVersionNum = useMemo(() => {
         if (typeof activeContainer?.versionNumber === 'number' && activeContainer.versionNumber >= 1) {
@@ -1166,6 +1152,7 @@ export const ContentBuilderModal: React.FC<ContentBuilderModalProps> = ({
     }, [cachedDraft, toast]);
 
     const [packageAssessments, setPackageAssessments] = useState<any[]>([]);
+    const [fetchedCohorts, setFetchedCohorts] = useState<any[]>([]);
     const [loadingAssessments, setLoadingAssessments] = useState<boolean>(false);
 
     useEffect(() => {
@@ -1173,11 +1160,13 @@ export const ContentBuilderModal: React.FC<ContentBuilderModalProps> = ({
         const fetchPackageAssessments = async () => {
             setLoadingAssessments(true);
             try {
-                const q = query(collection(db, 'assessments'));
-                const snap = await getDocs(q);
+                const [assSnap, cohortSnap] = await Promise.all([
+                    getDocs(query(collection(db, 'assessments'))),
+                    getDocs(query(collection(db, 'cohorts'))),
+                ]);
                 if (isMounted) {
-                    const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-                    setPackageAssessments(list);
+                    setPackageAssessments(assSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+                    setFetchedCohorts(cohortSnap.docs.map(d => ({ id: d.id, ...d.data() })));
                 }
             } catch (err) {
                 console.error('[ContentBuilderModal] Error fetching assessments:', err);
@@ -1188,6 +1177,13 @@ export const ContentBuilderModal: React.FC<ContentBuilderModalProps> = ({
         fetchPackageAssessments();
         return () => { isMounted = false; };
     }, []);
+
+    const resolvedCohorts = useMemo(() => {
+        const map = new Map<string, any>();
+        fetchedCohorts.forEach(c => { if (c?.id) map.set(c.id, c); });
+        cohorts.forEach((c: any) => { if (c?.id) map.set(c.id, c); });
+        return Array.from(map.values());
+    }, [fetchedCohorts, cohorts]);
 
     const [draftUnits, setDraftUnits] = useState<ExtendedLearningUnitWithStatus[]>(() => {
         if (cachedDraft?.draftUnits?.length) {
@@ -3148,6 +3144,7 @@ export const ContentBuilderModal: React.FC<ContentBuilderModalProps> = ({
                                                                                             key={u.id}
                                                                                             lesson={u}
                                                                                             packageAssessments={packageAssessments}
+                                                                                            cohorts={resolvedCohorts}
                                                                                             loadingAssessments={loadingAssessments}
                                                                                             isPreviewActive={previewLessonId === u.id}
                                                                                             isDragging={draggedLessonId === u.id}

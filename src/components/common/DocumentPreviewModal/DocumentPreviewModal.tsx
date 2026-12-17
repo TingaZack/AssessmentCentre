@@ -959,6 +959,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                     </span>
                     {hasMultiple && <span>Use ← / → keys to switch documents • Esc to close</span>}
                 </div>
+
             </div>
         </div>,
         targetContainer
