@@ -1,6 +1,6 @@
 // src/pages/FacilitatorDashboard/AssessmentManager/AssessmentManager.tsx
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
     Plus, Calendar, FileText, Trash2, Edit, AlertCircle,
     Search, Filter, Copy, Clock, Video, GraduationCap, Users, RefreshCw,
@@ -14,7 +14,6 @@ import { ToastContainer, useToast } from '../../../components/common/Toast/Toast
 import { StatusModal } from '../../../components/common/StatusModal/StatusModal';
 import Loader from '../../../components/common/Loader/Loader';
 import { useStickyDockOffset } from '../../../hooks/useStickyDockOffset';
-// import '../../../components/views/DashboardOverview/DashboardOverview.css';
 
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
 const DEFAULT_PAGE_SIZE = 25;
@@ -55,7 +54,7 @@ const AssessmentStatCard: React.FC<{
             type={onClick ? 'button' : undefined}
             onClick={onClick}
             className={`do-card do-t-${tone} ${onClick ? 'is-link' : ''}`}
-            style={{ ['--i' as any]: index }}
+            style={{ ['--i' as any]: index, borderRadius: 0 }}
         >
             <span className="do-card__top">
                 <span className="do-card__icon">{icon}</span>
@@ -82,8 +81,11 @@ export const AssessmentManager: React.FC = () => {
         user,
         assessments,
         cohorts = [],
+        staff = [],
         isFetchingAssessments,
         fetchAssessments,
+        fetchCohorts,
+        fetchStaff,
         duplicateAssessment,
         deleteAssessment
     } = useStore() as any;
@@ -100,7 +102,7 @@ export const AssessmentManager: React.FC = () => {
     const filterProgramme = searchParams.get('prog') || 'all';
     const filterCohort = searchParams.get('cohort') || 'all';
     const groupBy = (searchParams.get('group') as 'none' | 'cohort') || 'none';
-    const sortBy = (searchParams.get('sort') as 'date' | 'title' | 'status' | 'type') || 'date';
+    const sortBy = (searchParams.get('sort') as 'date' | 'title' | 'author' | 'status' | 'type') || 'date';
     const sortOrder = (searchParams.get('order') as 'asc' | 'desc') || 'desc';
 
     const rawLimit = parseInt(searchParams.get('limit') || String(DEFAULT_PAGE_SIZE), 10);
@@ -178,7 +180,94 @@ export const AssessmentManager: React.FC = () => {
         if (user?.uid) {
             fetchAssessments();
         }
-    }, [user?.uid, fetchAssessments]);
+        if (staff.length === 0 && typeof fetchStaff === 'function') {
+            fetchStaff();
+        }
+        if (cohorts.length === 0 && typeof fetchCohorts === 'function') {
+            fetchCohorts();
+        }
+    }, [user?.uid, fetchAssessments, staff.length, cohorts.length, fetchStaff, fetchCohorts]);
+
+    // ─── STAFF & AUTHOR RESOLUTION ───
+    const staffLookup = useMemo(() => {
+        const map = new Map<string, any>();
+        (staff || []).forEach((s: any) => {
+            if (s.id) map.set(String(s.id), s);
+            if (s.authUid) map.set(String(s.authUid), s);
+            if (s.uid) map.set(String(s.uid), s);
+            if (s.email) map.set(String(s.email).toLowerCase(), s);
+        });
+        return map;
+    }, [staff]);
+
+    const myStaffIds = useMemo(() => {
+        const ids = new Set<string>();
+        if (user?.uid) ids.add(String(user.uid));
+        if (user?.email) {
+            const match = staffLookup.get(String(user.email).toLowerCase());
+            if (match?.id) ids.add(String(match.id));
+        }
+        if (user?.uid) {
+            const matchByUid = staffLookup.get(String(user.uid));
+            if (matchByUid?.id) ids.add(String(matchByUid.id));
+        }
+        return ids;
+    }, [user?.uid, user?.email, staffLookup]);
+
+    const isCreatorOf = useCallback(
+        (test: any) => {
+            const candidates = [test.createdBy, test.authorId, test.facilitatorId].filter(Boolean).map(String);
+            return candidates.some(id => myStaffIds.has(id));
+        },
+        [myStaffIds]
+    );
+
+    const resolveAuthor = useCallback(
+        (test: any): { name: string; roleLabel: string; isYou: boolean; coAuthorCount: number } => {
+            const isYou = isCreatorOf(test);
+            const authorId = test.createdBy || test.authorId || test.facilitatorId;
+            const authorEmail = test.createdByEmail || test.authorEmail;
+
+            const matchedStaff =
+                (authorId && staffLookup.get(String(authorId))) ||
+                (authorEmail && staffLookup.get(String(authorEmail).toLowerCase()));
+
+            const explicitName =
+                test.createdByName ||
+                test.authorName ||
+                test.creatorName ||
+                test.facilitatorName;
+
+            const resolvedName =
+                matchedStaff?.fullName ||
+                (matchedStaff?.firstName || matchedStaff?.lastName
+                    ? `${matchedStaff.firstName || ''} ${matchedStaff.lastName || ''}`.trim()
+                    : '') ||
+                explicitName ||
+                (isYou ? user?.fullName || user?.email || 'Current User' : 'System / Legacy');
+
+            const rawRole = matchedStaff?.role || test.createdByRole || '';
+            const roleLabel = rawRole
+                ? String(rawRole).replace(/_/g, ' ')
+                : matchedStaff
+                    ? 'Faculty'
+                    : explicitName
+                        ? 'Author'
+                        : 'Archived Meta';
+
+            const collaborators = Array.isArray(test.collaboratorIds)
+                ? test.collaboratorIds.filter((id: string) => id && id !== authorId)
+                : [];
+
+            return {
+                name: resolvedName,
+                roleLabel,
+                isYou,
+                coAuthorCount: collaborators.length,
+            };
+        },
+        [isCreatorOf, staffLookup, user?.fullName, user?.email]
+    );
 
     // ─── COHORT LOOKUP HELPER (Handles multi-cohort arrays + legacy single cohortId) ───
     const cohortMap = useMemo(() => {
@@ -200,9 +289,7 @@ export const AssessmentManager: React.FC = () => {
 
     // ─── ACTION HANDLERS ───
     const initiateDelete = (assessment: any) => {
-        const isCreator = assessment.createdBy === user?.uid || assessment.facilitatorId === user?.uid;
-
-        if (!isCreator && user?.role !== 'admin' && !(user as any)?.isSuperAdmin) {
+        if (!isCreatorOf(assessment) && user?.role !== 'admin' && !(user as any)?.isSuperAdmin) {
             toast.error("Access Denied: Only the original creator or an Admin can delete this workbook.");
             return;
         }
@@ -283,12 +370,14 @@ export const AssessmentManager: React.FC = () => {
                 .map(id => cohortMap.get(id)?.name || '')
                 .join(' ')
                 .toLowerCase();
+            const authorNameLower = resolveAuthor(test).name.toLowerCase();
 
             const matchesSearch =
                 (test.title || '').toLowerCase().includes(searchLower) ||
                 test.moduleInfo?.qualificationTitle?.toLowerCase().includes(searchLower) ||
                 test.moduleInfo?.moduleNumber?.toLowerCase().includes(searchLower) ||
-                assignedCohortNames.includes(searchLower);
+                assignedCohortNames.includes(searchLower) ||
+                authorNameLower.includes(searchLower);
 
             const matchesType = filterType === 'all' || test.type === filterType;
             const matchesStatus = filterStatus === 'all' || test.status === filterStatus;
@@ -308,6 +397,9 @@ export const AssessmentManager: React.FC = () => {
                 case 'title':
                     comparison = (a.title || '').localeCompare(b.title || '');
                     break;
+                case 'author':
+                    comparison = resolveAuthor(a).name.localeCompare(resolveAuthor(b).name);
+                    break;
                 case 'date': {
                     const dateA = new Date(a.lastUpdated || a.createdAt || 0).getTime();
                     const dateB = new Date(b.lastUpdated || b.createdAt || 0).getTime();
@@ -325,7 +417,7 @@ export const AssessmentManager: React.FC = () => {
         });
 
         return filtered;
-    }, [assessments, urlSearch, filterType, filterStatus, filterProgramme, filterCohort, sortBy, sortOrder, cohortMap]);
+    }, [assessments, urlSearch, filterType, filterStatus, filterProgramme, filterCohort, sortBy, sortOrder, cohortMap, resolveAuthor]);
 
     // ─── COHORT GROUPING ENGINE (Handles Multi-Cohort Expansion) ───
     const cohortGroups = useMemo(() => {
@@ -393,12 +485,13 @@ export const AssessmentManager: React.FC = () => {
             ? new Date(lastUpdateStr).toLocaleString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
             : '—';
 
-        const isCreator = test.createdBy === user?.uid || test.facilitatorId === user?.uid;
-        const canDelete = isAdminUser || isCreator;
-        const isCollaborator = test.collaboratorIds?.includes(user?.uid || '');
+        const creatorOwned = isCreatorOf(test);
+        const canDelete = isAdminUser || creatorOwned;
+        const isCollaborator = Array.isArray(test.collaboratorIds) && Array.from(myStaffIds).some(id => test.collaboratorIds.includes(id));
         const isProctoredAssessment = test.requiresInvigilation || test.isProctored;
         const assignedIds = getAssessmentCohortIds(test);
         const primaryCohortName = assignedIds.length > 0 ? (cohortMap.get(assignedIds[0])?.name || 'Assigned Cohort') : null;
+        const author = resolveAuthor(test);
 
         const rowTone =
             test.status === 'active'
@@ -449,7 +542,28 @@ export const AssessmentManager: React.FC = () => {
                     </div>
                 </td>
 
-                {/* 2. Type & Proctoring */}
+                {/* 2. Author */}
+                <td>
+                    <div className="do-cell-stack">
+                        <span className="do-cell-stack__main" title={author.name}>
+                            {author.name}
+                            {author.isYou && (
+                                <span
+                                    className="do-status do-t-ok"
+                                    style={{ padding: '1px 5px', fontSize: '0.56rem', marginLeft: 4 }}
+                                >
+                                    You
+                                </span>
+                            )}
+                        </span>
+                        <span className="do-cell-stack__sub" style={{ textTransform: 'capitalize' }}>
+                            {author.roleLabel}
+                            {author.coAuthorCount > 0 && ` · +${author.coAuthorCount} co-author${author.coAuthorCount > 1 ? 's' : ''}`}
+                        </span>
+                    </div>
+                </td>
+
+                {/* 3. Type & Proctoring */}
                 <td>
                     <div className="do-cell-stack" style={{ alignItems: 'flex-start' }}>
                         <span className={`do-status ${test.type === 'formative' ? 'do-t-info' : 'do-t-ok'}`}>
@@ -463,7 +577,7 @@ export const AssessmentManager: React.FC = () => {
                     </div>
                 </td>
 
-                {/* 3. Status & Pending Marking */}
+                {/* 4. Status & Pending Marking */}
                 <td>
                     <div className="do-cell-stack" style={{ alignItems: 'flex-start' }}>
                         <span className={`do-status ${rowTone}`}>
@@ -477,7 +591,7 @@ export const AssessmentManager: React.FC = () => {
                     </div>
                 </td>
 
-                {/* 4. Schedule & Last Updated */}
+                {/* 5. Schedule & Last Updated */}
                 <td>
                     <div className="do-cell-stack">
                         {test.scheduledDate ? (
@@ -497,14 +611,14 @@ export const AssessmentManager: React.FC = () => {
                     </div>
                 </td>
 
-                {/* 5. Uniform Single-Row Actions */}
+                {/* 6. Uniform Single-Row Actions */}
                 <td style={{ textAlign: 'right' }}>
                     <div className="do-act-row">
                         <button
                             type="button"
                             className="do-btn do-btn--ink"
                             onClick={() => navigate(`/facilitator/assessments/builder/${test.id}`)}
-                            title={isCollaborator && !isCreator ? "Edit Shared Assessment" : "Open in Assessment Builder"}
+                            title={isCollaborator && !creatorOwned ? "Edit Shared Assessment" : "Open in Assessment Builder"}
                             disabled={isProcessing}
                         >
                             <Edit size={12} /> Builder
@@ -644,7 +758,7 @@ export const AssessmentManager: React.FC = () => {
                             <Search size={14} />
                             <input
                                 type="text"
-                                placeholder="Search title, module or cohort…"
+                                placeholder="Search title, author, module or cohort…"
                                 value={localSearch}
                                 onChange={e => setLocalSearch(e.target.value)}
                                 style={{ width: '100%' }}
@@ -714,6 +828,7 @@ export const AssessmentManager: React.FC = () => {
                             <select value={sortBy} onChange={e => updateUrlParam('sort', e.target.value)}>
                                 <option value="date">Date Updated</option>
                                 <option value="title">Title</option>
+                                <option value="author">Author</option>
                                 <option value="status">Status</option>
                                 <option value="type">Type</option>
                             </select>
@@ -818,15 +933,17 @@ export const AssessmentManager: React.FC = () => {
                                         <div className="do-table-scroll" style={{ maxHeight: 420 }}>
                                             <table className="mlab-table do-table--fixed">
                                                 <colgroup>
-                                                    <col style={{ width: '38%' }} />
+                                                    <col style={{ width: '31%' }} />
                                                     <col style={{ width: '16%' }} />
-                                                    <col style={{ width: '11%' }} />
-                                                    <col style={{ width: '17%' }} />
-                                                    <col style={{ width: '18%' }} />
+                                                    <col style={{ width: '13%' }} />
+                                                    <col style={{ width: '10%' }} />
+                                                    <col style={{ width: '15%' }} />
+                                                    <col style={{ width: '15%' }} />
                                                 </colgroup>
                                                 <thead>
                                                     <tr>
                                                         <th>Assessment Title</th>
+                                                        <th>Author</th>
                                                         <th>Type &amp; Mode</th>
                                                         <th>Status</th>
                                                         <th>Schedule &amp; Updated</th>
@@ -857,15 +974,17 @@ export const AssessmentManager: React.FC = () => {
                     <div className="do-table-scroll">
                         <table className="mlab-table do-table--fixed">
                             <colgroup>
-                                <col style={{ width: '38%' }} />
+                                <col style={{ width: '31%' }} />
                                 <col style={{ width: '16%' }} />
-                                <col style={{ width: '11%' }} />
-                                <col style={{ width: '17%' }} />
-                                <col style={{ width: '18%' }} />
+                                <col style={{ width: '13%' }} />
+                                <col style={{ width: '10%' }} />
+                                <col style={{ width: '15%' }} />
+                                <col style={{ width: '15%' }} />
                             </colgroup>
                             <thead>
                                 <tr>
                                     <th>Assessment Title</th>
+                                    <th>Author</th>
                                     <th>Type &amp; Mode</th>
                                     <th>Status</th>
                                     <th>Schedule &amp; Updated</th>
@@ -877,7 +996,7 @@ export const AssessmentManager: React.FC = () => {
                                     paginatedAssessments.map((test: any) => renderAssessmentRow(test, test.id))
                                 ) : (
                                     <tr>
-                                        <td colSpan={5}>
+                                        <td colSpan={6}>
                                             <div className="do-empty" style={{ flexDirection: 'column', gap: '0.75rem', padding: '2.5rem 1rem' }}>
                                                 {assessments.length === 0 ? (
                                                     <>
