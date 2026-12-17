@@ -41,7 +41,7 @@ import "mathlive";
 (window as any).katex = katex;
 
 import { ToastContainer, useToast } from "../../../components/common/Toast/Toast";
-import { StatusModal } from "../../../components/common/StatusModal/StatusModal";
+import { StatusModal, type StatusType } from "../../../components/common/StatusModal/StatusModal";
 import { createPortal } from "react-dom";
 import JSZip from "jszip";
 
@@ -55,6 +55,23 @@ const cleanUndefined = (obj: any): any => {
         cleaned[key] = value === undefined ? null : cleanUndefined(value);
     }
     return cleaned;
+};
+
+// Safely commits >500 Firestore writes/deletes in chunks of 400
+const commitInChunks = async (ops: Array<(batch: ReturnType<typeof writeBatch>) => void>) => {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+        const batch = writeBatch(db);
+        ops.slice(i, i + CHUNK_SIZE).forEach((op) => op(batch));
+        await batch.commit();
+    }
+};
+
+// Returns true only when a learner has NOT started, answered, or submitted anything
+const isUnstartedSubmission = (data: any): boolean => {
+    const st = String(data?.status || "").toLowerCase();
+    const hasAnswers = Boolean(data?.answers && Object.keys(data.answers).length > 0);
+    return (st === "not_started" || st === "upcoming" || !st) && !hasAnswers && !data?.submittedAt && !data?.grading?.gradedAt;
 };
 
 // Custom Debounce Hook to protect KaTeX from Quill's DOM re-renders
@@ -165,6 +182,7 @@ export interface AssessmentBlock {
     allowedFileTypes?: "all" | "image" | "document" | "video" | "presentation";
     codeLanguage?: "javascript" | "python" | "html" | "sql" | "other";
     criteria?: string[];
+    archivedCriteriaIndices?: number[];
     requireTimeTracking?: boolean;
     requirePerCriterionTiming?: boolean;
     requireObservationDeclaration?: boolean;
@@ -339,6 +357,23 @@ export const AssessmentBuilder: React.FC = () => {
 
     const [blockToRemove, setBlockToRemove] = useState<string | null>(null);
     const [showResetConfirm, setShowResetConfirm] = useState(false);
+    const [showRevokeModal, setShowRevokeModal] = useState(false);
+    const [isRevoking, setIsRevoking] = useState(false);
+    const [confirmModal, setConfirmModal] = useState<{
+        type: StatusType;
+        title: string;
+        message: string;
+        confirmText: string;
+        cancelText?: string;
+        onConfirm: () => void;
+    } | null>(null);
+    const [revokeStats, setRevokeStats] = useState<{
+        loading: boolean;
+        total: number;
+        unstarted: number;
+        inProgress: number;
+        submittedOrGraded: number;
+    }>({ loading: false, total: 0, unstarted: 0, inProgress: 0, submittedOrGraded: 0 });
 
     const [assessmentStatus, setAssessmentStatus] = useState<AssessmentStatusType>("draft");
     const [sendNotification, setSendNotification] = useState(true);
@@ -358,6 +393,7 @@ export const AssessmentBuilder: React.FC = () => {
 
     const [cohortIds, setCohortIds] = useState<string[]>([]);
     const [notifiedCohortIds, setNotifiedCohortIds] = useState<string[]>([]);
+    const [revokedLearnerIds, setRevokedLearnerIds] = useState<string[]>([]);
 
     const [collaboratorIds, setCollaboratorIds] = useState<string[]>([]);
     const [instructions, setInstructions] = useState("");
@@ -437,9 +473,7 @@ export const AssessmentBuilder: React.FC = () => {
         }
     };
 
-    const handleClone = () => {
-        if (!window.confirm("Duplicate this workbook? You will be redirected to a new, unsaved copy.")) return;
-
+    const executeClone = () => {
         const cloneData = {
             title: title + " (Copy)",
             type, moduleType, instructions, requiresInvigilation, isOpenBook, referenceManualUrl, showModuleHeader,
@@ -447,17 +481,31 @@ export const AssessmentBuilder: React.FC = () => {
             selectedProgrammeId, selectedModuleCode, topics, blocks, releaseState, selectedSurveyId, passPercentage,
             latePolicy, devicePolicy
         };
-
         navigate('/facilitator/assessments/builder', { state: { cloneData } });
+    };
+
+    const handleClone = () => {
+        setConfirmModal({
+            type: 'info',
+            title: 'Clone Workbook?',
+            message: 'Duplicate this workbook? You will be redirected to a new, unsaved copy.',
+            confirmText: 'Yes, Clone Workbook',
+            onConfirm: () => {
+                setConfirmModal(null);
+                executeClone();
+            },
+        });
     };
 
     useEffect(() => {
         if (!assessmentId) return;
         const checkSubmissions = async () => {
             try {
-                const q = query(collection(db, "learner_submissions"), where("assessmentId", "==", assessmentId), limit(1));
+                const q = query(collection(db, "learner_submissions"), where("assessmentId", "==", assessmentId));
                 const snap = await getDocs(q);
-                setHasSubmissions(!snap.empty);
+                // Only lock structure if at least one learner has actually started or submitted
+                const hasRealWork = snap.docs.some((d) => !isUnstartedSubmission(d.data()));
+                setHasSubmissions(hasRealWork);
             } catch (e) {
                 console.error("Failed to check for submissions", e);
             }
@@ -557,6 +605,7 @@ export const AssessmentBuilder: React.FC = () => {
                     setTitle(d.title || "");
                     setCohortIds(d.cohortIds || (d.cohortId ? [d.cohortId] : []));
                     setNotifiedCohortIds(d.notifiedCohortIds || []);
+                    setRevokedLearnerIds(Array.isArray(d.revokedLearnerIds) ? d.revokedLearnerIds : []);
                     setCollaboratorIds(d.collaboratorIds || []);
                     setCreatorId(d.createdBy || d.facilitatorId || currentUid);
                     setPublisherId(d.publishedBy || null);
@@ -685,7 +734,7 @@ export const AssessmentBuilder: React.FC = () => {
         setSaveStatus("unsaved");
 
         const t = setTimeout(() => {
-            if (saveStatus === "unsaved" && !loading) {
+            if (!loading) {
                 handleSave(statusRef.current, true);
             }
         }, 15000);
@@ -1007,6 +1056,7 @@ export const AssessmentBuilder: React.FC = () => {
 
                 if (b.type === "checklist") {
                     c.criteria = b.criteria || [];
+                    c.archivedCriteriaIndices = Array.isArray(b.archivedCriteriaIndices) ? b.archivedCriteriaIndices : [];
                     c.requireTimeTracking = b.requireTimeTracking !== false;
                     c.requirePerCriterionTiming = b.requirePerCriterionTiming !== false;
                     c.requireObservationDeclaration = b.requireObservationDeclaration !== false;
@@ -1053,11 +1103,6 @@ export const AssessmentBuilder: React.FC = () => {
                 else if (!isAssignmentType && releaseState === "upcoming") finalStatus = "upcoming";
                 else finalStatus = "active";
             } else if (status === "force_draft") {
-                if (!window.confirm("Are you sure you want to unpublish this workbook? It will be hidden from learners and reverted to a Draft.")) {
-                    setSaveStatus("saved");
-                    setLoading(false);
-                    return;
-                }
                 finalStatus = "draft";
                 finalScheduledDate = null;
                 setReleaseState("active");
@@ -1183,60 +1228,109 @@ export const AssessmentBuilder: React.FC = () => {
 
             const payload = cleanUndefined(rawPayload);
 
-            const batch = writeBatch(db);
+            // Prune notifiedCohortIds for any cohorts that were unchecked
+            payload.notifiedCohortIds = (payload.notifiedCohortIds || []).filter((cid: string) =>
+                cohortIds.includes(cid)
+            );
 
+            const batchOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
             const assessmentRef = doc(db, "assessments", targetDocId);
-            batch.set(assessmentRef, payload, { merge: true });
+            batchOps.push((b) => b.set(assessmentRef, payload, { merge: true }));
 
-            if (["active", "scheduled", "upcoming", "completed"].includes(finalStatus)) {
+            let revokedCount = 0;
+            let preservedCount = 0;
+
+            // Fetch all existing learner_submissions for this assessment
+            const existingSubQuery = query(collection(db, "learner_submissions"), where("assessmentId", "==", targetDocId));
+            const existingSubSnap = await getDocs(existingSubQuery);
+            const existingIds = new Set(existingSubSnap.docs.map((d) => d.id));
+
+            if (finalStatus === "draft") {
+                // UNPUBLISH: Remove all unstarted submissions so they disappear from ViewPortfolio
+                existingSubSnap.docs.forEach((subDoc) => {
+                    if (isUnstartedSubmission(subDoc.data())) {
+                        batchOps.push((b) => b.delete(subDoc.ref));
+                        revokedCount++;
+                    } else {
+                        preservedCount++;
+                    }
+                });
+            } else if (["active", "scheduled", "upcoming", "completed"].includes(finalStatus)) {
+                const selectedCohortSet = new Set(cohortIds);
+
+                // 1. Revoke unstarted submissions belonging to cohorts that were UNCHECKED
+                existingSubSnap.docs.forEach((subDoc) => {
+                    const subData = subDoc.data();
+                    if (subData.cohortId && !selectedCohortSet.has(subData.cohortId)) {
+                        if (isUnstartedSubmission(subData)) {
+                            batchOps.push((b) => b.delete(subDoc.ref));
+                            revokedCount++;
+                        } else {
+                            preservedCount++;
+                        }
+                    }
+                });
+
+                // 2. Assign / sync active enrollments in selected cohorts
                 const allEnrollments: any[] = [];
                 for (const cid of cohortIds) {
                     const enrolQuery = query(collection(db, "enrollments"), where("cohortId", "==", cid), where("status", "==", "active"));
                     const enrolSnap = await getDocs(enrolQuery);
-                    enrolSnap.docs.forEach(d => allEnrollments.push({ id: d.id, ...d.data() }));
+                    enrolSnap.docs.forEach((d) => allEnrollments.push({ id: d.id, ...d.data() }));
                 }
 
-                if (allEnrollments.length > 0) {
-                    const existingSubQuery = query(collection(db, "learner_submissions"), where("assessmentId", "==", targetDocId));
-                    const existingSubSnap = await getDocs(existingSubQuery);
-                    const existingIds = new Set(existingSubSnap.docs.map((d) => d.id));
+                const revokedSet = new Set(revokedLearnerIds);
+                allEnrollments.forEach((enrol) => {
+                    const targetLearnerId = enrol.learnerId || enrol.id;
+                    const targetAuthUid = enrol.authUid || targetLearnerId;
+                    if (revokedSet.has(targetLearnerId) || revokedSet.has(targetAuthUid)) return;
 
-                    allEnrollments.forEach((enrol) => {
-                        const targetLearnerId = enrol.learnerId || enrol.id;
-                        const sid = `${enrol.cohortId}_${targetLearnerId}_${targetDocId}`;
-                        const ref = doc(db, "learner_submissions", sid);
+                    const sid = `${enrol.cohortId}_${targetLearnerId}_${targetDocId}`;
+                    const ref = doc(db, "learner_submissions", sid);
 
-                        const subData: any = cleanUndefined({
-                            title: payload.title,
-                            type: payload.type,
-                            moduleType: payload.moduleType,
-                            totalMarks: payload.totalMarks,
-                            moduleNumber: payload.moduleInfo?.moduleNumber || "",
-                            updatedAt: new Date().toISOString()
-                        });
+                    const subData: any = cleanUndefined({
+                        title: payload.title,
+                        type: payload.type,
+                        moduleType: payload.moduleType,
+                        totalMarks: payload.totalMarks,
+                        moduleNumber: payload.moduleInfo?.moduleNumber || "",
+                        updatedAt: new Date().toISOString()
+                    });
 
-                        if (!existingIds.has(sid)) {
-                            batch.set(ref, cleanUndefined({
+                    if (!existingIds.has(sid)) {
+                        batchOps.push((b) =>
+                            b.set(ref, cleanUndefined({
                                 ...subData,
                                 learnerId: targetLearnerId,
                                 enrollmentId: enrol.id,
-                                authUid: targetLearnerId,
+                                authUid: targetAuthUid,
                                 assessmentId: targetDocId,
                                 cohortId: enrol.cohortId,
-                                status: "not_started",
+                                status: finalStatus === "upcoming" ? "upcoming" : "not_started",
                                 assignedAt: new Date().toISOString(),
                                 marks: 0,
                                 createdAt: new Date().toISOString(),
                                 createdBy: currentUserId || "System",
-                            }));
-                        } else {
-                            batch.set(ref, subData, { merge: true });
-                        }
-                    });
-                }
+                            }))
+                        );
+                    } else {
+                        batchOps.push((b) => b.set(ref, subData, { merge: true }));
+                    }
+                });
             }
 
-            await batch.commit();
+            await commitInChunks(batchOps);
+
+            if (finalStatus === "draft") {
+                setHasSubmissions(preservedCount > 0);
+            }
+            if (!isAutoSave && (revokedCount > 0 || preservedCount > 0)) {
+                if (preservedCount > 0) {
+                    toast.info(`Removed ${revokedCount} unstarted assignment(s). ${preservedCount} record(s) with learner work were preserved.`);
+                } else if (revokedCount > 0) {
+                    toast.info(`Removed ${revokedCount} unstarted assignment(s) from learner portfolios.`);
+                }
+            }
 
             if (isReadyToNotify && unnotifiedCohorts.length > 0 && !isAutoSave) {
                 if (sendNotification) {
@@ -1305,6 +1399,111 @@ export const AssessmentBuilder: React.FC = () => {
             if (prev.includes(staffId)) return prev.filter(id => id !== staffId);
             return [...prev, staffId];
         });
+    };
+
+    const handleOpenRevokeModal = async () => {
+        if (!assessmentId) return;
+        setShowRevokeModal(true);
+        setRevokeStats({ loading: true, total: 0, unstarted: 0, inProgress: 0, submittedOrGraded: 0 });
+        try {
+            const snap = await getDocs(
+                query(collection(db, "learner_submissions"), where("assessmentId", "==", assessmentId))
+            );
+            let unstarted = 0;
+            let inProgress = 0;
+            let submittedOrGraded = 0;
+            snap.docs.forEach((d) => {
+                const data = d.data();
+                if (isUnstartedSubmission(data)) unstarted++;
+                else if (String(data?.status || "").toLowerCase() === "in_progress") inProgress++;
+                else submittedOrGraded++;
+            });
+            setRevokeStats({
+                loading: false,
+                total: snap.size,
+                unstarted,
+                inProgress,
+                submittedOrGraded,
+            });
+        } catch (err) {
+            console.error("Failed to inspect submissions:", err);
+            toast.error("Failed to load assignment summary.");
+            setShowRevokeModal(false);
+        }
+    };
+
+    const executeRevokeAction = async (mode: "revoke_unstarted" | "delete_assessment" | "force_delete_all") => {
+        if (!assessmentId) return;
+        setIsRevoking(true);
+        try {
+            const snap = await getDocs(
+                query(collection(db, "learner_submissions"), where("assessmentId", "==", assessmentId))
+            );
+            const ops: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+            let deletedCount = 0;
+            let keptCount = 0;
+
+            snap.docs.forEach((d) => {
+                const unstarted = isUnstartedSubmission(d.data());
+                if (mode === "force_delete_all" || unstarted) {
+                    ops.push((b) => b.delete(d.ref));
+                    deletedCount++;
+                } else {
+                    keptCount++;
+                }
+            });
+
+            if (autoCloseTaskId) {
+                try {
+                    const cancelTask = httpsCallable(getFunctions(), "cancelAssessmentSweep");
+                    await cancelTask({ taskId: autoCloseTaskId });
+                } catch { /* ignore if already cleared */ }
+            }
+
+            const shouldDeleteTemplate =
+                mode === "force_delete_all" || (mode === "delete_assessment" && keptCount === 0);
+
+            if (shouldDeleteTemplate) {
+                ops.push((b) => b.delete(doc(db, "assessments", assessmentId)));
+                await commitInChunks(ops);
+                toast.success(`Assessment deleted and ${deletedCount} portfolio assignment(s) removed.`);
+                setShowRevokeModal(false);
+                navigate("/facilitator/assessments", { replace: true });
+                return;
+            }
+
+            // Revert to draft & clear cohort assignments if revoking all unstarted
+            ops.push((b) =>
+                b.set(
+                    doc(db, "assessments", assessmentId),
+                    {
+                        status: "draft",
+                        cohortIds: [],
+                        notifiedCohortIds: [],
+                        autoCloseTaskId: null,
+                        lastUpdated: new Date().toISOString(),
+                        lastUpdatedBy: user?.uid || null,
+                    },
+                    { merge: true }
+                )
+            );
+            await commitInChunks(ops);
+            setAssessmentStatus("draft");
+            setCohortIds([]);
+            setNotifiedCohortIds([]);
+            setHasSubmissions(keptCount > 0);
+            setShowRevokeModal(false);
+            toast.success(
+                keptCount > 0
+                    ? `Revoked ${deletedCount} unstarted assignment(s). ${keptCount} active/graded record(s) preserved.`
+                    : `Revoked ${deletedCount} assignment(s) and reverted workbook to Draft.`
+            );
+        } catch (err: any) {
+            console.error("Revoke action failed:", err);
+            toast.error(`Revoke failed: ${err.message}`);
+        } finally {
+            setIsRevoking(false);
+        }
     };
 
     const activeProgramme = programmes.find((p) => p.id === selectedProgrammeId);
@@ -1414,10 +1613,35 @@ export const AssessmentBuilder: React.FC = () => {
 
                     {/* UNPUBLISH BUTTON */}
                     {isDeployed && (
-                        <Tooltip content="Revert to Draft (Hide from Learners)" placement="bottom">
-                            <button className="ab-btn ab-btn-ghost" style={{ color: '#ef4444' }} onClick={() => handleSave("force_draft")}>
+                        <Tooltip content="Revert to Draft & Remove Unstarted Assignments" placement="bottom">
+                            <button
+                                className="ab-btn ab-btn-ghost"
+                                style={{ color: '#f59e0b' }}
+                                onClick={() =>
+                                    setConfirmModal({
+                                        type: 'warning',
+                                        title: 'Unpublish Workbook?',
+                                        message: 'Unpublishing will revert this workbook to Draft and remove all unstarted assignments from learner portfolios. Submissions with learner work will be preserved.',
+                                        confirmText: 'Yes, Unpublish',
+                                        onConfirm: () => {
+                                            setConfirmModal(null);
+                                            handleSave("force_draft");
+                                        },
+                                    })
+                                }
+                            >
                                 <EyeOff size={15} />
                                 <span className="ab-hide-mobile">Unpublish</span>
+                            </button>
+                        </Tooltip>
+                    )}
+
+                    {/* REVOKE / DELETE BUTTON */}
+                    {assessmentId && (
+                        <Tooltip content="Revoke assigned submissions or delete this assessment" placement="bottom">
+                            <button className="ab-btn ab-btn-ghost" style={{ color: '#ef4444' }} onClick={handleOpenRevokeModal}>
+                                <Trash2 size={15} />
+                                <span className="ab-hide-mobile">Revoke / Delete</span>
                             </button>
                         </Tooltip>
                     )}
@@ -2037,6 +2261,16 @@ export const AssessmentBuilder: React.FC = () => {
                                     <BlockCard
                                         onTemplateChange={handleTemplateChange}
                                         key={b.id} block={b} index={idx} total={blocks.length} topics={topics} focused={focusedBlock === b.id} isDeployed={isDeployed}
+                                        hasSubmissions={hasSubmissions}
+                                        onConfirmAction={(cfg) =>
+                                            setConfirmModal({
+                                                ...cfg,
+                                                onConfirm: () => {
+                                                    setConfirmModal(null);
+                                                    cfg.onConfirm();
+                                                },
+                                            })
+                                        }
                                         onFocus={() => setFocusedBlock(b.id)} onUpdate={updateBlock} onUpdateFn={updateBlockFn} onUpdateOption={updateOption} onRemove={removeBlock} onMove={moveBlock}
                                         isLockedStructure={isLockedStructure}
                                     />
@@ -2059,15 +2293,22 @@ export const AssessmentBuilder: React.FC = () => {
                 <CohortFormModal onClose={() => setShowCohortModal(false)} onSave={handleSaveNewCohort} />
             )}
 
-            {blockToRemove && (
+            {blockToRemove && createPortal(
                 <StatusModal
-                    type="error"
-                    title="Remove Block"
-                    message="Are you sure you want to remove this block from the assessment?"
-                    confirmText="Remove"
+                    type={isDeployed || hasSubmissions ? "warning" : "error"}
+                    title={isDeployed ? "Remove Block from Live Assessment?" : "Remove Block"}
+                    message={
+                        hasSubmissions
+                            ? "WARNING: Learners have already started or submitted this assessment. Removing this checklist block will permanently remove it from the workbook and any existing learner answers/observations for this block will no longer display. Click Update afterward to save. Are you sure?"
+                            : isDeployed
+                                ? "This assessment is currently live/published (no learner work yet). Are you sure you want to remove this block? Remember to click Update to save."
+                                : "Are you sure you want to remove this block from the assessment?"
+                    }
+                    confirmText="Yes, Remove Block"
                     onClose={executeRemoveBlock}
                     onCancel={() => setBlockToRemove(null)}
-                />
+                />,
+                document.body
             )}
 
             {showResetConfirm && (
@@ -2079,6 +2320,119 @@ export const AssessmentBuilder: React.FC = () => {
                     onClose={executeResetModuleInfo}
                     onCancel={() => setShowResetConfirm(false)}
                 />
+            )}
+
+            {confirmModal && createPortal(
+                <StatusModal
+                    type={confirmModal.type}
+                    title={confirmModal.title}
+                    message={confirmModal.message}
+                    confirmText={confirmModal.confirmText}
+                    cancelText={confirmModal.cancelText || 'Cancel'}
+                    onClose={confirmModal.onConfirm}
+                    onCancel={() => setConfirmModal(null)}
+                />,
+                document.body
+            )}
+
+            {/* REVOKE / DELETE ASSESSMENT MODAL */}
+            {showRevokeModal && createPortal(
+                <div className="mlab-modal-overlay" onClick={() => !isRevoking && setShowRevokeModal(false)}>
+                    <div className="mlab-modal-window mlab-modal-window--sm" onClick={(e) => e.stopPropagation()}>
+                        <div className="mlab-modal-header" style={{ borderBottomColor: '#fecaca' }}>
+                            <h2 className="mlab-modal-title" style={{ color: '#b91c1c' }}>
+                                <Trash2 size={18} /> Revoke / Delete Assessment
+                            </h2>
+                            <button className="mlab-modal-close" disabled={isRevoking} onClick={() => setShowRevokeModal(false)}>
+                                <X size={20} />
+                            </button>
+                        </div>
+
+                        <div className="mlab-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                            {revokeStats.loading ? (
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', padding: '1.5rem' }}>
+                                    <Loader2 size={18} className="ap-spin" />
+                                    <span>Checking assigned learner portfolios…</span>
+                                </div>
+                            ) : (
+                                <>
+                                    <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '12px', fontSize: '0.84rem' }}>
+                                        <strong style={{ display: 'block', marginBottom: '6px', color: '#073f4e' }}>
+                                            Portfolio Assignment Summary ({revokeStats.total} total)
+                                        </strong>
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', color: '#334155' }}>
+                                            <span>• <strong>{revokeStats.unstarted}</strong> Not Started (safe to revoke immediately)</span>
+                                            <span>• <strong>{revokeStats.inProgress}</strong> In Progress</span>
+                                            <span>• <strong>{revokeStats.submittedOrGraded}</strong> Submitted / Graded / Moderated</span>
+                                        </div>
+                                    </div>
+
+                                    {revokeStats.unstarted > 0 && (
+                                        <button
+                                            type="button"
+                                            className="mlab-btn"
+                                            disabled={isRevoking}
+                                            onClick={() => executeRevokeAction("revoke_unstarted")}
+                                            style={{ background: '#f59e0b', color: '#ffffff', border: 'none', justifyContent: 'center', padding: '10px', fontWeight: 700, cursor: 'pointer' }}
+                                        >
+                                            {isRevoking ? "Revoking…" : `Revoke ${revokeStats.unstarted} Unstarted & Revert to Draft`}
+                                        </button>
+                                    )}
+
+                                    {revokeStats.inProgress === 0 && revokeStats.submittedOrGraded === 0 ? (
+                                        <button
+                                            type="button"
+                                            className="mlab-btn"
+                                            disabled={isRevoking}
+                                            onClick={() => executeRevokeAction("delete_assessment")}
+                                            style={{ background: '#dc2626', color: '#ffffff', border: 'none', justifyContent: 'center', padding: '10px', fontWeight: 700, cursor: 'pointer' }}
+                                        >
+                                            {isRevoking ? "Deleting…" : `Delete Assessment & Remove ${revokeStats.unstarted} Portfolio Item(s)`}
+                                        </button>
+                                    ) : (user?.role === "admin" || user?.isSuperAdmin) ? (
+                                        <div style={{ borderTop: '1px dashed #fca5a5', paddingTop: '10px' }}>
+                                            <p style={{ margin: '0 0 8px 0', fontSize: '0.78rem', color: '#991b1b', lineHeight: 1.4 }}>
+                                                <strong>Warning:</strong> {revokeStats.inProgress + revokeStats.submittedOrGraded} learner(s) have existing work. Only force-delete if this is an accidental duplicate or test assessment.
+                                            </p>
+                                            <button
+                                                type="button"
+                                                className="mlab-btn"
+                                                disabled={isRevoking}
+                                                onClick={() =>
+                                                    setConfirmModal({
+                                                        type: 'error',
+                                                        title: 'Force Delete Assessment & All Submissions?',
+                                                        message: `PERMANENTLY delete this assessment AND all ${revokeStats.total} learner submission(s) (including ${revokeStats.inProgress + revokeStats.submittedOrGraded} with existing work) from ViewPortfolio? This action cannot be undone.`,
+                                                        confirmText: 'Yes, Permanently Delete',
+                                                        cancelText: 'Cancel',
+                                                        onConfirm: () => {
+                                                            setConfirmModal(null);
+                                                            executeRevokeAction("force_delete_all");
+                                                        },
+                                                    })
+                                                }
+                                                style={{ width: '100%', background: '#991b1b', color: '#ffffff', border: 'none', justifyContent: 'center', padding: '10px', fontWeight: 700, cursor: 'pointer' }}
+                                            >
+                                                Admin Force Delete Assessment & All Submissions
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <p style={{ margin: 0, fontSize: '0.78rem', color: '#64748b' }}>
+                                            Because learners have already started or submitted work, only an Admin can permanently delete this assessment.
+                                        </p>
+                                    )}
+                                </>
+                            )}
+                        </div>
+
+                        <div className="mlab-modal-footer">
+                            <button className="mlab-btn mlab-btn--ghost" disabled={isRevoking} onClick={() => setShowRevokeModal(false)}>
+                                Cancel
+                            </button>
+                        </div>
+                    </div>
+                </div>,
+                document.body
             )}
 
             {/* COLLABORATOR MODAL */}
@@ -2276,8 +2630,16 @@ interface BlockCardProps {
     total: number;
     focused: boolean;
     isDeployed: boolean;
+    hasSubmissions: boolean;
     topics: Topic[];
     isLockedStructure: boolean;
+    onConfirmAction: (cfg: {
+        type: StatusType;
+        title: string;
+        message: string;
+        confirmText: string;
+        onConfirm: () => void;
+    }) => void;
     onFocus: () => void;
     onUpdate: (id: string, field: keyof AssessmentBlock, val: any) => void;
     onUpdateFn: (id: string, updater: (prev: AssessmentBlock) => AssessmentBlock) => void;
@@ -2288,7 +2650,7 @@ interface BlockCardProps {
 }
 
 const BlockCard: React.FC<BlockCardProps> = ({
-    block, index, total, focused, topics, isDeployed, isLockedStructure, onFocus, onUpdate, onUpdateFn, onUpdateOption, onRemove, onMove,
+    block, index, total, focused, topics, isDeployed, hasSubmissions, isLockedStructure, onConfirmAction, onFocus, onUpdate, onUpdateFn, onUpdateOption, onRemove, onMove,
     onTemplateChange
 }) => {
     const meta = BLOCK_META[block.type];
@@ -2565,8 +2927,65 @@ const BlockCard: React.FC<BlockCardProps> = ({
         });
     };
 
-    const updateCriterion = (i: number, v: string) => { const c = [...(block.criteria || [])]; c[i] = v; onUpdate(block.id, "criteria", c); };
-    const removeCriterion = (i: number) => onUpdate(block.id, "criteria", (block.criteria || []).filter((_, idx) => idx !== i));
+    const archivedCriteriaSet = new Set<number>(
+        Array.isArray(block.archivedCriteriaIndices) ? block.archivedCriteriaIndices : []
+    );
+
+    const updateCriterion = (i: number, v: string) => {
+        const c = [...(block.criteria || [])];
+        c[i] = v;
+        onUpdate(block.id, "criteria", c);
+    };
+
+    const removeCriterion = (i: number) => {
+        const activeCount = (block.criteria || []).filter((_, idx) => !archivedCriteriaSet.has(idx)).length;
+        if (activeCount <= 1) {
+            toast.warning("A checklist must keep at least one active task criterion.");
+            return;
+        }
+
+        // No learner work yet -> confirm via StatusModal, then hard-delete directly (even while live)
+        if (!hasSubmissions) {
+            onConfirmAction({
+                type: "warning",
+                title: "Remove Task Criterion?",
+                message: `Are you sure you want to remove "${block.criteria?.[i] || `Task criterion ${i + 1}`}" from this checklist? Remember to click ${isDeployed ? "Update" : "Save Draft"} to save your changes.`,
+                confirmText: "Yes, Remove Criterion",
+                onConfirm: () => {
+                    onUpdateFn(block.id, (prev) => {
+                        const nextCriteria = (prev.criteria || []).filter((_, idx) => idx !== i);
+                        const nextArchived = (prev.archivedCriteriaIndices || [])
+                            .filter((idx) => idx !== i)
+                            .map((idx) => (idx > i ? idx - 1 : idx));
+                        return { ...prev, criteria: nextCriteria, archivedCriteriaIndices: nextArchived };
+                    });
+                    toast.info("Criterion removed. Click Update to save changes.");
+                },
+            });
+            return;
+        }
+
+        // Active learner work exists -> soft-remove so evidence_X and criteriaResults[X] never shift
+        onConfirmAction({
+            type: "warning",
+            title: "Remove Checklist Criterion Live?",
+            message: "Learners have already started this assessment. Removing this criterion will hide it from learners and staff while preserving all existing evidence and grades on the remaining criteria. Click Update to apply.",
+            confirmText: "Yes, Remove Criterion",
+            onConfirm: () => {
+                onUpdateFn(block.id, (prev) => ({
+                    ...prev,
+                    archivedCriteriaIndices: Array.from(new Set([...(prev.archivedCriteriaIndices || []), i])),
+                }));
+                toast.info("Criterion hidden from active checklist. Click Update to save.");
+            },
+        });
+    };
+
+    const restoreArchivedCriteria = () => {
+        onUpdate(block.id, "archivedCriteriaIndices", []);
+        toast.info("Hidden checklist criteria restored.");
+    };
+
     const addCriterion = () => onUpdate(block.id, "criteria", [...(block.criteria || []), ""]);
 
     const updateWA = (wi: number, f: "code" | "description", v: string) => { const l = [...(block.workActivities || [])]; l[wi] = { ...l[wi], [f]: v }; onUpdate(block.id, "workActivities", l); };
@@ -2742,10 +3161,14 @@ const BlockCard: React.FC<BlockCardProps> = ({
                     {topic && <span className="ab-block-topic-tag">{topic.code}</span>}
                     {isLockedStructure && <span className="ab-locked-icon" title="Structure Locked"><Lock size={11} /></span>}
                 </div>
-                {!isLockedStructure && (
+                {(!isLockedStructure || block.type === "checklist") && (
                     <div className="ab-block-actions">
-                        <Tooltip content="Move up" placement="top"><button className="ab-ctrl-btn" onClick={(e) => { e.stopPropagation(); onMove(block.id, "up"); }} disabled={index === 0}>↑</button></Tooltip>
-                        <Tooltip content="Move down" placement="top"><button className="ab-ctrl-btn" onClick={(e) => { e.stopPropagation(); onMove(block.id, "down"); }} disabled={index === total - 1}>↓</button></Tooltip>
+                        {!isLockedStructure && (
+                            <>
+                                <Tooltip content="Move up" placement="top"><button className="ab-ctrl-btn" onClick={(e) => { e.stopPropagation(); onMove(block.id, "up"); }} disabled={index === 0}>↑</button></Tooltip>
+                                <Tooltip content="Move down" placement="top"><button className="ab-ctrl-btn" onClick={(e) => { e.stopPropagation(); onMove(block.id, "down"); }} disabled={index === total - 1}>↓</button></Tooltip>
+                            </>
+                        )}
                         <Tooltip content="Delete block" placement="top"><button className="ab-ctrl-btn ab-ctrl-del" onClick={(e) => { e.stopPropagation(); onRemove(block.id); }}><Trash2 size={13} /></button></Tooltip>
                     </div>
                 )}
@@ -2833,23 +3256,109 @@ const BlockCard: React.FC<BlockCardProps> = ({
                         <div className="ab-answer-placeholder"><FileText size={13} /><span>Learner types answer here</span></div>
                     )}
 
-                    <div className="ab-evidence-card" onClick={(e) => e.stopPropagation()} style={{ marginTop: '1rem', marginBottom: '1rem' }}>
-                        <span className="ab-evidence-card-title">Enabled Math Tools for Learner</span>
-                        <div className="ab-evidence-grid">
-                            <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
-                                <input type="checkbox" checked={block.allowGraphing !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowGraphing", e.target.checked)} className="ab-checkbox" style={{ accentColor: '#ec4899' }} />
-                                <span>📈 Desmos Graphing Calculator</span>
-                            </label>
-                            <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
-                                <input type="checkbox" checked={block.allowDrawing !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowDrawing", e.target.checked)} className="ab-checkbox" style={{ accentColor: '#ec4899' }} />
-                                <span>✏️ Freehand Drawing Canvas</span>
-                            </label>
-                            <label className="ab-evidence-row ab-disabled">
-                                <input type="checkbox" checked={true} disabled className="ab-checkbox" style={{ accentColor: '#ec4899' }} />
-                                <span>∑ MathLive Equation Editor (Required)</span>
-                            </label>
+                    {block.type === "mcq" && (
+                        <div className="ab-mcq-options" onClick={(e) => e.stopPropagation()} style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '0.75rem' }}>
+                            {(block.options || []).map((opt, idx) => (
+                                <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    <input
+                                        type="radio"
+                                        name={`correct-${block.id}`}
+                                        checked={(block.correctOption ?? 0) === idx}
+                                        disabled={isDeployed}
+                                        onChange={() => onUpdate(block.id, "correctOption", idx)}
+                                        title="Mark as correct option"
+                                        style={{ accentColor: '#10b981', cursor: isDeployed ? 'not-allowed' : 'pointer' }}
+                                    />
+                                    <span style={{ fontWeight: 700, fontSize: '0.8rem', color: '#64748b', width: '18px' }}>
+                                        {String.fromCharCode(65 + idx)}.
+                                    </span>
+                                    <input
+                                        type="text"
+                                        className="ab-input"
+                                        value={opt}
+                                        disabled={isDeployed}
+                                        placeholder={`Option ${String.fromCharCode(65 + idx)}…`}
+                                        onChange={(e) => onUpdateOption(block.id, idx, e.target.value)}
+                                        style={{ flex: 1 }}
+                                    />
+                                    {!isLockedStructure && (block.options?.length || 0) > 2 && (
+                                        <button
+                                            type="button"
+                                            className="ab-btn-icon-danger"
+                                            title="Remove option"
+                                            onClick={() => {
+                                                const nextOpts = (block.options || []).filter((_, i) => i !== idx);
+                                                onUpdate(block.id, "options", nextOpts);
+                                                if ((block.correctOption ?? 0) >= nextOpts.length) {
+                                                    onUpdate(block.id, "correctOption", 0);
+                                                }
+                                            }}
+                                        >
+                                            <X size={14} />
+                                        </button>
+                                    )}
+                                </div>
+                            ))}
+                            {!isLockedStructure && (
+                                <button
+                                    type="button"
+                                    className="ab-btn-text"
+                                    style={{ alignSelf: 'flex-start', marginTop: '4px' }}
+                                    onClick={() => onUpdate(block.id, "options", [...(block.options || []), ""])}
+                                >
+                                    <Plus size={13} /> Add Option
+                                </button>
+                            )}
                         </div>
-                    </div>
+                    )}
+
+                    {block.type === "task" && (
+                        <div className="ab-evidence-card" onClick={(e) => e.stopPropagation()} style={{ marginTop: '1rem', marginBottom: '1rem' }}>
+                            <span className="ab-evidence-card-title">Allowed Learner Submission Methods</span>
+                            <div className="ab-evidence-grid">
+                                <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
+                                    <input type="checkbox" checked={block.allowText !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowText", e.target.checked)} className="ab-checkbox" />
+                                    <span>Rich Text Editor</span>
+                                </label>
+                                <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
+                                    <input type="checkbox" checked={block.allowUpload !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowUpload", e.target.checked)} className="ab-checkbox" />
+                                    <span>File Upload</span>
+                                </label>
+                                <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
+                                    <input type="checkbox" checked={block.allowUrl !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowUrl", e.target.checked)} className="ab-checkbox" />
+                                    <span>External Link / URL</span>
+                                </label>
+                                <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
+                                    <input type="checkbox" checked={block.allowCode !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowCode", e.target.checked)} className="ab-checkbox" />
+                                    <span>Live Code IDE</span>
+                                </label>
+                                <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
+                                    <input type="checkbox" checked={block.allowAudio === true} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowAudio", e.target.checked)} className="ab-checkbox" />
+                                    <span>Audio Recording</span>
+                                </label>
+                            </div>
+                        </div>
+                    )}
+
+                    {block.type === "mathpad" && (
+                        <div className="ab-evidence-card" onClick={(e) => e.stopPropagation()} style={{ marginTop: '1rem', marginBottom: '1rem' }}>
+                            <span className="ab-evidence-card-title">Enabled Math Tools for Learner</span>
+                            <div className="ab-evidence-grid">
+                                <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
+                                    <input type="checkbox" checked={block.allowGraphing !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowGraphing", e.target.checked)} className="ab-checkbox" style={{ accentColor: '#ec4899' }} />
+                                    <span>📈 Desmos Graphing Calculator</span>
+                                </label>
+                                <label className={`ab-evidence-row ${isDeployed ? "ab-disabled" : ""}`}>
+                                    <input type="checkbox" checked={block.allowDrawing !== false} disabled={isDeployed} onChange={(e) => onUpdate(block.id, "allowDrawing", e.target.checked)} className="ab-checkbox" style={{ accentColor: '#ec4899' }} />
+                                    <span>✏️ Freehand Drawing Canvas</span>
+                                </label>
+                                <label className="ab-evidence-row ab-disabled">
+                                    <input type="checkbox" checked={true} disabled className="ab-checkbox" style={{ accentColor: '#ec4899' }} />
+                                    <span>∑ MathLive Equation Editor (Required)</span>
+                                </label>
+                            </div>
+                        </div>
+                    )}
 
                     {/* Expected Answer and Model Solution for Mathpad */}
                     {block.type === "mathpad" && (
@@ -3169,33 +3678,46 @@ const BlockCard: React.FC<BlockCardProps> = ({
 
                     <div className="ab-criteria-body" onClick={(e) => e.stopPropagation()}>
                         <span className="ab-criteria-body-title">Evaluation Criteria to Observe:</span>
-                        {block.criteria?.map((criterion, i) => (
-                            <div key={i} className="ab-criterion-item">
-                                <div className="ab-criterion-header">
-                                    <span className="ab-criterion-num">{i + 1}</span>
-                                    <input type="text" className="ab-input ab-input--bold" value={criterion} disabled={isDeployed} onChange={(e) => updateCriterion(i, e.target.value)} placeholder="e.g. Open files and folders" />
-                                    {!isLockedStructure && <button className="ab-btn-transform-danger" onClick={() => removeCriterion(i)}><X size={15} /></button>}
-                                </div>
-                                <div className="ab-criterion-preview-stack">
-                                    {block.requireEvidencePerCriterion !== false && (
-                                        <div className="ab-criterion-preview"><UploadCloud size={13} /><em>Learner uploads evidence here…</em></div>
-                                    )}
-                                    {block.requirePerCriterionTiming !== false && (
-                                        <div className="ab-criterion-timer">
-                                            <Timer size={13} /><span className="ab-criterion-timer-label">Task Timer:</span>
-                                            <span className="ab-btn ab-btn-sm" style={{ background: "rgba(59,130,246,.35)", color: "#93c5fd", border: "none", cursor: "default", padding: "2px 8px", borderRadius: "4px", fontSize: "0.68rem" }}>Start</span>
-                                            <span className="ab-criterion-timer-clock">00:00:00</span>
+                        {block.criteria?.map((criterion, i) => {
+                            if (archivedCriteriaSet.has(i)) return null;
+                            const visibleNum =
+                                (block.criteria || []).slice(0, i).filter((_, idx) => !archivedCriteriaSet.has(idx)).length + 1;
+                            return (
+                                <div key={i} className="ab-criterion-item">
+                                    <div className="ab-criterion-header">
+                                        <span className="ab-criterion-num">{visibleNum}</span>
+                                        <input type="text" className="ab-input ab-input--bold" value={criterion} onChange={(e) => updateCriterion(i, e.target.value)} placeholder="e.g. Open files and folders" />
+                                        <button type="button" className="ab-btn-transform-danger" title="Remove criterion" onClick={() => removeCriterion(i)}><X size={15} /></button>
+                                    </div>
+                                    <div className="ab-criterion-preview-stack">
+                                        {block.requireEvidencePerCriterion !== false && (
+                                            <div className="ab-criterion-preview"><UploadCloud size={13} /><em>Learner uploads evidence here…</em></div>
+                                        )}
+                                        {block.requirePerCriterionTiming !== false && (
+                                            <div className="ab-criterion-timer">
+                                                <Timer size={13} /><span className="ab-criterion-timer-label">Task Timer:</span>
+                                                <span className="ab-btn ab-btn-sm" style={{ background: "rgba(59,130,246,.35)", color: "#93c5fd", border: "none", cursor: "default", padding: "2px 8px", borderRadius: "4px", fontSize: "0.68rem" }}>Start</span>
+                                                <span className="ab-criterion-timer-clock">00:00:00</span>
+                                            </div>
+                                        )}
+                                        <div className="ab-criterion-radios">
+                                            <span className="ab-crit-competent"><input type="radio" disabled /> C — Competent</span>
+                                            <span className="ab-crit-nyc"><input type="radio" disabled /> NYC</span>
+                                            <input type="text" className="ab-input ab-input-ghost" disabled placeholder="Assessor comments…" />
                                         </div>
-                                    )}
-                                    <div className="ab-criterion-radios">
-                                        <span className="ab-crit-competent"><input type="radio" disabled /> C — Competent</span>
-                                        <span className="ab-crit-nyc"><input type="radio" disabled /> NYC</span>
-                                        <input type="text" className="ab-input ab-input-ghost" disabled placeholder="Assessor comments…" />
                                     </div>
                                 </div>
-                            </div>
-                        ))}
-                        {!isLockedStructure && <button className="ab-btn-text" onClick={addCriterion}><Plus size={13} /> Add Criterion</button>}
+                            );
+                        })}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                            <button type="button" className="ab-btn-text" onClick={addCriterion}><Plus size={13} /> Add Criterion</button>
+                            {archivedCriteriaSet.size > 0 && (
+                                <button type="button" className="ab-text-btn" style={{ fontSize: '0.72rem', color: '#94a3b8' }} onClick={restoreArchivedCriteria}>
+                                    <RotateCcw size={11} style={{ marginRight: '4px', verticalAlign: 'middle' }} />
+                                    Restore {archivedCriteriaSet.size} hidden criterion(a)
+                                </button>
+                            )}
+                        </div>
 
                         <div className="ab-signoff-preview">
                             <span className="ab-signoff-title">Global Assessor / Mentor Sign-off Preview</span>

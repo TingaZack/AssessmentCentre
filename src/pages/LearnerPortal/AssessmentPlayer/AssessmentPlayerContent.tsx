@@ -8,7 +8,8 @@ import {
     RotateCcw, FileText, Mic, UploadCloud, Link as LinkIcon, Code, Plus, Trash2, Lock,
     Menu, FileArchive, Loader2, Sigma, Calendar, LineChart, Pencil,
     ShieldAlert, Maximize, ZoomIn, ZoomOut, Zap, ClipboardList, CheckCircle2,
-    Send, ChevronLeft, ChevronRight, Image as ImageIcon, Eye
+    Send, ChevronLeft, ChevronRight, Image as ImageIcon, Eye,
+    Sparkles, Sliders, ChevronDown, ChevronUp
 } from 'lucide-react';
 import { DocumentPreviewModal, type PreviewDocumentItem } from '../../../components/common/DocumentPreviewModal/DocumentPreviewModal';
 import { ToastContainer } from '../../../components/common/Toast/Toast';
@@ -53,7 +54,8 @@ const ideWrapperStyle: React.CSSProperties = {
     background: '#1e293b'
 };
 
-const cleanRichText = (html?: string) => html ? html.replace(/ /g, ' ') : '';
+const cleanRichText = (html?: string) =>
+    html ? html.replace(/(\x26nbsp;|\x26#160;|\x26#xa0;|\u00A0)+/gi, ' ') : '';
 const extractPlainText = (htmlString?: string) => {
     if (!htmlString) return '';
     const tmp = document.createElement("DIV");
@@ -687,7 +689,7 @@ const MathpadEditor: React.FC<{ value: string; onChange: (val: string) => void; 
 
     const cleanValue = useMemo(() => {
         let v = value || '';
-        if (v.includes('<p>') || v.includes(' ')) v = v.replace(/<[^>]*>?/gm, '').replace(/ /g, ' ').trim();
+        if (v.includes('<p>') || v.includes('\u00A0')) v = v.replace(/<[^>]*>?/gm, '').replace(/\u00A0/g, ' ').trim();
         return v;
     }, [value]);
 
@@ -813,6 +815,10 @@ const DrawingWorkspace: React.FC<{ value: string; onChange: (v: string) => void;
 
 export interface AssessmentPlayerContentProps {
     isSECAM?: boolean;
+    secamViewMode?: 'hidden' | 'preview' | 'results';
+    activeSecamEval?: any;
+    secamEvaluationSource?: 'assessor' | 'facilitator' | null;
+    isUnderModerationRevision?: boolean;
     isSummative?: boolean;
     user: any;
     assessment: any;
@@ -893,6 +899,10 @@ export interface AssessmentPlayerContentProps {
 export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (props) => {
     const {
         isSECAM,
+        secamViewMode,
+        activeSecamEval,
+        secamEvaluationSource,
+        isUnderModerationRevision = false,
         isSummative,
         user, assessment, submission, answers, assessorProfile,
         facilitatorProfile, saving, setSaving,
@@ -935,6 +945,7 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
         documents: PreviewDocumentItem[];
         initialIndex: number;
     } | null>(null);
+    const [showSecamCriteria, setShowSecamCriteria] = useState(false);
 
     const answersRef = useRef(answers);
     useEffect(() => { answersRef.current = answers; }, [answers]);
@@ -942,15 +953,34 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
     const requiredPassPercentage = isSECAM
         ? Number(settings?.secamConfig?.competencyPassThreshold ?? 80)
         : (assessment?.passPercentage || 80);
+    const distinctionPercentage = Number(settings?.secamConfig?.distinctionThreshold ?? 90);
     const requiredPassMarks = Math.ceil((assessment?.totalMarks || grandTotalMax || 100) * (requiredPassPercentage / 100));
 
+    // Release-gated SECAM evaluation (never exposes drafts or 'returned' QA grades)
     const activeLearnerSecamEval = useMemo(() => {
-        if (!isSECAM || !submission) return null;
-        if (isModDone && submission.moderation?.secamEvaluation) return submission.moderation.secamEvaluation;
-        if (isAssDone && submission.grading?.assessorSecamEvaluation) return submission.grading.assessorSecamEvaluation;
-        if (isFacDone && !isSummative && submission.grading?.facilitatorSecamEvaluation) return submission.grading.facilitatorSecamEvaluation;
+        if (!isSECAM || isUnderModerationRevision) return null;
+        if (activeSecamEval !== undefined) return activeSecamEval;
+        if (isAssDone && submission?.grading?.assessorSecamEvaluation) return submission.grading.assessorSecamEvaluation;
+        if (isFacDone && !isSummative && submission?.grading?.facilitatorSecamEvaluation) return submission.grading.facilitatorSecamEvaluation;
         return null;
-    }, [isSECAM, submission, isModDone, isAssDone, isFacDone, isSummative]);
+    }, [isSECAM, isUnderModerationRevision, activeSecamEval, submission, isAssDone, isFacDone, isSummative]);
+
+    const resolvedSecamMode: 'hidden' | 'preview' | 'results' = useMemo(() => {
+        if (!isSECAM) return 'hidden';
+        if (secamViewMode) return secamViewMode;
+        if (activeLearnerSecamEval) return 'results';
+        return 'hidden';
+    }, [isSECAM, secamViewMode, activeLearnerSecamEval]);
+
+    const secamCriteriaPreviewList = useMemo(() => {
+        const raw =
+            assessment?.secamRubric?.competencies ||
+            assessment?.secamCompetencies ||
+            settings?.secamConfig?.competencies ||
+            settings?.secamConfig?.rubricCriteria ||
+            [];
+        return Array.isArray(raw) ? raw : [];
+    }, [assessment, settings]);
 
     const currentStatus = String(submission?.status || '').toLowerCase();
     const isViolation = currentStatus === 'violation' || currentStatus === 'terminated';
@@ -1344,13 +1374,12 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
                 {showSubmitConfirm && <SubmissionConfirmModal isAwaitingSignoff={isAwaitingSignoff} onConfirm={executeSubmit} onCancel={() => setShowSubmitConfirm(false)} />}
                 {showAppealModal && <AppealModal onClose={() => setShowAppealModal(false)} onSubmit={executeAppeal} />}
 
-                {expandedGallery && createPortal(
+                {expandedGallery && (
                     <FullscreenImageModal
                         images={expandedGallery.images}
                         initialIndex={expandedGallery.initialIndex}
                         onClose={() => setExpandedGallery(null)}
-                    />,
-                    getPortalTarget()
+                    />
                 )}
 
                 {previewDocsState && (
@@ -1423,7 +1452,7 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
                             </div>
                         )}
 
-                        {!isSummative && !isWorkplaceModule && (isFacDone || isAssDone) && (
+                        {!isSummative && !isWorkplaceModule && !isUnderModerationRevision && (isFacDone || isAssDone) && (!isSECAM || Boolean(activeLearnerSecamEval)) && (
                             <div className={`ap-score-card${isModDone ? ' ap-score-card--verified' : ''}`}>
                                 <div className="ap-score-card__stripe" aria-hidden="true" />
                                 <div className="ap-score-card__state">{isModDone ? <><Award size={12} className="ap-score-card__state-icon ap-score-card__state-icon--verified" /> Final Verified Score</> : <><Clock size={12} className="ap-score-card__state-icon" /> Provisional Score</>}</div>
@@ -1451,12 +1480,18 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
                             <>
                                 <div className="ap-sidebar__label">Status Tracking</div>
                                 <div className="ap-sidebar__status-box">
-                                    {isAssDone && outcome ? (
+                                    {isAssDone && !isUnderModerationRevision && outcome ? (
                                         <div className="ap-sidebar__outcome-card" style={{ borderLeftColor: outcome.color }}>
                                             <div className="ap-sidebar__outcome-val" style={{ color: outcome.color }}>{outcome.label}</div>
                                             {!isWorkplaceModule && outcome.score !== undefined && <div className="ap-sidebar__outcome-score">{outcome.score} / {assessment?.totalMarks || grandTotalMax} marks · {outcome.percentage}%</div>}
                                             {isWorkplaceModule && <div className="ap-sidebar__outcome-score">Competency-Based Assessment</div>}
                                             <div className="ap-sidebar__outcome-note">{outcome.subtext}</div>
+                                        </div>
+                                    ) : isUnderModerationRevision ? (
+                                        <div className="ap-sidebar__awaiting">
+                                            <ShieldCheck size={20} color="#f59e0b" />
+                                            <span className="ap-sidebar__awaiting__title">Quality Assurance Review</span>
+                                            <span className="ap-sidebar__awaiting__sub">Your assessment is undergoing internal moderation review before final results are released.</span>
                                         </div>
                                     ) : (
                                         <div className="ap-sidebar__awaiting">
@@ -1579,16 +1614,168 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
 
                         <div className="ap-sidebar__label">Workbook Contents</div>
                         <div className="ap-sidebar__nav">
+                            {resolvedSecamMode === 'preview' && (
+                                <a href="#secam-criteria-preview" className="ap-sidebar__nav-item" onClick={() => setIsMobileMenuOpen(false)} style={{ color: '#94c73d', fontWeight: 700 }}>
+                                    ★ SECAM Rubric Criteria
+                                </a>
+                            )}
                             {navItems.map((item: any) =>
                                 item.type === 'section'
                                     ? <span key={item.id} className="ap-sidebar__nav-item ap-sidebar__nav-item--section">{item.label}</span>
                                     : <a key={item.id} href={`#block-${item.id}`} className="ap-sidebar__nav-item" onClick={() => setIsMobileMenuOpen(false)}>{item.label?.length > 36 ? item.label.slice(0, 36) + '…' : item.label}</a>
+                            )}
+                            {resolvedSecamMode === 'results' && activeLearnerSecamEval && (
+                                <a href="#secam-scorecard-results" className="ap-sidebar__nav-item" onClick={() => setIsMobileMenuOpen(false)} style={{ color: '#94c73d', fontWeight: 700 }}>
+                                    ★ SECAM Competency Scorecard
+                                </a>
                             )}
                         </div>
                     </nav>
 
                     <div className="ap-player-content print-pane">
                         <div className="ap-blocks">
+
+                            {/* NEUTRAL QA NOTICE WHEN MODERATOR RETURNS SUBMISSION FOR REVISION */}
+                            {isUnderModerationRevision && (
+                                <div className="no-print" style={{
+                                    background: '#fffbeb',
+                                    border: '1px solid #fde68a',
+                                    borderLeft: '4px solid #d97706',
+                                    padding: '12px 16px',
+                                    borderRadius: '8px',
+                                    marginBottom: '1rem',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '12px'
+                                }}>
+                                    <ShieldCheck size={20} color="#d97706" style={{ flexShrink: 0 }} />
+                                    <div>
+                                        <strong style={{ fontSize: '0.86rem', color: '#92400e', display: 'block', marginBottom: '2px', textTransform: 'uppercase' }}>
+                                            Internal Quality Assurance in Progress
+                                        </strong>
+                                        <span style={{ fontSize: '0.82rem', color: '#78350f', lineHeight: 1.4 }}>
+                                            Your submission is currently being verified between the Assessor and Internal Moderator. Final results will appear here once QA sign-off is complete.
+                                        </span>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* LEARNER SECAM CRITERIA PREVIEW (ONLY WHEN SECAM IS SELECTED FOR ASSESSING) */}
+                            {resolvedSecamMode === 'preview' && (
+                                <div
+                                    id="secam-criteria-preview"
+                                    className="no-print"
+                                    style={{
+                                        background: '#ffffff',
+                                        border: '1px solid #cbd5e1',
+                                        borderTop: '4px solid #073f4e',
+                                        borderRadius: '8px',
+                                        marginBottom: '1.25rem',
+                                        overflow: 'hidden'
+                                    }}
+                                >
+                                    <div
+                                        onClick={() => setShowSecamCriteria(prev => !prev)}
+                                        style={{
+                                            padding: '12px 16px',
+                                            background: '#f8fafc',
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'space-between',
+                                            gap: '12px',
+                                            cursor: 'pointer'
+                                        }}
+                                    >
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                                            <span style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '5px',
+                                                background: '#073f4e',
+                                                color: '#94c73d',
+                                                padding: '3px 9px',
+                                                borderRadius: '4px',
+                                                fontSize: '0.7rem',
+                                                fontWeight: 800,
+                                                textTransform: 'uppercase',
+                                                letterSpacing: '0.05em'
+                                            }}>
+                                                <Sparkles size={12} /> SECAM Rubric
+                                            </span>
+                                            <strong style={{ fontSize: '0.88rem', color: '#0f172a' }}>
+                                                How You Will Be Assessed (Competency Criteria)
+                                            </strong>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '4px',
+                                                background: '#ffffff',
+                                                border: '1px solid #cbd5e1',
+                                                color: '#073f4e',
+                                                padding: '4px 10px',
+                                                borderRadius: '4px',
+                                                fontSize: '0.74rem',
+                                                fontWeight: 700,
+                                                cursor: 'pointer'
+                                            }}
+                                        >
+                                            {showSecamCriteria ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                            {showSecamCriteria ? 'Hide Criteria' : 'View Criteria'}
+                                        </button>
+                                    </div>
+
+                                    {showSecamCriteria && (
+                                        <div style={{ padding: '14px 16px', borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
+                                                <div style={{ padding: '8px 10px', borderRadius: '6px', background: '#dcfce7', border: '1px solid #bbf7d0' }}>
+                                                    <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#15803d', textTransform: 'uppercase' }}>L4: Highly Competent (HC)</div>
+                                                    <div style={{ fontSize: '0.75rem', color: '#166534', marginTop: '2px' }}>{distinctionPercentage}% – 100% (Distinction)</div>
+                                                </div>
+                                                <div style={{ padding: '8px 10px', borderRadius: '6px', background: '#e0f2fe', border: '1px solid #bae6fd' }}>
+                                                    <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#0369a1', textTransform: 'uppercase' }}>L3: Competent (C)</div>
+                                                    <div style={{ fontSize: '0.75rem', color: '#075985', marginTop: '2px' }}>{requiredPassPercentage}% – {distinctionPercentage - 1}% (Pass)</div>
+                                                </div>
+                                                <div style={{ padding: '8px 10px', borderRadius: '6px', background: '#fef3c7', border: '1px solid #fde68a' }}>
+                                                    <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#b45309', textTransform: 'uppercase' }}>L2: Developing (DEV)</div>
+                                                    <div style={{ fontSize: '0.75rem', color: '#92400e', marginTop: '2px' }}>Approaching competency</div>
+                                                </div>
+                                                <div style={{ padding: '8px 10px', borderRadius: '6px', background: '#fee2e2', border: '1px solid #fecaca' }}>
+                                                    <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#b91c1c', textTransform: 'uppercase' }}>L1: NYC</div>
+                                                    <div style={{ fontSize: '0.75rem', color: '#991b1b', marginTop: '2px' }}>Below competency standard</div>
+                                                </div>
+                                            </div>
+
+                                            {secamCriteriaPreviewList.length > 0 && (
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                                                    <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                                        <Sliders size={12} /> Evaluated Competency Areas
+                                                    </div>
+                                                    {secamCriteriaPreviewList.map((item: any, idx: number) => (
+                                                        <div key={item.id || item.key || idx} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', padding: '7px 10px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '5px', fontSize: '0.8rem' }}>
+                                                            <div>
+                                                                <strong style={{ color: '#073f4e' }}>{item.label || item.name || item.title}</strong>
+                                                                {item.description && <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '2px' }}>{item.description}</div>}
+                                                            </div>
+                                                            {item.weight !== undefined && (
+                                                                <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#073f4e', background: '#e2e8f0', padding: '2px 8px', borderRadius: '10px', flexShrink: 0 }}>
+                                                                    {item.weight}%
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+
+                                            <p style={{ margin: 0, fontSize: '0.76rem', color: '#64748b', fontStyle: 'italic' }}>
+                                                Your detailed SECAM competency breakdown and feedback will appear here once your assessment has been evaluated and released.
+                                            </p>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
 
                             {submission?.extraTimeGranted > 0 && (
                                 <div style={{
@@ -1952,6 +2139,12 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
                                                     <div className="ap-checklist">
                                                         <p className="ap-checklist__info"><Info size={14} style={{ flexShrink: 0 }} /> Your Mentor/Assessor evaluates each item.</p>
                                                         {block.criteria?.map((crit: string, i: number) => {
+                                                            const archivedSet = new Set<number>(
+                                                                Array.isArray(block.archivedCriteriaIndices) ? block.archivedCriteriaIndices : []
+                                                            );
+                                                            if (archivedSet.has(i)) return null;
+                                                            const visibleNum =
+                                                                (block.criteria || []).slice(0, i).filter((_: any, idx: number) => !archivedSet.has(idx)).length + 1;
                                                             const res = criteriaResults?.[i] || {};
                                                             const nestedKey = `evidence_${i}`;
                                                             const itemAns = learnerAns?.[nestedKey] || {};
@@ -1973,7 +2166,7 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
 
                                                             return (
                                                                 <div key={i} className="ap-checklist__item">
-                                                                    <p className="ap-checklist__item-title">{i + 1}. {crit}</p>
+                                                                    <p className="ap-checklist__item-title">{visibleNum}. {crit}</p>
 
                                                                     {block.requireEvidencePerCriterion !== false && (
                                                                         <div className="ap-evidence-container" style={{ marginTop: '10px', marginBottom: '15px' }}>
@@ -2248,7 +2441,7 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
                                                                 block={block}
                                                                 learnerAns={{
                                                                     ...(learnerAns || {}),
-                                                                    snapshot: resolvedSnapshots[block.id] || codeSnapshots[block.id] || learnerAns?.snapshot
+                                                                    snapshot: codeSnapshots[block.id] || resolvedSnapshots[block.id] || learnerAns?.snapshot
                                                                 }}
                                                                 readOnly={isUploadLocked || !canEditCode}
                                                                 onChange={(val) => saveCodeSnapshot(block.id, val.snapshot, val.dependencies, val.immediate)}
@@ -2270,9 +2463,55 @@ export const AssessmentPlayerContent: React.FC<AssessmentPlayerContentProps> = (
                             })}
                         </div>
 
-                        {/* LEARNER SECAM COMPETENCY SCORECARD BREAKDOWN (WHEN GRADED / REVIEWED) */}
-                        {isSECAM && activeLearnerSecamEval && (isAssDone || (!isSummative && isFacDone)) && (
-                            <div style={{ background: 'white', border: '1px solid #e2e8f0', borderTop: '4px solid #073f4e', borderRadius: '8px', padding: '1.25rem 1.5rem', marginBottom: '1.5rem' }}>
+                        {/* LEARNER SECAM COMPETENCY SCORECARD BREAKDOWN (RELEASE-GATED) */}
+                        {resolvedSecamMode === 'results' && activeLearnerSecamEval && (
+                            <div
+                                id="secam-scorecard-results"
+                                style={{
+                                    background: 'white',
+                                    border: '1px solid #e2e8f0',
+                                    borderTop: '4px solid #073f4e',
+                                    borderRadius: '8px',
+                                    padding: '1.25rem 1.5rem',
+                                    marginBottom: '1.5rem'
+                                }}
+                            >
+                                <div className="no-print" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '1rem', paddingBottom: '0.75rem', borderBottom: '1px solid #e2e8f0' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                        <span style={{
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '5px',
+                                            background: '#073f4e',
+                                            color: '#94c73d',
+                                            padding: '3px 9px',
+                                            borderRadius: '4px',
+                                            fontSize: '0.7rem',
+                                            fontWeight: 800,
+                                            textTransform: 'uppercase',
+                                            letterSpacing: '0.05em'
+                                        }}>
+                                            <Sparkles size={12} /> SECAM Scorecard
+                                        </span>
+                                        <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>
+                                            {secamEvaluationSource === 'assessor' || isAssDone
+                                                ? (isModDone ? 'Final Verified SECAM Evaluation' : 'Official Assessor SECAM Evaluation')
+                                                : 'Provisional Facilitator SECAM Pre-Assessment'}
+                                        </strong>
+                                    </div>
+                                    <span style={{
+                                        fontSize: '0.72rem',
+                                        fontWeight: 700,
+                                        padding: '3px 10px',
+                                        borderRadius: '12px',
+                                        textTransform: 'uppercase',
+                                        background: isModDone ? '#dcfce7' : isAssDone ? '#eff6ff' : '#fef3c7',
+                                        color: isModDone ? '#15803d' : isAssDone ? '#1d4ed8' : '#b45309',
+                                        border: `1px solid ${isModDone ? '#bbf7d0' : isAssDone ? '#bfdbfe' : '#fde68a'}`
+                                    }}>
+                                        {isModDone ? 'Moderation Endorsed' : isAssDone ? 'Pending Moderation' : 'Provisional Pre-Mark'}
+                                    </span>
+                                </div>
                                 <SecamPrintSummary assessment={assessment} value={activeLearnerSecamEval} />
                             </div>
                         )}

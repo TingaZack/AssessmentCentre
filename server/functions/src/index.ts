@@ -1367,7 +1367,8 @@ export const generateMasterPoE = onDocumentCreated(
 
     const requestData = snap.data();
     const requestId = event.params.requestId;
-    const learnerId = requestData.learnerId;
+    const learnerId = String(requestData.learnerId || "").trim();
+    const requestedCohortId = String(requestData.cohortId || "").trim();
     const requestedByUid = requestData.requestedBy;
     let requesterEmail: string | null = null;
 
@@ -1378,10 +1379,21 @@ export const generateMasterPoE = onDocumentCreated(
       if (!d) return "N/A";
       try {
         const dt = new Date(d);
-        return isNaN(dt.getTime()) ? "N/A" : dt.toLocaleDateString("en-ZA");
+        return isNaN(dt.getTime()) ? String(d) : dt.toLocaleDateString("en-ZA");
       } catch {
         return "N/A";
       }
+    };
+
+    const dobFromSaId = (idNum?: string) => {
+      const clean = String(idNum || "").replace(/\s/g, "");
+      if (clean.length !== 13) return "N/A";
+      const yy = parseInt(clean.substring(0, 2), 10);
+      const mm = clean.substring(2, 4);
+      const dd = clean.substring(4, 6);
+      const currShort = new Date().getFullYear() % 100;
+      const yyyy = yy <= currShort ? 2000 + yy : 1900 + yy;
+      return `${dd}/${mm}/${yyyy}`;
     };
 
     try {
@@ -1413,7 +1425,7 @@ export const generateMasterPoE = onDocumentCreated(
         }
       }
 
-      // 2. LEARNER & ENROLLMENT PROFILES
+      // 2. LEARNER, USER & ENROLLMENT PROFILES
       const learnerSnap = await db.collection("learners").doc(learnerId).get();
       const learner = learnerSnap.data() || {};
       const userDocSnap = await db
@@ -1431,34 +1443,121 @@ export const generateMasterPoE = onDocumentCreated(
         if (enrolSnap.exists) enrollment = enrolSnap.data() || {};
       }
 
+      const activeCohortId =
+        requestedCohortId || enrollment.cohortId || learner.cohortId || "";
+
+      // Resolve Cohort, Programme Blueprint, Employer Placement & QCTO Dossier
+      let cohortData: any = {};
+      if (activeCohortId) {
+        const cSnap = await db.collection("cohorts").doc(activeCohortId).get();
+        if (cSnap.exists) cohortData = { id: cSnap.id, ...cSnap.data() };
+      }
+
+      let programmeData: any = {};
+      const targetProgId =
+        cohortData.programmeId ||
+        cohortData.qualificationId ||
+        enrollment.qualificationId;
+      if (targetProgId) {
+        const pSnap = await db.collection("programmes").doc(targetProgId).get();
+        if (pSnap.exists) programmeData = pSnap.data() || {};
+      }
+
+      const saqaId =
+        programmeData.saqaId ||
+        learner.qualification?.saqaId ||
+        enrollment.qualification?.saqaId ||
+        "118707";
+      const nqfLevel =
+        programmeData.nqfLevel || learner.qualification?.nqfLevel || "5";
+      const curriculumCode =
+        programmeData.curriculumCode || programmeData.qctoId || "251201005";
+      const credits =
+        programmeData.credits || learner.qualification?.credits || "220";
+      const programmeTitle =
+        programmeData.name ||
+        learner.qualification?.name ||
+        enrollment.qualificationName ||
+        "Occupational Certificate: Software Developer";
+
+      // Resolve Host Employer Placement
+      let employerInfo = {
+        companyName: enrollment.employerName || "mLab Training Campus",
+        address: "N/A",
+        phone: "N/A",
+        email: "N/A",
+        contactPerson: "N/A",
+      };
+      try {
+        const placeSnap = await db
+          .collection("placements")
+          .where("learnerId", "==", learnerId)
+          .limit(5)
+          .get();
+        const activePlace = placeSnap.docs
+          .map((d) => d.data())
+          .find((p) =>
+            ["Active Placement", "Pending Match", "active"].includes(p.status),
+          );
+        if (activePlace?.employerId) {
+          const empSnap = await db
+            .collection("employers")
+            .doc(activePlace.employerId)
+            .get();
+          if (empSnap.exists) {
+            const eData = empSnap.data() || {};
+            employerInfo = {
+              companyName: eData.name || employerInfo.companyName,
+              address: eData.physicalAddress || "N/A",
+              phone: eData.contactPhone || "N/A",
+              email: eData.contactEmail || "N/A",
+              contactPerson: eData.contactPerson || "N/A",
+            };
+          }
+        }
+      } catch {}
+
+      // Fetch Saved Interactive Dossier (18-point checklist, overrides, signatures, evaluation 18 Qs, VACCS, complaints)
+      let dossier: any = {};
+      const dossierCandidates = Array.from(
+        new Set(
+          [
+            activeCohortId ? `${activeCohortId}_${learnerId}` : "",
+            activeCohortId && learner.idNumber
+              ? `${activeCohortId}_${learner.idNumber}`
+              : "",
+            `default_${learnerId}`,
+          ].filter(Boolean),
+        ),
+      );
+      for (const dId of dossierCandidates) {
+        const dSnap = await db.collection("qcto_poe_dossiers").doc(dId).get();
+        if (dSnap.exists) {
+          dossier = dSnap.data() || {};
+          break;
+        }
+      }
+
       await updateProgress(
         15,
-        "Fetching all evidence modules (Dual-ID Resolver)...",
+        "Fetching all evidence modules, coaching logs & attendance...",
       );
 
       // 3. DUAL-QUERY IDENTIFIER RESOLVER (learnerId, authUid, idNumber)
-      const subQueries = [
+      const lookupIds = Array.from(
+        new Set([learnerId, learner.authUid, learner.idNumber].filter(Boolean)),
+      );
+
+      const subQueries = lookupIds.flatMap((idVal) => [
         db
           .collection("learner_submissions")
-          .where("learnerId", "==", learnerId)
+          .where("learnerId", "==", idVal)
           .get(),
-      ];
-      if (learner.authUid) {
-        subQueries.push(
-          db
-            .collection("learner_submissions")
-            .where("authUid", "==", learner.authUid)
-            .get(),
-        );
-      }
-      if (learner.idNumber && learner.idNumber !== learnerId) {
-        subQueries.push(
-          db
-            .collection("learner_submissions")
-            .where("learnerId", "==", learner.idNumber)
-            .get(),
-        );
-      }
+        db
+          .collection("learner_submissions")
+          .where("authUid", "==", idVal)
+          .get(),
+      ]);
 
       const subSnaps = await Promise.all(subQueries);
       const subMap = new Map<string, Submission>();
@@ -1466,6 +1565,13 @@ export const generateMasterPoE = onDocumentCreated(
       subSnaps.forEach((s) => {
         s.docs.forEach((d) => {
           const data = d.data();
+          if (
+            activeCohortId &&
+            data.cohortId &&
+            data.cohortId !== activeCohortId
+          ) {
+            return;
+          }
           subMap.set(d.id, {
             id: d.id,
             facilitatorId:
@@ -1494,7 +1600,58 @@ export const generateMasterPoE = onDocumentCreated(
           new Date(b.assignedAt || 0).getTime(),
       );
 
-      // 4. DYNAMIC MODULE MATRIX CATEGORIZATION
+      // Fetch Coaching Sessions from coaching_sessions collection
+      let coachingSessions: any[] = [];
+      if (lookupIds.length > 0) {
+        try {
+          const coachSnap = await db
+            .collection("coaching_sessions")
+            .where("learnerId", "in", lookupIds.slice(0, 10))
+            .get();
+          coachingSessions = coachSnap.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }));
+        } catch {}
+      }
+
+      // Fetch Attendance Register Records for Item 18 & Supporting Documents
+      const attendanceHistory: Array<{
+        date: string;
+        status: "Present" | "Absent";
+      }> = [];
+      if (activeCohortId) {
+        try {
+          const attSnap = await db
+            .collection("attendance")
+            .where("cohortId", "==", activeCohortId)
+            .get();
+          const idSet = new Set(lookupIds.map(String));
+          attSnap.docs.forEach((d) => {
+            const aData = d.data();
+            const presentArr: string[] = Array.isArray(aData.presentLearners)
+              ? aData.presentLearners.map(String)
+              : [];
+            const absentArr: string[] = Array.isArray(aData.absentLearners)
+              ? aData.absentLearners.map(String)
+              : [];
+            if (presentArr.some((id) => idSet.has(id))) {
+              attendanceHistory.push({
+                date: aData.date || "N/A",
+                status: "Present",
+              });
+            } else if (absentArr.some((id) => idSet.has(id))) {
+              attendanceHistory.push({
+                date: aData.date || "N/A",
+                status: "Absent",
+              });
+            }
+          });
+          attendanceHistory.sort((a, b) => a.date.localeCompare(b.date));
+        } catch {}
+      }
+
+      // 4. DYNAMIC MODULE MATRIX CATEGORIZATION + ASSESSOR OVERRIDES
       const kmSubs = submissions.filter(
         (s) => s.moduleNumber?.includes("-KM-") || s.moduleType === "knowledge",
       );
@@ -1506,14 +1663,21 @@ export const generateMasterPoE = onDocumentCreated(
       );
 
       const primaryAssessor =
+        cohortData.assessorName ||
         submissions.find((s) => s.grading?.assessorName)?.grading
-          ?.assessorName || "Pending Assessor";
-      const primaryFacilitatorId = submissions.find(
-        (s) => s.facilitatorId,
-      )?.facilitatorId;
-      const appealedSubs = submissions.filter((s) => s.appeal);
+          ?.assessorName ||
+        "Pending Assessor";
+      const primaryFacilitatorId =
+        cohortData.facilitatorId ||
+        submissions.find((s) => s.facilitatorId)?.facilitatorId;
+      const primaryModeratorId =
+        cohortData.moderatorId ||
+        submissions.find((s) => s.moderatorId)?.moderatorId;
+      const appealedSubs = submissions.filter(
+        (s) => s.status === "appealed" || s.appeal,
+      );
       const remediatedSubs = submissions.filter(
-        (s) => (s.attemptNumber || 1) > 1,
+        (s) => (s.attemptNumber || 1) > 1 || Boolean(s.latestCoachingLog),
       );
 
       await updateProgress(
@@ -1521,9 +1685,14 @@ export const generateMasterPoE = onDocumentCreated(
         "Retrieving digital signatures & historical snapshots…",
       );
       const signaturesMap: Record<string, string> = {};
+      const userDocsMap: Record<string, any> = {};
       const userIdsToFetch = new Set<string>();
 
       if (learner.authUid) userIdsToFetch.add(learner.authUid);
+      if (cohortData.assessorId) userIdsToFetch.add(cohortData.assessorId);
+      if (cohortData.moderatorId) userIdsToFetch.add(cohortData.moderatorId);
+      if (cohortData.facilitatorId)
+        userIdsToFetch.add(cohortData.facilitatorId);
       submissions.forEach((sub) => {
         if (sub.facilitatorId) userIdsToFetch.add(sub.facilitatorId);
         if (sub.assessorId) userIdsToFetch.add(sub.assessorId);
@@ -1542,14 +1711,29 @@ export const generateMasterPoE = onDocumentCreated(
         );
         userSnaps.forEach((uSnap) => {
           if (uSnap.exists) {
-            const uData = uSnap.data();
+            const uData = uSnap.data()!;
+            userDocsMap[uSnap.id] = uData;
             if (uData?.signatureUrl)
               signaturesMap[uSnap.id] = uData.signatureUrl;
           }
         });
       }
 
-      // GLOBAL SIGNATURE RESOLUTION
+      const primaryAssessorDoc = cohortData.assessorId
+        ? userDocsMap[cohortData.assessorId]
+        : undefined;
+      const primaryAssessorIdNumber =
+        primaryAssessorDoc?.idNumber ||
+        primaryAssessorDoc?.assessorRegNumber ||
+        "N/A";
+      const primaryModeratorName =
+        cohortData.moderatorName ||
+        (primaryModeratorId && userDocsMap[primaryModeratorId]?.fullName) ||
+        submissions.find((s) => s.moderation?.moderatorName)?.moderation
+          ?.moderatorName ||
+        "Pending Moderator";
+
+      // GLOBAL SIGNATURE RESOLUTION (Prioritizes signed dossier stamps, falls back to profile signatures)
       const latestSub = submissions[submissions.length - 1];
       const primaryGradedSub = submissions.find((s) => s.assessorId);
 
@@ -1565,26 +1749,231 @@ export const generateMasterPoE = onDocumentCreated(
       } else {
         dayOneLearnerSigUrl = learner.authUid
           ? signaturesMap[learner.authUid]
-          : null;
+          : learner.signatureUrl || null;
       }
 
       const latestLearnerSigUrl =
+        dossier.learnerProgressSignatureUrl ||
         latestSub?.learnerDeclaration?.signatureUrl ||
-        (learner.authUid ? signaturesMap[learner.authUid] : null);
+        (learner.authUid ? signaturesMap[learner.authUid] : null) ||
+        dayOneLearnerSigUrl;
 
       const primaryFacSigUrl =
         submissions[0]?.grading?.facilitatorSignatureUrl ||
         (primaryFacilitatorId ? signaturesMap[primaryFacilitatorId] : null);
 
       const globalAssessorSigUrl =
+        dossier.assessorDeclarationSignatureUrl ||
         primaryGradedSub?.grading?.assessorSignatureUrl ||
         (primaryGradedSub?.assessorId
           ? signaturesMap[primaryGradedSub.assessorId]
-          : null);
+          : null) ||
+        (cohortData.assessorId ? signaturesMap[cohortData.assessorId] : null);
+
+      const globalModeratorSigUrl =
+        dossier.moderatorSignatureUrl ||
+        submissions.find((s) => s.moderation?.moderatorSignatureUrl)?.moderation
+          ?.moderatorSignatureUrl ||
+        (primaryModeratorId ? signaturesMap[primaryModeratorId] : null);
 
       await updateProgress(30, "Building QCTO compliance document…");
 
       const offlineEvidenceFiles: EvidenceFile[] = [];
+      const uploadedDocs: UploadedDoc[] =
+        learnerUserDoc?.uploadedDocuments || learner?.uploadedDocuments || [];
+      const hasUploadedDoc = (docId: string) =>
+        uploadedDocs.some((u) => u.id === docId && Boolean(u.url));
+
+      // Compute Module Outcomes (applying any Assessor overrides from QCTOPoEDossierManager)
+      const moduleOverrides = dossier.moduleOverrides || {};
+      const resolveSubOutcome = (s: Submission): "C" | "NYC" | "Pending" => {
+        if (s.moduleNumber && moduleOverrides[s.moduleNumber]?.outcome) {
+          return moduleOverrides[s.moduleNumber].outcome;
+        }
+        const comp = String(s.competency || "").toUpperCase();
+        if (["C", "HC", "3", "4"].includes(comp) || s.status === "moderated")
+          return "C";
+        if (["NYC", "DEV", "1", "2"].includes(comp)) return "NYC";
+        return "Pending";
+      };
+
+      const overallQualificationDecision: "C" | "NYC" | "Pending" =
+        dossier.overallDecision === "C" || dossier.overallDecision === "NYC"
+          ? dossier.overallDecision
+          : submissions.length > 0 &&
+              submissions.every((s) => resolveSubOutcome(s) === "C")
+            ? "C"
+            : submissions.some((s) => resolveSubOutcome(s) === "NYC")
+              ? "NYC"
+              : "Pending";
+
+      // Build 18-Point Assessor PoE Checklist (Merging auto-verification + saved overrides)
+      const d = learnerUserDoc.demographics || learner.demographics || {};
+      const checklistRowsData = [
+        {
+          id: 1,
+          label: "Progress report",
+          autoStatus:
+            submissions.length > 0 &&
+            submissions.every((s) => resolveSubOutcome(s) !== "Pending")
+              ? "Yes"
+              : "No",
+          autoNote: `${submissions.filter((s) => resolveSubOutcome(s) !== "Pending").length}/${submissions.length} assessments graded`,
+        },
+        {
+          id: 2,
+          label: "Competence record and final assessment report",
+          autoStatus: overallQualificationDecision === "C" ? "Yes" : "No",
+          autoNote: `Overall decision: ${overallQualificationDecision}`,
+        },
+        {
+          id: 3,
+          label: "Learner evaluation report",
+          autoStatus:
+            Object.keys(dossier.evaluationResponses || {}).length >= 18
+              ? "Yes"
+              : "No",
+          autoNote: `${Object.keys(dossier.evaluationResponses || {}).length}/18 questions answered`,
+        },
+        {
+          id: 4,
+          label: "Learner registration form",
+          autoStatus: learner.idNumber && d.provinceCode ? "Yes" : "No",
+          autoNote: "Demographics & POPIA verified",
+        },
+        {
+          id: 5,
+          label: "Letter of commitment from learner",
+          autoStatus:
+            dossier.commitmentLearnerSignedAt || dayOneLearnerSigUrl
+              ? "Yes"
+              : "No",
+          autoNote: dossier.commitmentLearnerSignedAt
+            ? `Signed ${dossier.commitmentLearnerSignedAt}`
+            : "Included on file",
+        },
+        {
+          id: 6,
+          label: "Programme Induction",
+          autoStatus:
+            dossier.inductionSignedAt || dayOneLearnerSigUrl ? "Yes" : "No",
+          autoNote: dossier.inductionSignedAt
+            ? `Signed ${dossier.inductionSignedAt}`
+            : "14-point induction checklist",
+        },
+        {
+          id: 7,
+          label: "Appeals Form",
+          autoStatus: "Yes",
+          autoNote:
+            appealedSubs.length > 0
+              ? `${appealedSubs.length} appeal(s) recorded`
+              : "Policy & form included",
+        },
+        {
+          id: 8,
+          label: "Learner complaint form",
+          autoStatus: "Yes",
+          autoNote:
+            (dossier.complaints || []).length > 0
+              ? `${dossier.complaints.length} complaint(s) recorded`
+              : "Standard complaint form included",
+        },
+        {
+          id: 9,
+          label: "Actual learning plan and evidence control sheet",
+          autoStatus: submissions.length > 0 ? "Yes" : "No",
+          autoNote: "Evidence control matrix compiled",
+        },
+        {
+          id: 10,
+          label: "Learner coaching record",
+          autoStatus:
+            coachingSessions.length > 0 || remediatedSubs.length > 0
+              ? "Yes"
+              : "No",
+          autoNote: `${coachingSessions.length + remediatedSubs.length} coaching record(s)`,
+        },
+        {
+          id: 11,
+          label: "Corrective action plan (if applicable)",
+          autoStatus: remediatedSubs.length === 0 ? "N/A" : "Yes",
+          autoNote:
+            remediatedSubs.length === 0
+              ? "No NYC outcomes — N/A"
+              : "Remediation action logged",
+        },
+        {
+          id: 12,
+          label: "Moderation report",
+          autoStatus:
+            dossier.moderatorSignedAt ||
+            submissions.some((s) => s.status === "moderated")
+              ? "Yes"
+              : "No",
+          autoNote: `${submissions.filter((s) => s.status === "moderated").length} script(s) moderated`,
+        },
+        {
+          id: 13,
+          label: "Learner agreement completed and filed",
+          autoStatus:
+            hasUploadedDoc("agreement") || learner.profileCompleted
+              ? "Yes"
+              : "No",
+          autoNote: "Enrolment agreement verified",
+        },
+        {
+          id: 14,
+          label: "Learner registration form (LEISA verified)",
+          autoStatus: learner.idNumber ? "Yes" : "No",
+          autoNote: "LEISA registration fields on file",
+        },
+        {
+          id: 15,
+          label: "Learner curriculum vitae",
+          autoStatus: hasUploadedDoc("cv") ? "Yes" : "No",
+          autoNote: hasUploadedDoc("cv")
+            ? "CV attached in annexures"
+            : "CV missing",
+        },
+        {
+          id: 16,
+          label: "Certified id document",
+          autoStatus: hasUploadedDoc("id") ? "Yes" : "No",
+          autoNote: hasUploadedDoc("id")
+            ? "Certified ID attached in annexures"
+            : "Certified ID missing",
+        },
+        {
+          id: 17,
+          label:
+            "Certified qualification/s (foreign qualification - SAQA evaluation) (certification cannot be more than three months old at filing)",
+          autoStatus: hasUploadedDoc("qual") ? "Yes" : "No",
+          autoNote: hasUploadedDoc("qual")
+            ? "Qualification attached in annexures"
+            : "Qualification missing",
+        },
+        {
+          id: 18,
+          label: "Attendance register",
+          autoStatus: attendanceHistory.length > 0 ? "Yes" : "No",
+          autoNote:
+            attendanceHistory.length > 0
+              ? `${attendanceHistory.filter((a) => a.status === "Present").length}/${attendanceHistory.length} sessions present`
+              : "No register entries found",
+        },
+      ].map((item) => {
+        const manual = dossier.checklist?.[item.id];
+        const status =
+          manual?.isOverridden && manual?.status
+            ? manual.status
+            : item.autoStatus;
+        const comment =
+          manual?.isOverridden && manual?.comment !== undefined
+            ? manual.comment
+            : item.autoNote;
+        return { ...item, status, comment };
+      });
 
       const progressRows = (subs: Submission[]) => {
         if (!subs.length)
@@ -1619,7 +2008,10 @@ export const generateMasterPoE = onDocumentCreated(
                   att > 1
                     ? `<span class="badge badge--attempt">Attempt ${att}</span>`
                     : `<span class="badge badge--attempt1">1st</span>`;
-                const compBadge = outcomeBadge(s.competency);
+                const effectiveOut = resolveSubOutcome(s);
+                const compBadge = outcomeBadge(
+                  effectiveOut === "Pending" ? undefined : effectiveOut,
+                );
                 const typeLabel = s.type
                   ? `<span class="badge--type">${s.type}</span>`
                   : "";
@@ -1666,7 +2058,10 @@ export const generateMasterPoE = onDocumentCreated(
                 const facName =
                   s.grading?.facilitatorName || s.facilitatorName || "Pending";
                 const dateRange = `${fmt(s.assignedAt)} – ${fmt(s.gradedAt)}`;
-                const compBadge = outcomeBadge(s.competency);
+                const effectiveOut = resolveSubOutcome(s);
+                const compBadge = outcomeBadge(
+                  effectiveOut === "Pending" ? undefined : effectiveOut,
+                );
                 const typeLabel = s.type
                   ? `<span class="badge--type">${s.type}</span>`
                   : "";
@@ -1678,13 +2073,60 @@ export const generateMasterPoE = onDocumentCreated(
                   <td class="text-center font-bold">${s.moduleType === "knowledge" ? "✓" : ""}</td>
                   <td class="text-center font-bold">${s.moduleType === "practical" ? "✓" : ""}</td>
                   <td class="text-center font-bold">${s.moduleType === "workplace" ? "✓" : ""}</td>
-                  <td class="text-center">${s.competency === "C" ? compBadge : ""}</td>
-                  <td class="text-center">${s.competency === "NYC" ? compBadge : ""}</td>
+                  <td class="text-center">${effectiveOut === "C" ? compBadge : ""}</td>
+                  <td class="text-center">${effectiveOut === "NYC" ? compBadge : ""}</td>
                 </tr>`;
               });
           });
         return rowsHtml;
       };
+
+      const vaccs = dossier.vaccsMatrix || {
+        relevant: { knowledge: true, practical: true },
+        valid: { knowledge: true, practical: true },
+        authentic: { knowledge: true, practical: true },
+        consistent: { knowledge: true, practical: true },
+        current: { knowledge: true, practical: true },
+        sufficient: { knowledge: true, practical: true },
+      };
+
+      const evalQuestions = [
+        "In what way did the Assessor encourage and positively motivate you during the Assessment?",
+        "Did the Assessor put you at ease before and during the assessment process, and if yes, how was this done?",
+        "How were you encouraged to take part in the assessment process?",
+        "Was the process of assessment explained to you before assessments begun?",
+        "Did you fully understand the assessor's questions the first time you were asked?",
+        "Did the Assessor use language that was easy for you to understand?",
+        "If observation was used as a method of assessment, did you at any time feel uneasy during the process of observation? If yes, please explain further.",
+        "What would you do if you disagreed with the assessment judgment?",
+        "At the end of the assessment process, was feedback given to you in a clear and constructive fashion? If not, how could improvements be made?",
+        "Were any special provisions (requests) made by you, honoured by the Assessor?",
+        "Was all the evidence provided by you to the Assessor, assessed? If not, list what evidence still needs to be assessed.",
+        "Do you believe that all the knowledge, practical and workplace requirements of the components against which you were being measured were considered during the assessment?",
+        "Did the Assessor make you aware of the final outcome of the assessment?",
+        "Do you believe that the assessment process was a positive experience? If not, please briefly explain why.",
+        "Did you benefit from this assessment process? Please explain.",
+        "Were you aware, at any stage during the assessment process, of any discriminatory process conducted by the assessor against you? Please explain.",
+        "Did your assessor make an attempt to explain to you how the assessment activities related to other associated issues in the workplace environment?",
+        "How did your assessor explain to you the assessment activities related to other associated issues in the workplace environment?",
+      ];
+
+      const inductionList = [
+        "Programme orientation",
+        "Link to Learning Pathway",
+        "Completion of Administrative Documentation",
+        "Distribution of Learning Material",
+        "Assessment process and plan",
+        "Judging Evidence and the VACCS Principle of Assessment",
+        "Appeals Procedure",
+        "Timetables",
+        "Learning Material",
+        "Roll Out",
+        "Modules",
+        "Learning Plan",
+        "Knowledge, Practical and Workplace Requirements",
+        "Portfolio of Evidence Submission Process",
+      ];
 
       let html = `<!DOCTYPE html>
 <html lang="en">
@@ -1705,33 +2147,37 @@ export const generateMasterPoE = onDocumentCreated(
     <img src="${companyLogoUrl}" alt="mLab" class="cover__logo" />
     <div class="cover__org">
       <span class="cover__org-name">${institutionName}</span>
-      <span class="cover__org-tag">QCTO Accredited Training Provider</span>
+      <span class="cover__org-tag">SAQA ID: ${saqaId} · NQF Level ${nqfLevel} · Curriculum ${curriculumCode}</span>
     </div>
   </div>
   <div class="cover__body">
     <p class="cover__doc-type">QCTO Qualification Compliance Record</p>
     <h1 class="cover__title">Master Portfolio<br>of Evidence</h1>
-    <p class="cover__subtitle">Official Assessment Archive</p>
+    <p class="cover__subtitle">${programmeTitle}</p>
     <div class="cover__id-card">
       <div class="cover__id-row">
-        <div class="cover__id-label">Full Name</div>
+        <div class="cover__id-label">Learner Name</div>
         <div class="cover__id-value">${learner.fullName || "N/A"}</div>
       </div>
       <div class="cover__id-row">
-        <div class="cover__id-label">Identity Number</div>
+        <div class="cover__id-label">Learner ID Number</div>
         <div class="cover__id-value">${learner.idNumber || "N/A"}</div>
       </div>
       <div class="cover__id-row">
-        <div class="cover__id-label">Email Address</div>
-        <div class="cover__id-value">${learner.email || "N/A"}</div>
-      </div>
-      <div class="cover__id-row">
         <div class="cover__id-label">Programme</div>
-        <div class="cover__id-value">${learner.qualification?.name || enrollment.qualificationName || "N/A"}</div>
+        <div class="cover__id-value">${saqaId} - ${programmeTitle} (NQF ${nqfLevel}, ${credits} Credits)</div>
       </div>
       <div class="cover__id-row">
-        <div class="cover__id-label">Date Generated</div>
-        <div class="cover__id-value">${fmt(new Date())}</div>
+        <div class="cover__id-label">Start & End Date</div>
+        <div class="cover__id-value">${fmt(cohortData.startDate || enrollment.trainingStartDate)} — ${fmt(cohortData.endDate || enrollment.trainingEndDate)}</div>
+      </div>
+      <div class="cover__id-row">
+        <div class="cover__id-label">Practicals Place</div>
+        <div class="cover__id-value">${employerInfo.companyName}</div>
+      </div>
+      <div class="cover__id-row">
+        <div class="cover__id-label">Assessor & ID</div>
+        <div class="cover__id-value">${primaryAssessor}${primaryAssessorIdNumber !== "N/A" ? ` (${primaryAssessorIdNumber})` : ""}</div>
       </div>
     </div>
   </div>
@@ -1746,19 +2192,41 @@ export const generateMasterPoE = onDocumentCreated(
 </div>
 <div class="pb"></div>
 
-${sectionHeader("✓", "Assessor PoE Checklist", "Document Completeness Verification")}
-<table class="poe-table poe-table--checklist">
-  <thead><tr><th width="30">#</th><th>Document / Section</th><th width="160">Inclusion Status</th></tr></thead>
+${sectionHeader("0", "Table of Contents", "QCTO Portfolio of Evidence Index")}
+<table class="poe-table poe-table--accented">
+  <thead><tr><th width="60">Section</th><th>Portfolio Document / Component</th><th width="140">Status</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td>Progress Report (all module components)</td><td><span class="badge badge--c">Included</span></td></tr>
-    <tr><td>2</td><td>Competence Record and Final Assessment Report</td><td><span class="badge badge--c">Included</span></td></tr>
-    <tr><td>3</td><td>Learner Registration & POPIA Consent Form</td><td><span class="badge badge--c">Included</span></td></tr>
-    <tr><td>4</td><td>Letter of Commitment from Learner</td><td><span class="badge badge--c">Included</span></td></tr>
-    <tr><td>5</td><td>Programme Induction Record</td><td><span class="badge badge--c">Included</span></td></tr>
-    <tr><td>6</td><td>Appeals / Complaint Forms</td><td>${appealedSubs.length > 0 ? `<span class="badge badge--nyc">${appealedSubs.length} Appeal(s) — See Section 6</span>` : `<span class="badge badge--p">None Lodged</span>`}</td></tr>
-    <tr><td>7</td><td>Actual Learning Plan and Evidence Control Sheet</td><td><span class="badge badge--c">Included</span></td></tr>
-    <tr><td>8</td><td>Learner Coaching Record (Remediation)</td><td>${remediatedSubs.length > 0 ? `<span class="badge badge--nyc">${remediatedSubs.length} Session(s) — See Section 8</span>` : `<span class="badge badge--p">N/A — All First Attempt</span>`}</td></tr>
-    <tr><td>9</td><td>Certified Identity Document and Supporting Annexures</td><td><span class="badge badge--c">See Annexures</span></td></tr>
+    <tr><td><strong>Checklist</strong></td><td>Assessor PoE Checklist (18-Point Verification)</td><td><span class="badge badge--c">${checklistRowsData.filter((r) => r.status !== "No").length}/18 Verified</span></td></tr>
+    <tr><td><strong>Section 1</strong></td><td>Progress Report</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 2</strong></td><td>Competence Record and Final Assessment Report</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 3</strong></td><td>Learner Evaluation Report (18 QCTO Questions)</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 4</strong></td><td>Learner Registration & POPIA Consent Form</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 5</strong></td><td>Letter of Commitment from Learner</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 6</strong></td><td>Programme Induction (14-Point Acknowledgement)</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 7</strong></td><td>National Qualifications Appeals Procedure, Appeals Form & Complaint Form</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 8</strong></td><td>Actual Learning Plan and Evidence Control Sheet</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 9</strong></td><td>Learner Coaching Record</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 10</strong></td><td>Judging Evidence (VACCS Assessment Principles)</td><td><span class="badge badge--c">Included</span></td></tr>
+    <tr><td><strong>Section 11</strong></td><td>Supporting Documents, Attendance Register & Annexures</td><td><span class="badge badge--c">Included</span></td></tr>
+  </tbody>
+</table>
+<div class="pb"></div>
+
+${sectionHeader("✓", "Assessor PoE Checklist", "18-Point QCTO Document Completeness Verification")}
+<table class="poe-table poe-table--checklist">
+  <thead><tr><th width="34">#</th><th>Contents</th><th width="95">Yes / No</th><th>Comment / System Trace</th></tr></thead>
+  <tbody>
+    ${checklistRowsData
+      .map(
+        (r) => `
+      <tr>
+        <td><strong>${r.id}.</strong></td>
+        <td>${r.label}</td>
+        <td><span class="badge ${r.status === "Yes" ? "badge--c" : r.status === "N/A" ? "badge--p" : "badge--nyc"}">${r.status}</span></td>
+        <td style="font-size:9.5px; color:#475569;">${cleanRichText(r.comment)}</td>
+      </tr>`,
+      )
+      .join("")}
   </tbody>
 </table>
 <div class="pb"></div>
@@ -1769,55 +2237,103 @@ ${dividerPage("1", "Progress Report", "Summary of all assessed module components
 ${sectionHeader("1", "Progress Report", "Comprehensive Module Outcome Summary")}
 
 <div class="data-grid">
-  ${dc("Learner Name", learner.fullName)}
-  ${dc("Identity Number", learner.idNumber)}
-  ${dc("Programme Title", learner.qualification?.name || enrollment.qualificationName || "N/A")}
-  ${dc("Primary Assessor", primaryAssessor, "ink-ass")}
-  ${dc("Training Start Date", fmt(enrollment.trainingStartDate || learner.trainingStartDate))}
-  ${dc("Training End Date", fmt(enrollment.trainingEndDate || learner.trainingEndDate))}
+  ${dc("Name of Learner", learner.fullName)}
+  ${dc("Learner I.D. No.", learner.idNumber)}
+  ${dc("Name of Assessor", primaryAssessor, "ink-ass")}
+  ${dc("Assessor ID. No.", primaryAssessorIdNumber)}
+  ${dc("Start Date", fmt(cohortData.startDate || enrollment.trainingStartDate))}
+  ${dc("End Date", fmt(cohortData.endDate || enrollment.trainingEndDate))}
+  ${dc("Workplace Name & Region", `${employerInfo.companyName} (${d.provinceCode || "South Africa"})`)}
+  ${dc("SDP", institutionName)}
   <div class="data-cell data-cell--span2">
-    <span class="data-cell__label">Training Site / Workplace</span>
-    <span class="data-cell__value">${enrollment.employerName || "mLab Default Training Campus"}</span>
+    <span class="data-cell__label">Programme Title</span>
+    <span class="data-cell__value">${saqaId} - ${programmeTitle}, NQF Level ${nqfLevel}, Credits ${credits}</span>
   </div>
 </div>
 
 <div class="sub-heading">Knowledge Modules</div>
 <table class="poe-table poe-table--accented">
-  <thead><tr><th>Module Code</th><th>Module Title</th><th width="80">Attempts</th><th width="120">Outcome</th></tr></thead>
+  <thead><tr><th>Module Code</th><th>Module Title</th><th width="80">Attempts</th><th width="120">C / NYC</th></tr></thead>
   <tbody>${progressRows(kmSubs)}</tbody>
 </table>
 
 <div class="sub-heading">Practical Skills Modules</div>
 <table class="poe-table poe-table--accented">
-  <thead><tr><th>Module Code</th><th>Module Title</th><th width="80">Attempts</th><th width="120">Outcome</th></tr></thead>
+  <thead><tr><th>Module Code</th><th>Module Title</th><th width="80">Attempts</th><th width="120">C / NYC</th></tr></thead>
   <tbody>${progressRows(pmSubs)}</tbody>
 </table>
 
 <div class="sub-heading">Work Experience Modules</div>
 <table class="poe-table poe-table--accented">
-  <thead><tr><th>Module Code</th><th>Module Title</th><th width="80">Attempts</th><th width="120">Outcome</th></tr></thead>
+  <thead><tr><th>Module Code</th><th>Module Title</th><th width="80">Attempts</th><th width="120">C / NYC</th></tr></thead>
   <tbody>${progressRows(wmSubs)}</tbody>
 </table>
 
-<div class="sig-bar">
-  <div>
-    <div class="sig-bar__label">Assessor Sign-Off</div>
-    <div style="font-size:9px; color:#9b9b9b; margin-top:2px;">I declare this progress report accurate and complete.</div>
-  </div>
-  ${globalAssessorSigUrl ? `<img src="${globalAssessorSigUrl}" class="sig-bar__img" />` : `<span class="sig-bar__pending">Pending digital signature</span>`}
-  <div class="sig-bar__date">Date: ${fmt(new Date())}</div>
+${
+  dossier.assessorFeedback
+    ? `<div class="declaration" style="margin-top:10px;"><strong>Additional feedback from learner or Assessor:</strong><p style="margin:4px 0 0;">${cleanRichText(dossier.assessorFeedback)}</p></div>`
+    : ""
+}
+
+<div class="sig-row" style="grid-template-columns: 1fr 1fr 1fr;">
+  ${sigCell("Learner Sign and Date", "learner", latestLearnerSigUrl, learner.fullName || "Learner", "", dossier.learnerProgressSignedAt || fmt(new Date()))}
+  ${sigCell("Assessor Sign and Date", "assessor", globalAssessorSigUrl, primaryAssessor, "", dossier.assessorDeclarationSignedAt || fmt(new Date()))}
+  ${sigCell("Moderator Sign and Date", "mod", globalModeratorSigUrl, primaryModeratorName, "", dossier.moderatorSignedAt || fmt(new Date()))}
 </div>
 <div class="pb"></div>`;
 
       html += `
-${dividerPage("2", "Competence Record & Final Assessment Report", "Official system-generated transcripts, grading evidence, and signed evaluations for every module assessed.")}
+${dividerPage("2", "Competence Record & Final Assessment Report", "Overall qualification decision, VACCS principles verification, and official transcripts for every module assessed.")}
+<div class="pb"></div>
+${sectionHeader("2", "Competence Record and Final Assessment Report", "Final Qualification Judgement")}
+
+<div class="data-grid">
+  ${dc("Name of Learner", learner.fullName)}
+  ${dc("Name of Assessor", primaryAssessor, "ink-ass")}
+  ${dc("Learner ID Number", learner.idNumber)}
+  ${dc("Assessor ID", primaryAssessorIdNumber)}
+  ${dc("Start Date", fmt(cohortData.startDate || enrollment.trainingStartDate))}
+  ${dc("End Date", fmt(cohortData.endDate || enrollment.trainingEndDate))}
+  ${dc("Workplace Name and Branch", employerInfo.companyName)}
+  ${dc("Programme Title", `${saqaId} ${programmeTitle}, NQF Level ${nqfLevel}, Credits ${credits}`)}
+  <div class="data-cell data-cell--span2">
+    <span class="data-cell__label">Overall Assessment Decision for The Full Qualification / Programme</span>
+    <span class="data-cell__value">${outcomeBadge(overallQualificationDecision === "Pending" ? undefined : overallQualificationDecision)}</span>
+  </div>
+</div>
+
+<div class="sub-heading">Type of Evidence — VACCS Assessment Principles</div>
+<table class="poe-table">
+  <thead><tr><th>Assessment Principles</th><th width="130" style="text-align:center;">Knowledge</th><th width="150" style="text-align:center;">Practical Assessments</th></tr></thead>
+  <tbody>
+    ${(
+      [
+        "relevant",
+        "valid",
+        "authentic",
+        "consistent",
+        "current",
+        "sufficient",
+      ] as const
+    )
+      .map((k) => {
+        const row = vaccs[k] || { knowledge: true, practical: true };
+        return `<tr>
+          <td><strong>${k.charAt(0).toUpperCase() + k.slice(1)}</strong></td>
+          <td class="text-center"><strong>${row.knowledge ? "Y" : "N"}</strong></td>
+          <td class="text-center"><strong>${row.practical ? "Y" : "N"}</strong></td>
+        </tr>`;
+      })
+      .join("")}
+  </tbody>
+</table>
 <div class="pb"></div>`;
 
       let moduleIndex = 0;
       for (const sub of submissions) {
         moduleIndex++;
         await updateProgress(
-          30 + Math.floor((moduleIndex / submissions.length) * 35),
+          30 + Math.floor((moduleIndex / Math.max(1, submissions.length)) * 35),
           `Compiling transcript: ${sub.title || "Module"}…`,
         );
 
@@ -1858,20 +2374,22 @@ ${dividerPage("2", "Competence Record & Final Assessment Report", "Official syst
 
         const facName =
           sub.facilitatorName || grading.facilitatorName || "Pending";
-        const assessorName = grading.assessorName || "Pending";
+        const assessorName = grading.assessorName || primaryAssessor;
         const assessorReg = grading.assessorRegNumber
           ? `Reg: ${grading.assessorRegNumber}`
           : "";
-        const modName = moderation.moderatorName || "Pending";
+        const modName = moderation.moderatorName || primaryModeratorName;
         const modReg = moderation.moderatorRegNumber
           ? `Reg: ${moderation.moderatorRegNumber}`
           : "";
         const moduleBc = sub.moduleNumber || sub.title || "Module";
 
         const modInfo = assessmentData.moduleInfo || assessmentData || {};
-        const nqfLevel = modInfo.nqfLevel ? `Level ${modInfo.nqfLevel}` : "N/A";
+        const modNqf = modInfo.nqfLevel
+          ? `Level ${modInfo.nqfLevel}`
+          : `Level ${nqfLevel}`;
         const notionalHours = modInfo.notionalHours || "N/A";
-        const credits = modInfo.credits ? `Cr ${modInfo.credits}` : "N/A";
+        const modCredits = modInfo.credits ? `Cr ${modInfo.credits}` : "N/A";
 
         const learnerDate = fmt(
           sub.submittedAt || sub.learnerDeclaration?.timestamp,
@@ -1881,6 +2399,7 @@ ${dividerPage("2", "Competence Record & Final Assessment Report", "Official syst
         );
         const assDate = fmt(sub.gradedAt || grading.gradedAt);
         const modDate = fmt(moderation.moderatedAt);
+        const effectiveSubComp = resolveSubOutcome(sub);
 
         html += `
 <div class="module-header pbi">
@@ -1891,7 +2410,7 @@ ${dividerPage("2", "Competence Record & Final Assessment Report", "Official syst
     </div>
   </div>
   <div class="module-header__badges">
-    ${outcomeBadge(sub.competency)}
+    ${outcomeBadge(effectiveSubComp === "Pending" ? undefined : effectiveSubComp)}
     ${isReassess ? `<span class="badge badge--attempt">Attempt ${att}</span>` : `<span class="badge badge--attempt1">Attempt 1</span>`}
   </div>
 </div>
@@ -1908,9 +2427,9 @@ ${dividerPage("2", "Competence Record & Final Assessment Report", "Official syst
   <tbody>
     <tr>
       <td style="font-weight:bold; color:#073f4e;">${sub.moduleNumber || modInfo.moduleNumber || "N/A"}</td>
-      <td>${nqfLevel}</td>
+      <td>${modNqf}</td>
       <td>${notionalHours}</td>
-      <td>${credits}</td>
+      <td>${modCredits}</td>
     </tr>
   </tbody>
 </table>
@@ -1931,7 +2450,7 @@ ${
 <div class="eval-box pbi">
   <div class="eval-box__row">
     <div class="eval-box__label">Final Outcome</div>
-    <div class="eval-box__value">${outcomeBadge(sub.competency)}</div>
+    <div class="eval-box__value">${outcomeBadge(effectiveSubComp === "Pending" ? undefined : effectiveSubComp)}</div>
   </div>
   <div class="eval-box__row">
     <div class="eval-box__label">Assessment Score</div>
@@ -1985,7 +2504,6 @@ ${
                   formattedAnswer = cleanRichText(String(ans));
                 }
               } else if (typeof ans === "object") {
-                // 5. CODE IDE SNAPSHOT RESOLVER
                 if (ans.storagePath) {
                   try {
                     const bucket = admin.storage().bucket();
@@ -2000,9 +2518,9 @@ ${
                         fileContent,
                       ] of Object.entries<string>(snapshot.files)) {
                         const escapedCode = String(fileContent)
-                          .replace(/&/g, "&amp;")
-                          .replace(/</g, "&lt;")
-                          .replace(/>/g, "&gt;");
+                          .replace(/&/g, "&")
+                          .replace(/</g, "<")
+                          .replace(/>/g, ">");
                         formattedAnswer += `
                         <div style="margin-top:6px; border:1px solid #dde4e8; border-radius:4px; overflow:hidden;">
                           <div style="background:#073f4e; color:#ffffff; font-family:monospace; font-size:9px; padding:4px 8px; font-weight:bold;">📄 ${filename}</div>
@@ -2126,7 +2644,7 @@ ${
             .get();
           if (!historySnap.empty) {
             const pastAttempts = historySnap.docs
-              .map((d) => d.data())
+              .map((docItem) => docItem.data())
               .sort((a, b) => (a.attemptNumber || 1) - (b.attemptNumber || 1));
 
             html += `
@@ -2141,23 +2659,15 @@ ${
                 past.facilitatorOverallFeedback ||
                 "No feedback recorded.";
 
-              let archiveLinkHtml = "";
-              if (past.historyPdfUrl) {
-                archiveLinkHtml = `
-                  <div style="margin-top:10px; padding:10px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:4px;">
+              const archiveLinkHtml = past.historyPdfUrl
+                ? `<div style="margin-top:10px; padding:10px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:4px;">
                     <a href="${past.historyPdfUrl}" target="_blank" style="color:#1d4ed8; text-decoration:none; font-weight:bold; font-family:'Oswald',sans-serif; font-size:12px;">
                       📄 DOWNLOAD FULL ARCHIVED ATTEMPT PDF
                     </a>
-                    <div style="font-size:9px; color:#64748b; margin-top:3px;">Contains all learner answers, rich text, and feedback for this attempt.</div>
-                  </div>
-                `;
-              } else {
-                archiveLinkHtml = `
-                  <div style="margin-top:10px; padding:10px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px;">
-                    <div style="font-size:11px; color:#475569; font-style:italic;">Legacy attempt. Full PDF snapshot is not available for this record.</div>
-                  </div>
-                `;
-              }
+                  </div>`
+                : `<div style="margin-top:10px; padding:10px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px;">
+                    <div style="font-size:11px; color:#475569; font-style:italic;">Legacy attempt record archived on file.</div>
+                  </div>`;
 
               html += `<div class="history-attempt">
       <div class="history-attempt__title">Attempt ${pastAtt} — Submitted ${pastDate}</div>
@@ -2188,33 +2698,101 @@ ${
 <div class="pb"></div>`;
       }
 
-      const d = learnerUserDoc.demographics || learner.demographics || {};
+      // SECTION 3: LEARNER EVALUATION REPORT (18 QCTO QUESTIONS)
+      html += `
+${dividerPage("3", "Learner Evaluation Report", "Candidate post-assessment quality assurance feedback across 18 QCTO evaluation criteria.")}
+<div class="pb"></div>
+${sectionHeader("3", "Learner Evaluation Report", "18-Point Assessment Experience Review")}
+<div class="data-grid">
+  ${dc("Learner Name", learner.fullName)}
+  ${dc("Learner ID No", learner.idNumber)}
+  ${dc("Assessor Name", primaryAssessor, "ink-ass")}
+  ${dc("Assessor ID Number", primaryAssessorIdNumber)}
+</div>
+<table class="poe-table poe-table--accented">
+  <thead><tr><th width="34">No</th><th width="52%">Question</th><th>Response</th></tr></thead>
+  <tbody>
+    ${evalQuestions
+      .map(
+        (qText, idx) => `
+      <tr>
+        <td><strong>${idx + 1}</strong></td>
+        <td>${qText}</td>
+        <td>${cleanRichText(dossier.evaluationResponses?.[idx] || "") || '<em style="color:#94a3b8;">—</em>'}</td>
+      </tr>`,
+      )
+      .join("")}
+  </tbody>
+</table>
+${
+  dossier.evaluationOtherComments
+    ? `<div class="declaration"><strong>Other Comments:</strong><p style="margin:4px 0 0;">${cleanRichText(dossier.evaluationOtherComments)}</p></div>`
+    : ""
+}
+<div class="sig-row" style="grid-template-columns: 1fr 1fr 1fr;">
+  ${sigCell("Learner Signature", "learner", dossier.evaluationLearnerSignatureUrl || latestLearnerSigUrl, learner.fullName || "Learner", "", dossier.evaluationLearnerSignedAt || fmt(new Date()))}
+  ${sigCell("Assessor Signature", "assessor", dossier.evaluationAssessorSignatureUrl || globalAssessorSigUrl, primaryAssessor, "", dossier.evaluationAssessorSignedAt || fmt(new Date()))}
+  ${sigCell("Moderator Signature", "mod", dossier.evaluationModeratorSignatureUrl || globalModeratorSigUrl, primaryModeratorName, "", dossier.evaluationModeratorSignedAt || fmt(new Date()))}
+</div>
+<div class="pb"></div>`;
+
+      // SECTION 4: LEARNER REGISTRATION & POPIA CONSENT FORM
+      const homeAddr = [
+        d.learnerHomeAddress1,
+        d.learnerHomeAddress2,
+        d.learnerHomeAddress3,
+        d.learnerHomeAddressPostalCode,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      const postalAddr = [
+        d.learnerPostalAddress1,
+        d.learnerPostalAddress2,
+        d.learnerPostalAddress3,
+        d.learnerPostalAddressPostCode,
+      ]
+        .filter(Boolean)
+        .join(", ");
 
       html += `
-${dividerPage("3", "Learner Registration & POPIA Consent Form", "Official enrolment, demographic data, and data processing consent.")}
+${dividerPage("4", "Learner Registration & POPIA Consent Form", "Official enrolment, demographic data, employer details, and data processing consent.")}
 <div class="pb"></div>
-${sectionHeader("3", "Learner Registration Form", "Enrolment and Demographic Record")}
+${sectionHeader("4", "Learner Registration Form", "Enrolment, Demographic & Employer Record")}
 <div class="data-grid">
   ${dc("Full Name", learner.fullName)}
-  ${dc("Identity Number", learner.idNumber)}
+  ${dc("Learner I.D. Number", learner.idNumber)}
+  ${dc("Date of Birth", dobFromSaId(learner.idNumber))}
+  ${dc("Nationality", d.nationalityCode || d.citizenResidentStatusCode || "South African")}
+  ${dc("Equity", d.equityCode)}
+  ${dc("Gender", d.gender || d.genderCode)}
+  ${dc("Home Language", d.homeLanguage || d.homeLanguageCode)}
+  ${dc("Disability Status", d.disabilityStatusCode === "Y" ? "Yes (Doctor's report attached)" : "None")}
   ${dc("Email Address", learner.email)}
-  ${dc("Contact Number", learner.phone || d.phone)}
-  ${dc("Equity / Race", d.equityCode)}
-  ${dc("Gender", d.gender)}
-  ${dc("Home Language", d.homeLanguage)}
+  ${dc("Cell Phone Number", learner.phone || d.learnerPhoneNumber)}
   ${dc("Province", d.provinceCode)}
+  ${dc("Municipality", d.localMunicipality)}
+  ${dc("Urban / Rural", d.urbanRural || d.statssaAreaCode || d.statsaaAreaCode)}
+  ${dc("Last High School & Year", `${d.lastSchoolAttended || "N/A"} ${d.lastSchoolYear ? `(${d.lastSchoolYear})` : ""}`)}
+  ${dc("Residential Address", homeAddr, "data-cell--span2")}
+  ${dc("Postal Address", postalAddr || homeAddr, "data-cell--span2")}
 </div>
 
-<h3 class="sub-heading" style="margin-top: 25px;">POPIA Consent Declaration</h3>
+<div class="sub-heading">Employer / Practicals Host Information</div>
+<div class="data-grid">
+  ${dc("Name of Employer", employerInfo.companyName)}
+  ${dc("Contact Person", employerInfo.contactPerson)}
+  ${dc("Physical Address", employerInfo.address, "data-cell--span2")}
+  ${dc("Contact Email & Phone", `${employerInfo.email} · ${employerInfo.phone}`, "data-cell--span2")}
+</div>
+
+<h3 class="sub-heading" style="margin-top: 18px;">POPIA Consent Declaration</h3>
 <div class="declaration">
   <p>In accordance with the <strong>Protection of Personal Information Act, 4 of 2013 (POPIA)</strong>, I hereby grant <strong>${institutionName}</strong> and its authorized representatives consent to collect, process, and store my personal information.</p>
-  <p>I understand and agree that:</p>
   <ol style="margin-top:0; padding-left:20px;">
-    <li style="margin-bottom:8px;">My personal information will be processed solely for the purposes of enrollment, assessment, moderation, certification, and reporting to relevant statutory bodies (e.g., QCTO, SETAs, SAQA).</li>
-    <li style="margin-bottom:8px;">My data will be stored securely and will not be shared with unauthorized third parties without my explicit consent.</li>
-    <li style="margin-bottom:8px;">I have the right to access, update, or request the deletion of my personal information, subject to statutory record-keeping requirements.</li>
+    <li style="margin-bottom:6px;">My personal information will be processed solely for enrollment, assessment, moderation, certification, and statutory reporting (QCTO, SETAs, SAQA).</li>
+    <li style="margin-bottom:6px;">My data will be stored securely and will not be shared with unauthorized third parties without my explicit consent.</li>
+    <li style="margin-bottom:0;">I have the right to access, update, or request deletion of my personal information, subject to statutory record-keeping requirements.</li>
   </ol>
-  <p style="margin-bottom:0;">By signing this document, I acknowledge that I have read, understood, and accept the terms regarding the processing of my personal data.</p>
 </div>
 
 <div class="sig-bar">
@@ -2224,41 +2802,58 @@ ${sectionHeader("3", "Learner Registration Form", "Enrolment and Demographic Rec
 </div>
 <div class="pb"></div>
 
-${dividerPage("4", "Letter of Commitment", "Learner declaration of authenticity and commitment to programme requirements.")}
+${dividerPage("5", "Letter of Commitment", "Learner declaration of authenticity and commitment to programme requirements.")}
 <div class="pb"></div>
-${sectionHeader("4", "Letter of Commitment from Learner", "Declaration of Authenticity and Programme Commitment")}
+${sectionHeader("5", "Letter of Commitment from Learner", "Declaration of Authenticity and Programme Commitment")}
 <div class="letter-body">
-  <p>I, <strong>${learner.fullName || "___________________"}</strong>, hereby undertake to fulfil all the requirements of the assessment and training practices as specified by the assessor and the service provider, ${institutionName}.</p>
-  <p>I declare that all work submitted — including assignments, assessments, and case studies — is authentic and represents my own current work. I understand that submission of work that is not my own constitutes academic misconduct and may result in disqualification.</p>
-  <p>I am aware that in order to graduate from this programme I need to meet all compulsory requirements, including being declared Competent on all components that form the basis of this qualification.</p>
-  <p>I understand and accept the appeals and grievance procedures available to me, and commit to engaging with the process constructively and professionally.</p>
+  <p>Congratulations! You have enrolled on the skills programme <strong>${saqaId} - ${programmeTitle}, NQF Level ${nqfLevel}, Credits ${credits}</strong> at ${institutionName}. To ensure that the programme is effectively executed, there needs to be a commitment from you, that you will attend all training sessions as these are vital for the success of the programme and submit the required evidence of workplace application to your Assessor as per the schedule.</p>
+  <p><strong>Declaration of commitment:</strong></p>
+  <p>I, <strong>${learner.fullName || "___________________"}</strong>, undertake to fulfil all the requirements of the assessment and training practices as specified by the assessor and service provider. I also declare that all the work handed in including assignments and case studies is authentic (my own work) and current.</p>
+  <p>I am aware that in order to graduate from this programme I need to meet all compulsory requirements including being declared competent on all components that form the basis of this programme.</p>
 </div>
-<div class="sig-bar">
-  <div class="sig-bar__label">Learner Sign-Off</div>
-  ${dayOneLearnerSigUrl ? `<img src="${dayOneLearnerSigUrl}" class="sig-bar__img" />` : `<span class="sig-bar__pending">Pending digital signature</span>`}
-  <div class="sig-bar__date">Date: ${fmt(submissions[0]?.assignedAt || new Date())}</div>
+<div class="data-grid">
+  ${dc("Province and Town of Course Attending", dossier.commitmentProvinceTown || [d.provinceCode, d.localMunicipality].filter(Boolean).join(" · ") || "N/A", "data-cell--span2")}
+</div>
+<div class="sig-row" style="grid-template-columns: 1fr 1fr;">
+  ${sigCell("Signature of Learner", "learner", dossier.commitmentLearnerSignatureUrl || dayOneLearnerSigUrl, learner.fullName || "Learner", "", dossier.commitmentLearnerSignedAt || fmt(submissions[0]?.assignedAt || new Date()))}
+  ${sigCell("Received by Assessor", "assessor", dossier.commitmentAssessorSignatureUrl || globalAssessorSigUrl, primaryAssessor, "", dossier.commitmentAssessorSignedAt || fmt(submissions[0]?.assignedAt || new Date()))}
 </div>
 <div class="pb"></div>
 
-${dividerPage("5", "Programme Induction", "Confirmation that the learner received a comprehensive induction prior to assessment commencement.")}
+${dividerPage("6", "Programme Induction", "Confirmation that the learner received a comprehensive 14-point induction prior to assessment commencement.")}
 <div class="pb"></div>
-${sectionHeader("5", "Programme Induction", "Formal Acknowledgement of Induction Completion")}
+${sectionHeader("6", "Programme Induction", "Formal Acknowledgement of Induction Completion")}
+<p style="margin:0 0 10px;">At the start of the training session a Programme Induction was held. During this Induction, the programme requirements and assessment process were explained:</p>
+<table class="poe-table poe-table--accented">
+  <thead><tr><th>Details</th><th width="80" style="text-align:center;">Tick</th></tr></thead>
+  <tbody>
+    ${inductionList
+      .map((itemText, idx) => {
+        const isTicked =
+          dossier.inductionTicks?.[idx] !== undefined
+            ? Boolean(dossier.inductionTicks[idx])
+            : Boolean(dayOneLearnerSigUrl);
+        return `<tr><td>${itemText}</td><td class="text-center font-bold">${isTicked ? "✓" : "—"}</td></tr>`;
+      })
+      .join("")}
+  </tbody>
+</table>
 <div class="declaration">
-  <p>This confirms that the learner named herein received a comprehensive induction into the programme, covering:</p>
-  <p><strong>1. Curriculum Overview</strong> — Programme structure, module breakdown, notional hours, and credit values.</p>
-  <p><strong>2. Assessment Methodology</strong> — QCTO assessment types (Knowledge, Practical, Workplace), submission formats, and grading criteria.</p>
-  <p><strong>3. Appeals and Grievance Procedures</strong> — Learner rights, remediation pathways, and formal appeals process.</p>
-  <p><strong>4. Workplace and Ethical Expectations</strong> — Professional conduct, attendance requirements, and submission authenticity standards.</p>
+  <p style="margin:0;">I hereby acknowledge that I have been inducted in all of the above areas and I have received all the relevant learning material.</p>
 </div>
 <div class="sig-row" style="grid-template-columns: 1fr 1fr;">
-  ${sigCell("Learner Acknowledgement", "learner", dayOneLearnerSigUrl, learner.fullName || "Learner", "", fmt(submissions[0]?.assignedAt || new Date()))}
+  ${sigCell("Learner (Sign)", "learner", dossier.inductionSignatureUrl || dayOneLearnerSigUrl, learner.fullName || "Learner", "", dossier.inductionSignedAt || fmt(submissions[0]?.assignedAt || new Date()))}
   ${sigCell("Facilitator Sign-Off", "fac", primaryFacSigUrl, "Programme Facilitator", "", fmt(submissions[0]?.assignedAt || new Date()))}
 </div>
 <div class="pb"></div>
 
-${dividerPage("6", "Appeals & Complaint Records", "Formal records of any grievances, disputes, or appeal proceedings lodged during this programme.")}
+${dividerPage("7", "Appeals Procedure, Appeals Form & Complaint Form", "National Qualifications Appeals Procedure and formal records of any grievances or disputes.")}
 <div class="pb"></div>
-${sectionHeader("6", "Appeals & Complaint Records", "Formal Grievance and Appeal Log")}
+${sectionHeader("7", "National Qualifications Appeals Procedure & Forms", "Effective 01st January 2003 — Policy & Register")}
+<div class="declaration">
+  <p><strong>INTRODUCTION & PURPOSE:</strong> This policy protects the learner and the organisation by providing a structured procedure should a learner wish to appeal against an assessment decision made by an Assessor or Training Facilitator on any programme component or module.</p>
+  <p><strong>PROCEDURE:</strong> (1) Appeals must be submitted in writing using the Appeals Form to the National Training Manager. (2) Upon receipt, the National Training Manager investigates the assessment decision and convenes a resolution meeting between the Assessor and Learner. (3) If unresolved, a written appeal may be escalated to the Academic Board within 5 days, whose decision is final and filed on the learner's record.</p>
+</div>
 `;
 
       if (appealedSubs.length > 0) {
@@ -2280,21 +2875,21 @@ ${sectionHeader("6", "Appeals & Complaint Records", "Formal Grievance and Appeal
           html += `
 <div class="appeal-card pbi">
   <div class="appeal-card__head">
-    <h4 class="appeal-card__title">Appeal: ${s.moduleNumber || ""} ${s.title}</h4>
+    <h4 class="appeal-card__title">Appeals Form: ${s.moduleNumber || ""} ${s.title}</h4>
     <span class="badge badge--nyc">${(s.appeal?.status || "Pending").toUpperCase()}</span>
   </div>
   <div class="appeal-card__body">
-    <div class="data-grid data-grid--1col" style="margin-bottom:10px;">
-      ${dc("Date of Appeal", fmt(s.appeal?.date))}
-      ${dc("Reason for Appeal", cleanRichText(s.appeal?.reason || "Not specified"))}
-      ${dc("Appeal Status", (s.appeal?.status || "Pending").toUpperCase())}
-      ${s.appeal?.resolutionNotes ? dc("Board Resolution", cleanRichText(s.appeal.resolutionNotes)) : ""}
+    <div class="data-grid" style="margin-bottom:10px;">
+      ${dc("Name and Surname", learner.fullName)}
+      ${dc("Learner ID Number", learner.idNumber)}
+      ${dc("Name of Assessor", s.grading?.assessorName || primaryAssessor)}
+      ${dc("Programme Code", s.moduleNumber || saqaId)}
+      ${dc("Reason for Appeal", cleanRichText(s.appeal?.reason || "Not specified"), "data-cell--span2")}
+      ${s.appeal?.resolutionNotes ? dc("Board Resolution", cleanRichText(s.appeal.resolutionNotes), "data-cell--span2") : ""}
     </div>
-    <div style="border-top: 1px dashed #fecaca; padding-top: 10px; margin-top: 10px;">
-      <div class="data-cell__label" style="color: #b91c1c;">Resolved By / Signature</div>
-      ${revSig ? `<img src="${revSig}" style="max-height: 35px; mix-blend-mode: multiply; margin: 4px 0;" />` : `<div style="height:35px; font-style:italic; font-size:10px; color:#b91c1c; display:flex; align-items:center;">Pending Signature</div>`}
-      <div class="ink-mod" style="font-weight: 700; font-size: 11px; font-family: 'Oswald', sans-serif;">${revName}</div>
-      <div class="ink-mod" style="font-size: 9px;">Date: ${revDate}</div>
+    <div class="sig-row" style="grid-template-columns: 1fr 1fr; margin-top:8px;">
+      ${sigCell("Learner Signature", "learner", latestLearnerSigUrl, learner.fullName || "Learner", "", fmt(s.appeal?.date))}
+      ${sigCell("Resolved By / Moderator", "mod", revSig, revName, "", revDate)}
     </div>
   </div>
 </div>`;
@@ -2302,17 +2897,45 @@ ${sectionHeader("6", "Appeals & Complaint Records", "Formal Grievance and Appeal
       } else {
         html += `
 <div class="notice notice--grey pbi">
-  <div class="notice__title">Status: No Appeals Lodged</div>
-  <div class="notice__body">No formal appeals or complaints were registered by the learner for any module in this programme.</div>
+  <div class="notice__title">Appeals Form Status: None Lodged</div>
+  <div class="notice__body">No formal assessment appeals were lodged by the learner during this programme.</div>
+</div>`;
+      }
+
+      const complaintsList: any[] = Array.isArray(dossier.complaints)
+        ? dossier.complaints
+        : [];
+      if (complaintsList.length > 0) {
+        complaintsList.forEach((cmp) => {
+          html += `
+<div class="appeal-card pbi">
+  <div class="appeal-card__head">
+    <h4 class="appeal-card__title">Learner Complaint Form — ${cmp.date || "Logged"}</h4>
+    <span class="badge badge--nyc">${cmp.status || "Logged"}</span>
+  </div>
+  <div class="appeal-card__body">
+    <div class="data-grid" style="margin-bottom:0;">
+      ${dc("Nature of Complaint", cleanRichText(cmp.nature), "data-cell--span2")}
+      ${dc("Received By", `${cmp.receivedBy || primaryAssessor} (${cmp.designation || "Assessor"})`)}
+      ${dc("Action Taken By", cmp.actionBy || "Assessor / Moderator")}
+    </div>
+  </div>
+</div>`;
+        });
+      } else {
+        html += `
+<div class="notice notice--grey pbi">
+  <div class="notice__title">Learner Complaint Form Status: None Lodged</div>
+  <div class="notice__body">No formal complaints were submitted by the learner during this programme.</div>
 </div>`;
       }
 
       html += `
 <div class="pb"></div>
 
-${dividerPage("7", "Actual Learning Plan & Evidence Control Sheet", "Full audit trail mapping all modules to facilitators, date ranges, evidence types, and competency outcomes.")}
+${dividerPage("8", "Actual Learning Plan & Evidence Control Sheet", "Full audit trail mapping all modules to facilitators, date ranges, evidence types, and competency outcomes.")}
 <div class="pb"></div>
-${sectionHeader("7", "Actual Learning Plan & Evidence Control Sheet", "Evidence Type Matrix and Outcome Register")}
+${sectionHeader("8", "Actual Learning Plan & Evidence Control Sheet", "Evidence Type Matrix and Outcome Register")}
 
 <table class="poe-table">
   <thead>
@@ -2334,30 +2957,22 @@ ${sectionHeader("7", "Actual Learning Plan & Evidence Control Sheet", "Evidence 
   <tbody>${learningPlanRows(submissions)}</tbody>
 </table>
 
-<div class="sub-heading mt-8">Evidence Judging Principles</div>
-<table class="poe-table">
-  <thead><tr><th>Assessment Principle</th><th width="90" style="text-align:center;">Knowledge</th><th width="120" style="text-align:center;">Practical / Workplace</th></tr></thead>
-  <tbody>
-    <tr><td><strong>Relevant</strong> — Evidence relates directly to specific programme learning outcomes.</td><td class="text-center"><span class="badge badge--c">Met</span></td><td class="text-center"><span class="badge badge--c">Met</span></td></tr>
-    <tr><td><strong>Valid</strong> — Evidence demonstrates the learner can perform the required function.</td><td class="text-center"><span class="badge badge--c">Met</span></td><td class="text-center"><span class="badge badge--c">Met</span></td></tr>
-    <tr><td><strong>Authentic</strong> — Evidence is confirmed as the learner's own work.</td><td class="text-center"><span class="badge badge--c">Met</span></td><td class="text-center"><span class="badge badge--c">Met</span></td></tr>
-    <tr><td><strong>Consistent</strong> — Evidence demonstrates repeatable performance to the required standard.</td><td class="text-center"><span class="badge badge--c">Met</span></td><td class="text-center"><span class="badge badge--c">Met</span></td></tr>
-    <tr><td><strong>Current</strong> — Evidence reflects learner's current level of competence.</td><td class="text-center"><span class="badge badge--c">Met</span></td><td class="text-center"><span class="badge badge--c">Met</span></td></tr>
-    <tr><td><strong>Sufficient</strong> — Adequate evidence has been collected to support a judgement.</td><td class="text-center"><span class="badge badge--c">Met</span></td><td class="text-center"><span class="badge badge--c">Met</span></td></tr>
-  </tbody>
-</table>
-
-<div class="sig-row" style="grid-template-columns: 1fr;">
-  ${sigCell("Assessor Endorsement", "assessor", globalAssessorSigUrl, primaryAssessor, "", fmt(new Date()))}
+<div class="sub-heading">Declaration by Assessor</div>
+<div class="declaration">
+  <p style="margin:0;">I, <strong>${primaryAssessor}</strong> (Assessor's Full Name and Surname), declare that <strong>${learner.fullName || "Learner"}</strong> has completed the above components and has fulfilled the requirements of the programme.</p>
+</div>
+<div class="sig-row" style="grid-template-columns: 1fr 1fr;">
+  ${sigCell("Assessor Signature", "assessor", globalAssessorSigUrl, primaryAssessor, "", dossier.assessorDeclarationSignedAt || fmt(new Date()))}
+  ${sigCell("Learner Signature", "learner", latestLearnerSigUrl, learner.fullName || "Learner", "", dossier.learnerProgressSignedAt || fmt(new Date()))}
 </div>
 <div class="pb"></div>
 
-${dividerPage("8", "Learner Coaching Record", "Formal documentation of all coaching, remediation sessions, and intervention records for Not Yet Competent modules.")}
+${dividerPage("9", "Learner Coaching Record", "Formal documentation of all coaching, mentoring, and remediation sessions.")}
 <div class="pb"></div>
-${sectionHeader("8", "Learner Coaching Record (Remediation)", "Intervention Log for NYC Modules")}
+${sectionHeader("9", "Learner Coaching Record", "On-Job Coaching & Remediation Intervention Log")}
 `;
 
-      if (remediatedSubs.length > 0) {
+      if (remediatedSubs.length > 0 || coachingSessions.length > 0) {
         remediatedSubs.forEach((s) => {
           const log = s.latestCoachingLog || {};
           const facId =
@@ -2388,17 +3003,34 @@ ${sectionHeader("8", "Learner Coaching Record (Remediation)", "Intervention Log 
     <div class="data-grid">
       ${dc("Max Attempts Allowed", "3")}
       ${dc("Current Attempt", `Attempt ${s.attemptNumber}`)}
-      ${dc("Coaching Facilitator", facName)}
+      ${dc("Coaching Facilitator / Mentor", facName)}
       ${dc("Date of Intervention", fmt(log.date || s.assignedAt))}
     </div>
     <div class="data-cell" style="background:#fffbeb; border:1px solid #fde68a; padding:10px 12px; margin-bottom: 10px;">
-      <span class="data-cell__label">Academic Intervention Notes</span>
+      <span class="data-cell__label">Activity / Topic Discussed / On-Job Coaching</span>
       <span class="data-cell__value ink-fac" style="display:block; margin-top:4px; font-weight:400; font-size:11px; line-height:1.6;">${cleanRichText(log.notes) || "Coaching session conducted to address NYC competency gaps and unlock learner for reassessment."}</span>
     </div>
-    
-    <div class="sig-row" style="grid-template-columns: 1fr 1fr; margin-top: 15px;">
-      ${sigCell("Facilitator Signature", "fac", facSig, facName, "", facDate)}
+    <div class="sig-row" style="grid-template-columns: 1fr 1fr 1fr; margin-top: 15px;">
+      ${sigCell("Facilitator / Mentor Signature", "fac", facSig, facName, "", facDate)}
       ${sigCell("Learner Acknowledgement", "learner", learnerAckSig, learner.fullName || "Learner", log.acknowledged ? "Acknowledged" : "Pending", learnerAckDate)}
+      ${sigCell("Moderator Comments & Sign", "mod", globalModeratorSigUrl, primaryModeratorName, "", dossier.moderatorSignedAt || fmt(new Date()))}
+    </div>
+  </div>
+</div>`;
+        });
+
+        coachingSessions.forEach((cs) => {
+          html += `
+<div class="coaching-card pbi">
+  <div class="coaching-card__head">
+    <h4 class="coaching-card__title">1-on-1 Coaching Session: ${cs.sessionCategory || "Academic Support"}</h4>
+    <span class="badge badge--c">${(cs.status || "Completed").toUpperCase()}</span>
+  </div>
+  <div class="coaching-card__body">
+    <div class="data-grid">
+      ${dc("Facilitator / Mentor", cs.staffName || cs.assessorName || "Assigned Staff")}
+      ${dc("Date", fmt(cs.dateTime))}
+      ${dc("Topic / On-Job Coaching", cleanRichText(cs.topic || cs.notes || "Coaching session"), "data-cell--span2")}
     </div>
   </div>
 </div>`;
@@ -2411,9 +3043,59 @@ ${sectionHeader("8", "Learner Coaching Record (Remediation)", "Intervention Log 
 </div>`;
       }
 
+      // SECTION 10: JUDGING EVIDENCE (DETAILED VACCS PRINCIPLES)
       html += `
 <div class="pb"></div>
-${dividerPage("9", "Annexures", "Identity documents, supporting compliance files, and evidence submissions uploaded by the learner — appended on the following pages.")}
+${dividerPage("10", "Judging Evidence", "QCTO VACCS evidence evaluation criteria (Valid, Authentic, Current, Consistent, Sufficient).")}
+<div class="pb"></div>
+${sectionHeader("10", "Judging Evidence — VACCS Principles", "Assessor & Learner Quality Verification")}
+<table class="poe-table poe-table--accented">
+  <thead><tr><th width="130">Principle</th><th>QCTO Verification Criteria</th><th width="90" style="text-align:center;">Status</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Valid</strong></td><td>Does the evidence show that the candidate can perform the function, allow accurate judgement of competence, and demonstrate real behavioural practice?</td><td class="text-center"><span class="badge badge--c">${vaccs.valid?.knowledge && vaccs.valid?.practical ? "Verified" : "Review"}</span></td></tr>
+    <tr><td><strong>Sufficient</strong></td><td>Has enough evidence been collected covering all range conditions to show beyond reasonable doubt that required standards have been reached?</td><td class="text-center"><span class="badge badge--c">${vaccs.sufficient?.knowledge && vaccs.sufficient?.practical ? "Verified" : "Review"}</span></td></tr>
+    <tr><td><strong>Authentic</strong></td><td>Is the evidence the candidate's own direct work (or verified certificate of attainment for recognition of prior learning)?</td><td class="text-center"><span class="badge badge--c">${vaccs.authentic?.knowledge && vaccs.authentic?.practical ? "Verified" : "Review"}</span></td></tr>
+    <tr><td><strong>Currency</strong></td><td>Is the evidence related to current competence and recent enough to satisfy QCTO currency requirements?</td><td class="text-center"><span class="badge badge--c">${vaccs.current?.knowledge && vaccs.current?.practical ? "Verified" : "Review"}</span></td></tr>
+    <tr><td><strong>Relevance</strong></td><td>Does the evidence relate directly to the specific knowledge, practical, and workplace programme components?</td><td class="text-center"><span class="badge badge--c">${vaccs.relevant?.knowledge && vaccs.relevant?.practical ? "Verified" : "Review"}</span></td></tr>
+    <tr><td><strong>Consistency</strong></td><td>Can the evidence produce the same results when assessed by more than one assessor and judged over multiple occasions?</td><td class="text-center"><span class="badge badge--c">${vaccs.consistent?.knowledge && vaccs.consistent?.practical ? "Verified" : "Review"}</span></td></tr>
+  </tbody>
+</table>
+<div class="sig-row" style="grid-template-columns: 1fr 1fr;">
+  ${sigCell("Assessor Signature", "assessor", dossier.vaccsAssessorSignatureUrl || globalAssessorSigUrl, primaryAssessor, "", dossier.vaccsAssessorSignedAt || fmt(new Date()))}
+  ${sigCell("Learner Signature", "learner", dossier.vaccsLearnerSignatureUrl || latestLearnerSigUrl, learner.fullName || "Learner", "", dossier.vaccsLearnerSignedAt || fmt(new Date()))}
+</div>
+<div class="pb"></div>
+
+${dividerPage("11", "Supporting Documents & Annexures", "Moderation summary, attendance register, certified identity documents, qualifications, and evidence uploads.")}
+<div class="pb"></div>
+${sectionHeader("11", "Supporting Documents & Attendance Register", "QCTO Supporting Evidence Index")}
+<table class="poe-table poe-table--accented">
+  <thead><tr><th width="40">#</th><th>Required Supporting Document</th><th width="140">File Status</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Moderation Report & Endorsement</td><td><span class="badge ${globalModeratorSigUrl || submissions.some((s) => s.status === "moderated") ? "badge--c" : "badge--p"}">${globalModeratorSigUrl || submissions.some((s) => s.status === "moderated") ? "On File" : "Pending"}</span></td></tr>
+    <tr><td>2</td><td>Learner Curriculum Vitae (CV)</td><td><span class="badge ${hasUploadedDoc("cv") ? "badge--c" : "badge--nyc"}">${hasUploadedDoc("cv") ? "Appended" : "Missing"}</span></td></tr>
+    <tr><td>3</td><td>Certified Copy of Learner ID</td><td><span class="badge ${hasUploadedDoc("id") ? "badge--c" : "badge--nyc"}">${hasUploadedDoc("id") ? "Appended" : "Missing"}</span></td></tr>
+    <tr><td>4</td><td>Certified Copy of Learner Qualifications</td><td><span class="badge ${hasUploadedDoc("qual") ? "badge--c" : "badge--nyc"}">${hasUploadedDoc("qual") ? "Appended" : "Missing"}</span></td></tr>
+    <tr><td>5</td><td>Attendance Register</td><td><span class="badge ${attendanceHistory.length > 0 ? "badge--c" : "badge--p"}">${attendanceHistory.length} Session(s)</span></td></tr>
+  </tbody>
+</table>
+
+<div class="sub-heading">Attendance Register Summary</div>
+<table class="poe-table">
+  <thead><tr><th>Session Date</th><th width="140">Attendance Status</th></tr></thead>
+  <tbody>
+    ${
+      attendanceHistory.length === 0
+        ? `<tr><td colspan="2" class="empty-state">No attendance register records logged for this cohort yet.</td></tr>`
+        : attendanceHistory
+            .map(
+              (a) =>
+                `<tr><td><strong>${a.date}</strong></td><td><span class="${a.status === "Present" ? "badge-present" : "badge-absent"}">${a.status}</span></td></tr>`,
+            )
+            .join("")
+    }
+  </tbody>
+</table>
 </body></html>`;
 
       await updateProgress(70, "Rendering assessment layout via Puppeteer…");
@@ -2456,13 +3138,11 @@ ${dividerPage("9", "Annexures", "Identity documents, supporting compliance files
       );
       basePages.forEach((p) => masterPdf.addPage(p));
 
-      const uploadedDocs: UploadedDoc[] =
-        learnerUserDoc?.uploadedDocuments || learner?.uploadedDocuments || [];
-      uploadedDocs.forEach((d) => {
+      uploadedDocs.forEach((docItem) => {
         offlineEvidenceFiles.push({
           index: offlineEvidenceFiles.length + 1,
-          url: d.url,
-          label: `9. Annexure: ${d.name || "Compliance Document"}`,
+          url: docItem.url,
+          label: `11. Annexure: ${docItem.name || "Compliance Document"}`,
         });
       });
 
@@ -2557,7 +3237,7 @@ ${dividerPage("9", "Annexures", "Identity documents, supporting compliance files
           subtitle: learner.fullName,
           recipientName: "Admin",
           bodyHtml: `<p>The Master Portfolio of Evidence for <strong>${learner.fullName}</strong> has been generated successfully.</p>
-                     <p>All sections, transcripts, Code IDE snapshots, and annexures have been compiled into a single QCTO-compliant PDF.</p>
+                     <p>All 11 QCTO sections, the 18-point Assessor PoE Checklist, transcripts, Code IDE snapshots, attendance register, and annexures have been compiled into a single QCTO-compliant PDF.</p>
                      <p style="font-size:11px; color:#9b9b9b;">Reference: ${requestId}</p>`,
           ctaText: "Download Master PoE PDF",
           ctaLink: downloadUrl,

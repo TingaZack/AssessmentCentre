@@ -1272,3 +1272,94 @@
     padding-right: 0;
   }
 }
+
+/* Ultra-high specificity override for Quill / IDE prompt rendering */
+html body .ql-editor:not(#__quill_fix__),
+html body .ql-editor:not(#__quill_fix__) *,
+html body .ap-code-sandbox-instructions:not(#__quill_fix__),
+html body .ap-code-sandbox-instructions:not(#__quill_fix__) * {
+  word-break: normal !important;
+  overflow-wrap: break-word !important;
+  word-wrap: break-word !important;
+  white-space: normal !important;
+  hyphens: none !important;
+  -webkit-hyphens: none !important;
+}
+
+html body .ql-editor:not(#__quill_fix__) {
+  height: auto !important;
+  max-height: none !important;
+  overflow: visible !important;
+  padding: 0 !important;
+}
+
+/* Restore bullets and numbers */
+html body .ql-editor:not(#__quill_fix__) ul,
+html body .ap-code-sandbox-instructions:not(#__quill_fix__) ul {
+  list-style-type: disc !important;
+  list-style-position: outside !important;
+  padding-left: 1.75rem !important;
+  margin: 0.45rem 0 0.65rem 0 !important;
+  overflow: visible !important;
+}
+
+html body .ql-editor:not(#__quill_fix__) ol,
+html body .ap-code-sandbox-instructions:not(#__quill_fix__) ol {
+  list-style-type: decimal !important;
+  list-style-position: outside !important;
+  padding-left: 1.85rem !important;
+  margin: 0.45rem 0 0.65rem 0 !important;
+  overflow: visible !important;
+}
+
+html body .ql-editor:not(#__quill_fix__) li,
+html body .ap-code-sandbox-instructions:not(#__quill_fix__) li {
+  display: list-item !important;
+  list-style-position: outside !important;
+  margin-bottom: 0.3rem !important;
+  overflow: visible !important;
+}
+
+/* Quill 2: <ol><li data-list="bullet|ordered"> */
+html body .ql-editor:not(#__quill_fix__) ol > li[data-list="bullet"],
+html
+  body
+  .ap-code-sandbox-instructions:not(#__quill_fix__)
+  ol
+  > li[data-list="bullet"] {
+  list-style-type: disc !important;
+}
+
+html body .ql-editor:not(#__quill_fix__) ol > li[data-list="ordered"],
+html
+  body
+  .ap-code-sandbox-instructions:not(#__quill_fix__)
+  ol
+  > li[data-list="ordered"] {
+  list-style-type: decimal !important;
+}
+
+/* Hide Quill's .ql-ui if present so native list markers show */
+html body .ql-editor:not(#__quill_fix__) li > .ql-ui,
+html body .ap-code-sandbox-instructions:not(#__quill_fix__) li > .ql-ui {
+  display: none !important;
+}
+
+/* If the prompt used indented <p class="ql-indent-1"> instead of <ul><li> */
+html body .ql-editor:not(#__quill_fix__) p.ql-indent-1,
+html body .ap-code-sandbox-instructions:not(#__quill_fix__) p.ql-indent-1 {
+  position: relative !important;
+  padding-left: 1.4rem !important;
+}
+
+html body .ql-editor:not(#__quill_fix__) p.ql-indent-1::before,
+html
+  body
+  .ap-code-sandbox-instructions:not(#__quill_fix__)
+  p.ql-indent-1::before {
+  content: "•" !important;
+  position: absolute !important;
+  left: 0.25rem !important;
+  color: #073f4e !important;
+  font-weight: 700 !important;
+}
